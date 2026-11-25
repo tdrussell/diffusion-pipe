@@ -239,9 +239,6 @@ class InitialLayer(nn.Module):
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        for item in inputs:
-            if torch.is_floating_point(item):
-                item.requires_grad_(True)
         x, timestep, context, context_mask = inputs
 
         B, _, H, W = x.shape
@@ -266,7 +263,11 @@ class InitialLayer(nn.Module):
         ], dim=-1)
         assert sequence_mask.shape[-1] == x.shape[1]
 
-        return make_contiguous(x, pe, sequence_mask, head_shift, head_scale, sizes, *mod)
+        outputs = make_contiguous(x, pe, sequence_mask, head_shift, head_scale, sizes, *mod)
+        for item in outputs:
+            if torch.is_floating_point(item):
+                item.requires_grad_(True)
+        return outputs
 
 
 class TransformerLayer(nn.Module):
