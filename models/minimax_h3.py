@@ -99,9 +99,11 @@ class Attention(nn.Module):
         else:
             q = self.q_norm(q.view(b, s, self.heads, self.head_dim))
             k = self.k_norm(k.view(b, s, self.heads, self.head_dim))
-        q = q.to(v.dtype)
-        k = k.to(v.dtype)
-
+        if q.dtype != v.dtype:
+            # the eager rms_rope patch returns q/k in fp32; cast v up instead of q/k down, so training
+            # attention keeps fp32 numerics (casting q/k down to the compute dtype measurably degrades
+            # LoRA quality - see tdrussell/diffusion-pipe#554)
+            v = v.to(q.dtype)
         q = AttentionTensorContainer(q.transpose(1, 2))
         k = AttentionTensorContainer(k.transpose(1, 2))
         v = AttentionTensorContainer(v.transpose(1, 2))
