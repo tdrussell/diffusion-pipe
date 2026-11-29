@@ -349,6 +349,9 @@ class MinimaxH3Pipeline(ComfyPipeline):
                     continue
                 if isinstance(submodule, nn.Linear):
                     target_modules.add(full_submodule_name)
+        if self.model_config.get('target_audio_layers', False):
+            # audio-specialized LoRAs: also train the audio in/out projections
+            target_modules.update(['audio_patch_proj', 'final_layer.audio_out'])
         return list(target_modules)
 
     def get_preprocess_media_file_fn(self):
@@ -474,7 +477,8 @@ class MinimaxH3Pipeline(ComfyPipeline):
             t = torch.sigmoid(t)
 
         shift = self.model_config.get('shift', None)
-        if f == 1:
+        if f == 1 and not valid_audio.any():
+            # audio-only examples train with a dummy 1-frame video; they should use the video shift
             shift = self.model_config.get('image_shift', shift)
         if shift:
             t = (t * shift) / (1 + (shift - 1) * t)
@@ -534,15 +538,22 @@ class MinimaxH3Pipeline(ComfyPipeline):
             # length is authoritative since the model derives it from this example's own valid_audio flag.
             audio_target = audio_target[..., :audio_output.shape[-1]]
             audio_loss = single_loss(audio_output, audio_target)
-            # make each token count the same for loss, regardless of modality
-            # TODO: what is the best thing to do here? configurable audio loss scale?
-            video_tokens = video_loss.numel()
-            audio_tokens = audio_loss.numel()
-            total_tokens = video_tokens + audio_tokens
-            video_loss = video_loss.mean() * video_tokens / total_tokens
-            audio_loss = audio_loss.mean() * audio_tokens / total_tokens
+            video_loss_weight = self.model_config.get('video_loss_weight', None)
+            audio_loss_weight = self.model_config.get('audio_loss_weight', None)
+            has_audio = audio_output.numel() > 0  # avoid NaN for no audio
+            if video_loss_weight is None and audio_loss_weight is None:
+                # make each token count the same for loss, regardless of modality
+                video_tokens = video_loss.numel()
+                audio_tokens = audio_loss.numel()
+                total_tokens = video_tokens + audio_tokens
+                video_loss = video_loss.mean() * video_tokens / total_tokens
+                audio_loss = audio_loss.mean() * audio_tokens / total_tokens
+            else:
+                # configurable modality weighting, e.g. audio-only LoRAs: video_loss_weight = 0
+                video_loss = video_loss.mean() * (1.0 if video_loss_weight is None else video_loss_weight)
+                audio_loss = audio_loss.mean() * (1.0 if audio_loss_weight is None else audio_loss_weight)
             loss = video_loss
-            if audio_tokens > 0:  # avoid NaN for no audio
+            if has_audio:
                 loss = loss + audio_loss
             return loss
         return loss_fn
