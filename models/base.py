@@ -10,6 +10,8 @@ sys.path.insert(0, os.path.join(os.path.abspath(os.path.dirname(__file__)), '../
 import peft
 import torch
 import torchaudio
+import av
+import numpy as np
 from torch import nn
 import torch.nn.functional as F
 import safetensors.torch
@@ -20,7 +22,7 @@ import accelerate
 from diffusers import FlowMatchEulerDiscreteScheduler
 from tqdm import tqdm
 
-from utils.common import is_main_process, VIDEO_EXTENSIONS, round_to_nearest_multiple, round_down_to_multiple, AUTOCAST_DTYPE, empty_cuda_cache
+from utils.common import is_main_process, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS, round_to_nearest_multiple, round_down_to_multiple, AUTOCAST_DTYPE, empty_cuda_cache
 import comfy.utils
 import comfy.sd
 import comfy.sd1_clip
@@ -96,6 +98,23 @@ class PreprocessMediaFile:
             audio = torchaudio.functional.resample(audio, source_sample_rate, self.audio_sample_rate)
         return audio
 
+    def load_audio_file(self, filepath):
+        # Decode a standalone audio file to [1, channels, samples] float + sample rate, matching
+        # the audio track path from VideoFromFile (PyAV with float planar resampler). Always
+        # converts to stereo: the audio VAE and packed sequence expect 2 channels.
+        with av.open(str(filepath)) as container:
+            stream = container.streams.audio[0]
+            resampler = av.audio.resampler.AudioResampler(format='fltp', layout='stereo')
+            chunks = []
+            for frame in container.decode(stream):
+                for resampled in resampler.resample(frame):
+                    chunks.append(resampled.to_ndarray())  # [channels, samples] float planar
+            for resampled in resampler.resample(None) or []:
+                chunks.append(resampled.to_ndarray())
+            waveform = np.concatenate(chunks, axis=1)
+            sample_rate = stream.rate
+        return torch.from_numpy(waveform.copy()).unsqueeze(0), sample_rate
+
     def extract_clips(self, video, audio, target_frames, video_clip_mode):
         # video is (channels, num_frames, height, width)
         frames = video.shape[1]
@@ -132,7 +151,9 @@ class PreprocessMediaFile:
 
     def __call__(self, spec, mask_filepath, size_bucket=None):
         extension = Path(spec[1]).suffix
-        is_video = (extension in VIDEO_EXTENSIONS)
+        # audio check first: some audio extensions (.m4a, .ogg) are also in imageio's video list
+        is_audio = self.support_audio and (extension in AUDIO_EXTENSIONS)
+        is_video = (not is_audio) and (extension in VIDEO_EXTENSIONS)
 
         if spec[0] is None:
             tar_f = None
@@ -145,7 +166,20 @@ class PreprocessMediaFile:
             filepath_or_file = tar_f.extractfile(str(spec[1]))
 
         audio = None
-        if is_video:
+        if is_audio:
+            assert self.support_audio
+            waveform, sample_rate = self.load_audio_file(filepath_or_file)  # [1, 2, T]
+            audio = self.convert_audio_sample_rate(waveform, sample_rate)
+            if size_bucket is not None:
+                num_frames = size_bucket[2]
+                height, width = size_bucket[1], size_bucket[0]
+            else:
+                num_frames = 1
+                height, width = self.round_height, self.round_width
+            # dummy black video with the bucket's frame count, so latents batch like real videos.
+            # The audio is what's trained (use video_loss_weight = 0).
+            video = [Image.new('RGB', (width, height))] * num_frames
+        elif is_video:
             assert self.support_video
             comfy_video = InputImpl.VideoFromFile(filepath_or_file)
             components = comfy_video.get_components()
@@ -204,7 +238,18 @@ class PreprocessMediaFile:
 
         # (num_frames, channels, height, width) -> (channels, num_frames, height, width)
         resized_video = torch.permute(resized_video, (1, 0, 2, 3))
-        if not is_video:
+        if is_audio:
+            # dummy video is only for shape/bucket compatibility. Audio length follows the size
+            # bucket's frame count (converted to samples) so all audio in a bucket has the same
+            # length, like videos do.
+            assert audio is not None
+            resized_video = resized_video[:, :frames_rounded, ...]
+            target_audio_samples = int(frames_rounded / self.framerate * self.audio_sample_rate)
+            if audio.shape[-1] < target_audio_samples:
+                audio = F.pad(audio, (0, target_audio_samples - audio.shape[-1]))
+            audio = audio[:, :, :target_audio_samples]
+            return [(resized_video, audio, mask)]
+        elif not is_video:
             return [(resized_video, None, mask)]
         else:
             items = self.extract_clips(resized_video, audio, frames_rounded, self.video_clip_mode)
@@ -516,6 +561,11 @@ class ModelWrapper:
     def load_model_if_needed(self):
         if self._model is None:
             self._model = self._load_fn()
+
+    def unload(self):
+        # Drop the reference so the model's weights (including CPU-resident ones) can be garbage collected.
+        # The model can be reloaded later via load_model_if_needed().
+        self._model = None
 
 
 def tokenize_with_weights(self, text:str, return_word_ids=False, **kwargs):
