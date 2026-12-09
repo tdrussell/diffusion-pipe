@@ -55,30 +55,41 @@ git submodule init
 git submodule update
 ```
 
-Install Miniconda: https://docs.anaconda.com/miniconda/
+Install uv: https://docs.astral.sh/uv/getting-started/installation/
+```
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
 
-Create the environment:
+Create the environment. uv will download Python 3.12 automatically if you don't have it. Run this from the diffusion-pipe directory:
 ```
-conda create -n diffusion-pipe python=3.12
-conda activate diffusion-pipe
+uv venv --python 3.12
+source .venv/bin/activate
 ```
+You need to activate the environment (`source .venv/bin/activate`) in every new shell before training.
 
 Install PyTorch first. It is not listed in the requirements file, because certain GPUs sometimes need different versions of PyTorch or CUDA, and you might have to find a combination that works for your hardware. As of this writing (October 26, 2025), PyTorch 2.9.0 with CUDA 12.8 works on my 4090, and is compatible with the current latest flash-attn 2.8.3:
 ```
-pip install torch torchvision
+uv pip install torch torchvision
 ```
+To get a specific CUDA build, use the matching index, e.g. `uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128`. See https://pytorch.org/get-started/locally/.
 
-Install nvcc: https://anaconda.org/nvidia/cuda-nvcc. Probably try to make it match the CUDA version of PyTorch.
+Install nvcc (the CUDA compiler). Deepspeed and Flash Attention need it to compile CUDA code. Try to match the CUDA version of PyTorch (check with `python -c "import torch; print(torch.version.cuda)"`). Any of these work:
+- Your Linux distro's CUDA toolkit package, or NVIDIA's installer: https://developer.nvidia.com/cuda-downloads
+- conda, if you already use it: https://anaconda.org/nvidia/cuda-nvcc
+
+If nvcc isn't on your `PATH`, set `CUDA_HOME` to the toolkit directory (e.g. `export CUDA_HOME=/usr/local/cuda`).
 
 Install the rest of the dependencies:
 ```
-pip install -r requirements.txt
+uv pip install -r requirements.txt
 ```
 
-(Optional) Install Flash Attention. It's not in the requirements file. Some models need it.
+(Optional) Install Flash Attention. It's not in the requirements file. Some models need it. It builds against your installed PyTorch, so build isolation has to be disabled:
 ```
-pip install flash-attn
+uv pip install flash-attn --no-build-isolation
 ```
+
+If you prefer conda or a plain venv, that works too: create a Python 3.12 environment and use `pip install` in place of `uv pip install` in the commands above.
 
 ## Updating
 ```
@@ -88,7 +99,7 @@ git submodule update
 Make sure to run `git submodule update` in case any submodule has been updated to a new commit.
 
 ### Updating dependencies
-Most dependencies are intentionally left unpinned in the requirements.txt file. If you want to update them to the latest version, you can run ```pip install -r requirements.txt -U```.
+Most dependencies are intentionally left unpinned in the requirements.txt file. If you want to update them to the latest version, you can run ```uv pip install -r requirements.txt -U``` (with the environment activated).
 
 ## Dataset preparation
 A dataset consists of one or more directories containing image or video files, and corresponding captions. You can mix images and videos in the same directory, but it's probably a good idea to separate them in case you need to specify certain settings on a per-directory basis. Caption files should be .txt files with the same base name as the corresponding media file, e.g. image1.png should have caption file image1.txt in the same directory. If a media file doesn't have a matching caption file, a warning is printed, but training will proceed with an empty caption.
