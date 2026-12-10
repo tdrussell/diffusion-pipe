@@ -275,7 +275,8 @@ def collate(examples: list) -> dict:
         out['ref_pixels'] = [ex['ref_pixels'] for ex in examples]
     out['caption'] = [ex['caption'] for ex in examples]
     out['is_video'] = [ex['is_video'] for ex in examples]
-    out['extra'] = {k: [ex['extra'][k] for ex in examples] for k in examples[0]['extra']}
+    extra_keys = sorted({k for ex in examples for k in ex['extra']})
+    out['extra'] = {k: [ex['extra'].get(k) for ex in examples] for k in extra_keys}   # None where a directory lacks it
     return out
 
 
