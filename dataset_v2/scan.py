@@ -177,7 +177,15 @@ class Entry:
 
 def list_tree(root: str, storage, reader: SourceReader, threads: int, exclude=None, progress_desc=None) -> list[Entry]:
     """Recursively list files under root, expanding containers into their members. Rejects compressed tars."""
-    files = list(storage.list_dir_recursive(root, exclude=exclude)) if hasattr(storage, 'list_dir_recursive') else []
+    bar = None
+    if progress_desc:
+        from tqdm import tqdm
+        bar = tqdm(desc=progress_desc, unit=' files', dynamic_ncols=True, leave=False)
+    try:
+        files = list(storage.list_dir_recursive(root, exclude=exclude, on_progress=bar.update if bar is not None else None))
+    finally:
+        if bar is not None:
+            bar.close()
     for f in files:
         if f.relpath.lower().endswith(REJECTED_SUFFIXES):
             raise ListingError(f'{os.path.join(root, f.relpath)}: compressed tar files (.tar.gz/.tgz) are not supported; '

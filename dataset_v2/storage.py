@@ -116,9 +116,10 @@ class LocalStorage:
     def __setstate__(self, s):
         self.__init__(s['fd_cache_size'], s['list_threads'])
 
-    def list_dir_recursive(self, root: str, exclude=None) -> Iterator[FileStat]:
+    def list_dir_recursive(self, root: str, exclude=None, on_progress=None) -> Iterator[FileStat]:
         """Recursive listing in a thread pool. Hidden entries (leading '.') are skipped.
-        exclude(relpath, is_dir) -> bool can prune more. Yields files only (is_dir=False), in no particular order."""
+        exclude(relpath, is_dir) -> bool can prune more. on_progress(n_files) is called as files are found.
+        Yields files only (is_dir=False), in no particular order."""
         root = root.rstrip('/') or '/'
         results = []
         lock = threading.Lock()
@@ -146,6 +147,8 @@ class LocalStorage:
                 with lock:
                     results.extend(out)
                     pending[0] += len(subdirs)
+                if on_progress is not None and out:
+                    on_progress(len(out))
                 for s in subdirs:
                     pool.submit(scan, s)
             except BaseException as ex:  # noqa
