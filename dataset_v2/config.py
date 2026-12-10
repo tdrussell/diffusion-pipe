@@ -1,0 +1,431 @@
+"""Parse and validate dataset.toml and the dataset-related training config keys (design §3)."""
+import math
+import os
+import re
+import warnings
+from dataclasses import dataclass, field
+
+import numpy as np
+import toml
+
+from .keys import h128
+
+
+class ConfigError(ValueError):
+    pass
+
+
+AR_KEYS = ('min_ar', 'max_ar', 'num_ar_buckets', 'ar_buckets')
+RES_KEYS = ('resolutions',) + AR_KEYS
+
+# Keys that can be set at the top level and overridden per directory.
+DIR_KEYS = {
+    'resolutions', 'min_ar', 'max_ar', 'num_ar_buckets', 'ar_buckets', 'frame_buckets', 'size_buckets',
+    'video_clip_mode', 'caption_prefix', 'tag_shuffle_variants', 'tag_shuffle_delimiter', 'skip_empty_caption',
+    'caption_dropout', 'num_repeats', 'sampling_weight', 'control_path', 'mask_path', 'metadata_file',
+}
+DIR_ONLY_KEYS = {'path'}
+TOP_ONLY_KEYS = {'sampling', 'seed', 'cache_root', 'directory'}
+
+LEGACY_KEYS = {
+    'enable_ar_bucket': 'AR bucketing is enabled by setting any of min_ar/max_ar/num_ar_buckets/ar_buckets at the top level',
+    'cache_shuffle_num': 'use tag_shuffle_variants',
+    'shuffle_tags': 'use tag_shuffle_variants',
+    'cache_shuffle_delimiter': 'use tag_shuffle_delimiter',
+    'online_captions': 'use metadata_file (jsonl/parquet)',
+    'uncond_fraction': 'use caption_dropout (dataset config, per directory)',
+    'map_num_proc': 'use caching_num_workers in the training config',
+    'default_mask_file': 'dropped',
+    'subsample_ratio': 'dropped',
+    'shuffle_metadata': 'dropped',
+}
+
+VIDEO_CLIP_MODES = ('single_beginning', 'single_middle')
+
+
+@dataclass(frozen=True)
+class DirectoryConfig:
+    path: str                       # resolved absolute path
+    control_paths: tuple            # resolved absolute paths
+    mask_path: str | None
+    metadata_file: str | None       # resolved absolute path
+    mode: str                       # 'ar' | 'free' | 'sized'
+    resolutions: tuple              # ((w, h), ...) sorted by area; empty in sized mode
+    ars: tuple                      # AR list (3 decimals) in 'ar' mode; empty otherwise
+    frame_buckets: tuple            # raw (1 added, sorted, deduped); alignment depends on the spec
+    size_buckets: tuple             # ((w, h, frames), ...) in sized mode
+    video_clip_mode: str
+    caption_prefix: str
+    tag_shuffle_variants: int
+    tag_shuffle_delimiter: str
+    skip_empty_caption: bool
+    caption_dropout: float
+    num_repeats: float
+    sampling_weight: float
+    cache_dir: str
+    index: int                      # position in the toml (for messages only)
+
+    @property
+    def num_resolutions(self) -> int:
+        return 1 if self.mode == 'sized' else len(self.resolutions)
+
+    def listing_settings(self):
+        return (self.path, list(self.control_paths), self.mask_path, self.metadata_file)
+
+    def d_hash(self) -> int:
+        """Stable id for this directory, independent of its position in the toml."""
+        return int.from_bytes(h128('dir', *self.listing_settings())[:8], 'little') & 0x7FFF_FFFF_FFFF_FFFF
+
+    def name(self) -> str:
+        return f'[[directory]] #{self.index} ({self.path})'
+
+    def caption_settings(self):
+        return (self.caption_prefix, self.tag_shuffle_variants, self.tag_shuffle_delimiter, self.skip_empty_caption)
+
+
+@dataclass(frozen=True)
+class DatasetConfig:
+    directories: tuple
+    sampling: str
+    seed: int
+    cache_root: str | None
+    source: str | None = None
+
+
+def _sanitize(name: str) -> str:
+    return re.sub(r'[^A-Za-z0-9._-]', '_', name) or 'dataset'
+
+
+def cache_dir_for(path: str, cache_root: str | None) -> str:
+    if cache_root is None:
+        return os.path.join(path, 'cache')
+    return os.path.join(cache_root, f'{_sanitize(os.path.basename(path))}-{h128(path).hex()[:12]}')
+
+
+def _resolve_path(p, base_dir):
+    p = os.path.expanduser(str(p))
+    if not os.path.isabs(p):
+        p = os.path.join(base_dir, p)
+    return os.path.realpath(p)
+
+
+def _normalize_resolutions(values, where):
+    if not isinstance(values, (list, tuple)) or len(values) == 0:
+        raise ConfigError(f'{where}: resolutions must be a non-empty list')
+    out = []
+    for r in values:
+        if isinstance(r, (list, tuple)):
+            if len(r) != 2:
+                raise ConfigError(f'{where}: resolution {r!r} must be a side length or [w, h]')
+            w, h = int(r[0]), int(r[1])
+        elif isinstance(r, (int, float)):
+            w = h = int(r)
+        else:
+            raise ConfigError(f'{where}: invalid resolution {r!r}')
+        if w <= 0 or h <= 0:
+            raise ConfigError(f'{where}: resolution {r!r} must be positive')
+        out.append((w, h))
+    out = sorted(set(out), key=lambda wh: (wh[0] * wh[1], wh))
+    return tuple(out)
+
+
+def _ar_list(cfg, where):
+    if 'ar_buckets' in cfg:
+        ars = []
+        for a in cfg['ar_buckets']:
+            if isinstance(a, (list, tuple)):
+                if len(a) != 2:
+                    raise ConfigError(f'{where}: ar_buckets entry {a!r} must be a ratio or [w, h]')
+                a = a[0] / a[1]
+            if a <= 0:
+                raise ConfigError(f'{where}: ar_buckets entry {a!r} must be positive')
+            ars.append(float(a))
+    else:
+        ars = np.geomspace(float(cfg['min_ar']), float(cfg['max_ar']), int(cfg['num_ar_buckets'])).tolist()
+    ars = sorted(set(round(a, 3) for a in ars))
+    if not ars:
+        raise ConfigError(f'{where}: empty AR bucket list')
+    return tuple(ars)
+
+
+def _check_unknown(d: dict, allowed: set, where: str):
+    for k in d:
+        if k not in allowed:
+            msg = f'{where}: unknown key {k!r}'
+            if k in LEGACY_KEYS:
+                msg += f' (legacy key: {LEGACY_KEYS[k]})'
+            else:
+                msg += '. Legacy key mapping: ' + '; '.join(f'{a}: {b}' for a, b in LEGACY_KEYS.items())
+            raise ConfigError(msg)
+
+
+def parse_dataset_config(cfg: dict, base_dir: str | None = None, source: str | None = None) -> DatasetConfig:
+    """Parse a dataset.toml dict. Relative paths are resolved against base_dir (default: cwd)."""
+    base_dir = base_dir or os.getcwd()
+    cfg = dict(cfg)
+    _check_unknown(cfg, DIR_KEYS | TOP_ONLY_KEYS, 'dataset config (top level)')
+    for k in DIR_ONLY_KEYS:
+        if k in cfg:
+            raise ConfigError(f'dataset config: {k!r} must be set inside a [[directory]] table')
+
+    sampling = cfg.get('sampling', 'fixed')
+    if sampling not in ('fixed', 'random'):
+        raise ConfigError(f"dataset config: sampling must be 'fixed' or 'random', got {sampling!r}")
+    seed = int(cfg.get('seed', 0))
+    cache_root = _resolve_path(cfg['cache_root'], base_dir) if cfg.get('cache_root') is not None else None
+
+    top_sized = 'size_buckets' in cfg
+    top_res = any(k in cfg for k in RES_KEYS)
+    if top_sized and top_res:
+        raise ConfigError('dataset config (top level): size_buckets cannot be combined with resolutions or AR keys')
+    ar_enabled = any(k in cfg for k in AR_KEYS)
+
+    dirs_raw = cfg.get('directory', [])
+    if not isinstance(dirs_raw, list) or not dirs_raw:
+        raise ConfigError('dataset config: at least one [[directory]] is required')
+
+    directories = []
+    for i, d in enumerate(dirs_raw):
+        where = f'[[directory]] #{i}'
+        if not isinstance(d, dict):
+            raise ConfigError(f'{where}: must be a table')
+        _check_unknown(d, DIR_KEYS | DIR_ONLY_KEYS, where)
+        if 'path' not in d:
+            raise ConfigError(f'{where}: path is required')
+        path = _resolve_path(d['path'], base_dir)
+        where = f'[[directory]] #{i} ({path})'
+        if not os.path.isdir(path):
+            raise ConfigError(f'{where}: path does not exist or is not a directory')
+
+        dir_sized = 'size_buckets' in d
+        dir_res = any(k in d for k in RES_KEYS)
+        if dir_sized and dir_res:
+            raise ConfigError(f'{where}: size_buckets cannot be combined with resolutions or AR keys')
+        if any(k in d for k in AR_KEYS) and not ar_enabled:
+            raise ConfigError(f'{where}: AR bucketing cannot be turned on per directory; set the AR keys at the top level')
+
+        def get(key, default=None):
+            return d[key] if key in d else cfg.get(key, default)
+
+        if dir_sized or (top_sized and not dir_res):
+            mode = 'sized'
+        else:
+            mode = 'ar' if ar_enabled else 'free'
+
+        resolutions, ars, size_buckets = (), (), ()
+        if mode == 'sized':
+            sb = get('size_buckets')
+            if not isinstance(sb, list) or not sb:
+                raise ConfigError(f'{where}: size_buckets must be a non-empty list of [w, h, frames]')
+            out = []
+            for b in sb:
+                if not isinstance(b, (list, tuple)) or len(b) != 3 or any(int(x) <= 0 for x in b):
+                    raise ConfigError(f'{where}: size bucket {b!r} must be [w, h, frames] with positive values')
+                out.append(tuple(int(x) for x in b))
+            size_buckets = tuple(sorted(set(out), key=lambda t: (t[2], t[0], t[1])))
+        else:
+            if get('resolutions') is None:
+                raise ConfigError(f'{where}: resolutions (or size_buckets) must be set')
+            resolutions = _normalize_resolutions(get('resolutions'), where)
+            if mode == 'ar':
+                eff = {k: get(k) for k in AR_KEYS if get(k) is not None}
+                if 'ar_buckets' in eff:
+                    extra = [k for k in ('min_ar', 'max_ar', 'num_ar_buckets') if k in eff]
+                    if extra:
+                        raise ConfigError(f'{where}: ar_buckets cannot be combined with {extra}')
+                else:
+                    missing = [k for k in ('min_ar', 'max_ar', 'num_ar_buckets') if k not in eff]
+                    if missing:
+                        raise ConfigError(f'{where}: AR bucketing needs min_ar, max_ar and num_ar_buckets (or ar_buckets); missing {missing}')
+                    if not (0 < float(eff['min_ar']) <= float(eff['max_ar'])) or int(eff['num_ar_buckets']) < 1:
+                        raise ConfigError(f'{where}: need 0 < min_ar <= max_ar and num_ar_buckets >= 1')
+                ars = _ar_list(eff, where)
+
+        fb = get('frame_buckets', [1])
+        if not isinstance(fb, list) or any(int(f) < 1 for f in fb):
+            raise ConfigError(f'{where}: frame_buckets must be a list of positive ints')
+        frame_buckets = tuple(sorted(set([1] + [int(f) for f in fb])))
+
+        clip_mode = get('video_clip_mode', 'single_beginning')
+        if clip_mode not in VIDEO_CLIP_MODES:
+            raise ConfigError(f'{where}: video_clip_mode must be one of {VIDEO_CLIP_MODES}')
+
+        num_repeats = float(get('num_repeats', 1))
+        if num_repeats <= 0:
+            raise ConfigError(f'{where}: num_repeats must be > 0')
+        sampling_weight = float(get('sampling_weight', 1.0))
+        if sampling_weight < 0:
+            raise ConfigError(f'{where}: sampling_weight must be >= 0')
+        caption_dropout = float(get('caption_dropout', 0.0))
+        if not (0 <= caption_dropout < 1):
+            raise ConfigError(f'{where}: caption_dropout must be in [0, 1)')
+        if sampling == 'random' and num_repeats != 1:
+            warnings.warn(f'{where}: num_repeats is ignored in random sampling mode')
+            num_repeats = 1.0
+        if sampling == 'fixed' and sampling_weight != 1.0:
+            warnings.warn(f'{where}: sampling_weight is ignored in fixed sampling mode')
+            sampling_weight = 1.0
+        tsv = int(get('tag_shuffle_variants', 0))
+        if tsv < 0:
+            raise ConfigError(f'{where}: tag_shuffle_variants must be >= 0')
+
+        cp = get('control_path')
+        if cp is None:
+            control_paths = ()
+        else:
+            control_paths = tuple(_resolve_path(p, base_dir) for p in ([cp] if isinstance(cp, str) else cp))
+        for p in control_paths:
+            if not os.path.isdir(p):
+                raise ConfigError(f'{where}: control_path {p} does not exist or is not a directory')
+        mask_path = _resolve_path(get('mask_path'), base_dir) if get('mask_path') is not None else None
+        if mask_path is not None and not os.path.isdir(mask_path):
+            raise ConfigError(f'{where}: mask_path {mask_path} does not exist or is not a directory')
+        mf = get('metadata_file')
+        metadata_file = _resolve_path(mf, path) if mf is not None else None
+        if metadata_file is not None:
+            if not os.path.isfile(metadata_file):
+                raise ConfigError(f'{where}: metadata_file {metadata_file} does not exist')
+            if not metadata_file.endswith(('.parquet', '.jsonl')):
+                raise ConfigError(f'{where}: metadata_file must be .parquet or .jsonl')
+
+        directories.append(DirectoryConfig(
+            path=path, control_paths=control_paths, mask_path=mask_path, metadata_file=metadata_file,
+            mode=mode, resolutions=resolutions, ars=ars, frame_buckets=frame_buckets, size_buckets=size_buckets,
+            video_clip_mode=clip_mode, caption_prefix=str(get('caption_prefix', '')),
+            tag_shuffle_variants=tsv, tag_shuffle_delimiter=str(get('tag_shuffle_delimiter', ', ')),
+            skip_empty_caption=bool(get('skip_empty_caption', True)), caption_dropout=caption_dropout,
+            num_repeats=num_repeats, sampling_weight=sampling_weight,
+            cache_dir=cache_dir_for(path, cache_root), index=i,
+        ))
+
+    modes = {d.mode for d in directories}
+    if 'free' in modes and len(modes) > 1:
+        raise ConfigError('dataset config: free mode (no AR bucketing) directories cannot be mixed with exact-shape '
+                          '(AR bucketing or size_buckets) directories')
+    seen = {}
+    for d in directories:
+        k = repr(d.listing_settings())
+        if k in seen:
+            raise ConfigError(f'{d.name()}: same path and listing settings as [[directory]] #{seen[k]}; use num_repeats instead')
+        seen[k] = d.index
+
+    return DatasetConfig(directories=tuple(directories), sampling=sampling, seed=seed, cache_root=cache_root, source=source)
+
+
+def load_dataset_config(path: str) -> DatasetConfig:
+    path = os.path.realpath(path)
+    with open(path) as f:
+        cfg = toml.load(f)
+    return parse_dataset_config(cfg, base_dir=os.path.dirname(path), source=path)
+
+
+def with_eval_overrides(ds: DatasetConfig) -> DatasetConfig:
+    """Eval datasets force caption_dropout = 0."""
+    import dataclasses
+    return dataclasses.replace(ds, directories=tuple(dataclasses.replace(d, caption_dropout=0.0) for d in ds.directories))
+
+
+# ---------------------------------------------------------------- training config
+
+
+def _parse_bs(v, name):
+    if v is None:
+        return None
+    if isinstance(v, int):
+        if v < 1:
+            raise ConfigError(f'{name} must be >= 1')
+        return int(v)
+    if isinstance(v, list):
+        out = []
+        for e in v:
+            if not isinstance(e, (list, tuple)) or len(e) != 2:
+                raise ConfigError(f'{name}: entries must be [resolution, batch_size]')
+            r, bs = e
+            side = math.sqrt(r[0] * r[1]) if isinstance(r, (list, tuple)) else float(r)
+            out.append((side, int(bs)))
+        if not out:
+            raise ConfigError(f'{name} must not be empty')
+        return tuple(out)
+    raise ConfigError(f'{name} must be an int or a list of [resolution, batch_size]')
+
+
+@dataclass(frozen=True)
+class TrainingDataConfig:
+    dataset: str
+    eval_datasets: tuple = ()                     # ((name, path), ...)
+    micro_batch_size_per_gpu: object = 1
+    image_micro_batch_size_per_gpu: object = None
+    gradient_accumulation_steps: int = 1
+    caching_batch_size: int = 8
+    video_caching_batch_size: int = 1
+    text_encoder_caching_batch_size: int = 32
+    caching_num_workers: int = 8
+    scan_threads: int = 32
+    num_dataloader_workers: int = 2
+    iteration_order_dir: str | None = None
+
+
+def parse_training_config(cfg: dict, base_dir: str | None = None) -> TrainingDataConfig:
+    if 'dataset' not in cfg:
+        raise ConfigError('training config: dataset is required')
+    base_dir = base_dir or os.getcwd()
+
+    def p(x):
+        return x if os.path.isabs(os.path.expanduser(x)) else (x if os.path.exists(x) else os.path.join(base_dir, x))
+
+    evals = []
+    for e in cfg.get('eval_datasets', []):
+        if not isinstance(e, dict) or 'name' not in e or 'config' not in e:
+            raise ConfigError('training config: eval_datasets entries must be {name = ..., config = ...}')
+        evals.append((str(e['name']), p(e['config'])))
+    cbs = int(cfg.get('caching_batch_size', 8))
+    return TrainingDataConfig(
+        dataset=p(cfg['dataset']),
+        eval_datasets=tuple(evals),
+        micro_batch_size_per_gpu=_parse_bs(cfg.get('micro_batch_size_per_gpu', 1), 'micro_batch_size_per_gpu'),
+        image_micro_batch_size_per_gpu=_parse_bs(cfg.get('image_micro_batch_size_per_gpu'), 'image_micro_batch_size_per_gpu'),
+        gradient_accumulation_steps=int(cfg.get('gradient_accumulation_steps', 1)),
+        caching_batch_size=cbs,
+        video_caching_batch_size=int(cfg.get('video_caching_batch_size', 1)),
+        text_encoder_caching_batch_size=int(cfg.get('text_encoder_caching_batch_size', cbs)),
+        caching_num_workers=int(cfg.get('caching_num_workers', 8)),
+        scan_threads=int(cfg.get('scan_threads', 32)),
+        num_dataloader_workers=int(cfg.get('num_dataloader_workers', 2)),
+        iteration_order_dir=cfg.get('iteration_order_dir'),
+    )
+
+
+def load_training_config(path: str) -> tuple[dict, TrainingDataConfig]:
+    with open(path) as f:
+        cfg = toml.load(f)
+    return cfg, parse_training_config(cfg, base_dir=os.path.dirname(os.path.realpath(path)))
+
+
+def lookup_bs(spec, side: float) -> int:
+    if isinstance(spec, int):
+        return spec
+    best = min(spec, key=lambda e: (abs(e[0] - side), e[0]))
+    return best[1]
+
+
+@dataclass(frozen=True)
+class BatchConfig:
+    micro_batch_size_per_gpu: object = 1
+    image_micro_batch_size_per_gpu: object = None
+    grad_accum: int = 1
+    dp_world: int = 1
+
+    @classmethod
+    def from_training_config(cls, t: TrainingDataConfig, dp_world: int):
+        return cls(t.micro_batch_size_per_gpu, t.image_micro_batch_size_per_gpu, t.gradient_accumulation_steps, dp_world)
+
+    def micro_bs(self, side: float, frames: int) -> int:
+        if frames == 1 and self.image_micro_batch_size_per_gpu is not None:
+            return lookup_bs(self.image_micro_batch_size_per_gpu, side)
+        return lookup_bs(self.micro_batch_size_per_gpu, side)
+
+    def per_rank(self, side: float, frames: int) -> int:
+        return self.micro_bs(side, frames) * self.grad_accum
+
+    def gbs(self, side: float, frames: int) -> int:
+        return self.per_rank(side, frames) * self.dp_world
