@@ -26,7 +26,8 @@ from .plan import (FragmentBuilder, concat_fragments, empty_te_key, item_caption
 from .scan import Manifest, SourceReader, ensure_manifest, listing_dir, listing_fingerprint
 from .spec import DatasetSpec, LatentEncodeBatch, TextEncodeBatch, validate_spec
 from .storage import LocalStorage, default_storage
-from .store import STATUS_OK, KeyIndex, StoreLock, StoreWriter, merge_store, read_arrow, read_record_bytes
+from .store import (STATUS_OK, KeyIndex, StoreLock, StoreWriter, gc_plan, gc_store, merge_store, read_arrow,
+                    read_record_bytes)
 
 ITEM_CHUNK = 50_000
 
@@ -766,3 +767,77 @@ def run_caching(datasets: list, spec: DatasetSpec, opts: CacheOptions | None = N
     port = _free_port()
     import torch.multiprocessing as mp
     mp.spawn(_rank_entry, args=(num_procs, port, datasets, spec, opts, device_type), nprocs=num_procs, join=True)
+
+
+# ---------------------------------------------------------------- garbage collection (--gc)
+
+
+def _fmt_bytes(n):
+    for u in ('B', 'KiB', 'MiB', 'GiB', 'TiB'):
+        if n < 1024 or u == 'TiB':
+            return f'{n:.1f} {u}' if u != 'B' else f'{n} B'
+        n /= 1024
+
+
+def run_gc(datasets: list, spec: DatasetSpec, yes: bool = False, input_fn=input) -> dict:
+    """Delete records not referenced by the current config's plans, and plans other than the current ones (§7.6).
+    Every current plan must exist (run caching first)."""
+    import shutil
+    from .plan import load_plan
+    validate_spec(spec)
+    storage = default_storage()
+    dirs = collect_directories(datasets)
+    by_model = OrderedDict()
+    for d in dirs:
+        by_model.setdefault(model_dir(d, spec), []).append(d)
+    locks = []
+    try:
+        for md in by_model:
+            locks.append(StoreLock(os.path.join(md, '.lock'), os.path.dirname(md)).acquire())
+        actions = []
+        for md, ds in by_model.items():
+            keep = defaultdict(set)
+            current_plans = set()
+            for d in ds:
+                p = load_plan(d, spec)        # raises DatasetNotCachedError if not cached
+                current_plans.add(p.plan_fp)
+                keep['latents'].update(p.meta['packs']['latents'])
+                for i, te in spec.cached_text_encoders():
+                    keep[f'te_{i}_{te.name}'].update(p.meta['packs'][f'te{i}'])
+            stores = ['latents'] + [f'te_{i}_{te.name}' for i, te in spec.cached_text_encoders()]
+            for s in stores:
+                sd = os.path.join(md, s)
+                if os.path.isdir(sd):
+                    merge_store(sd, storage)
+                    gp = gc_plan(sd, keep[s])
+                    if gp['packs']:
+                        actions.append(('store', sd, keep[s], gp['bytes'], len(gp['packs'])))
+            pd = os.path.join(md, 'plans')
+            for fp in sorted(os.listdir(pd)) if os.path.isdir(pd) else []:
+                if fp not in current_plans:
+                    path = os.path.join(pd, fp)
+                    size = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(path) for f in fs)
+                    actions.append(('plan', path, None, size, 1))
+        total = sum(a[3] for a in actions)
+        if not actions:
+            log('gc: nothing to delete')
+            return {'deleted_bytes': 0, 'actions': []}
+        for kind, path, _, size, n in actions:
+            what = f'{n} unreferenced pack(s) in {path}' if kind == 'store' else f'stale plan {path}'
+            log(f'gc: will delete {what}: {_fmt_bytes(size)}')
+        log(f'gc: total {_fmt_bytes(total)}')
+        if not yes:
+            ans = input_fn('Delete? [y/N] ').strip().lower()
+            if ans not in ('y', 'yes'):
+                log('gc: aborted')
+                return {'deleted_bytes': 0, 'actions': actions, 'aborted': True}
+        for kind, path, keep, _, _ in actions:
+            if kind == 'store':
+                gc_store(path, keep, storage)
+            else:
+                shutil.rmtree(path)
+        log(f'gc: deleted {_fmt_bytes(total)}')
+        return {'deleted_bytes': total, 'actions': actions}
+    finally:
+        for l in locks:
+            l.release()

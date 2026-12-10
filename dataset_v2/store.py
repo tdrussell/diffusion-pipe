@@ -319,3 +319,41 @@ class StoreLock:
 
     def __exit__(self, *a):
         self.release()
+
+
+# ---------------------------------------------------------------- garbage collection
+
+
+def gc_plan(store_dir: str, keep_packs: set) -> dict:
+    """What gc_store would delete: {'packs': [names], 'bytes': n}."""
+    pdir = os.path.join(store_dir, 'packs')
+    names = sorted(os.listdir(pdir)) if os.path.isdir(pdir) else []
+    dead = [n for n in names if n not in keep_packs]
+    return {'packs': dead, 'bytes': sum(os.path.getsize(os.path.join(pdir, n)) for n in dead)}
+
+
+def gc_store(store_dir: str, keep_packs: set, storage=None) -> dict:
+    """Delete packs not in keep_packs, and the index rows that point into them. Call with the store lock held.
+    Order: new index (rows removed) → index.json (entries nulled) → delete pack files. A crash in between leaves
+    only unreferenced files or stale json entries, never index rows pointing at missing packs."""
+    storage = storage or default_storage()
+    merge_store(store_dir, storage)
+    plan = gc_plan(store_dir, keep_packs)
+    dead = set(plan['packs'])
+    if not dead:
+        return plan
+    packs = _load_pack_table(store_dir)
+    dead_ids = np.array([i for i, p in enumerate(packs) if p in dead], np.uint32)
+    index_path = os.path.join(store_dir, 'index.arrow')
+    if os.path.exists(index_path):
+        t = read_arrow(index_path)
+        pid = col_np(t, 'pack_id')
+        keep = ~np.isin(pid, dead_ids)
+        cols = {c: col_np(t, c)[keep] for c in INDEX_SCHEMA.names}
+        nt = pa.table({c: pa.array(cols[c], INDEX_SCHEMA.field(c).type) for c in INDEX_SCHEMA.names}, schema=INDEX_SCHEMA)
+        write_arrow(storage, index_path, nt)
+    packs = [None if p in dead else p for p in packs]
+    storage.write_atomic(os.path.join(store_dir, 'index.json'), json.dumps({'packs': packs}).encode())
+    for n in sorted(dead):
+        storage.delete(os.path.join(store_dir, 'packs', n))
+    return plan
