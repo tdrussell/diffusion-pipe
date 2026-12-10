@@ -69,9 +69,9 @@ You need to activate the environment (`source .venv/bin/activate`) in every new 
 
 Install PyTorch first. It is not listed in the requirements file, because certain GPUs sometimes need different versions of PyTorch or CUDA, and you might have to find a combination that works for your hardware. As of this writing (October 26, 2025), PyTorch 2.9.0 with CUDA 12.8 works on my 4090, and is compatible with the current latest flash-attn 2.8.3:
 ```
-uv pip install torch torchvision
+uv pip install torch torchvision torchaudio
 ```
-To get a specific CUDA build, use the matching index, e.g. `uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128`. See https://pytorch.org/get-started/locally/.
+To get a specific CUDA build, use the matching index, e.g. `uv pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128`. See https://pytorch.org/get-started/locally/.
 
 Install nvcc (the CUDA compiler). Deepspeed and Flash Attention need it to compile CUDA code. Try to match the CUDA version of PyTorch (check with `python -c "import torch; print(torch.version.cuda)"`). Any of these work:
 - Your Linux distro's CUDA toolkit package, or NVIDIA's installer: https://developer.nvidia.com/cuda-downloads

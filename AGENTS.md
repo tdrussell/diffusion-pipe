@@ -1,0 +1,57 @@
+# AGENTS.md
+
+Notes for AI agents working in diffusion-pipe: a DeepSpeed pipeline-parallel trainer for diffusion models (LoRA and full fine-tuning). The README covers user-facing setup and usage; this file covers what you need to change the code safely.
+
+## Verifying changes
+
+- There is no test suite, linter, or CI. `test/` is a single manual DeepSpeed script, `tools/` holds one-off VAE/model check scripts, and `examples/` holds configs.
+- Almost nothing imports without an NVIDIA GPU: `utils/dataset.py` and every model import `comfy.model_management`, which initializes CUDA at import time. On a machine without a GPU, the only available check is:
+  ```
+  python -m compileall -q models utils optimizers train.py
+  ```
+  Real verification is a training run on a GPU. If you can't run one, say so rather than claiming the change works.
+- Python 3.12+ is required (`utils/cache.py` uses `sqlite3.connect(autocommit=...)`).
+- Run everything from the repo root. Code relies on relative paths and inserts `submodules/ComfyUI` into `sys.path`. Launch command:
+  ```
+  deepspeed --num_gpus=1 train.py --deepspeed --config examples/<config>.toml
+  ```
+
+## Architecture
+
+- `train.py` loads the TOML config, fills defaults in `set_config_defaults()`, picks the model class from an `if/elif` chain on `config['model']['type']`, builds and caches datasets, then wraps `model.to_layers()` in a DeepSpeed `PipelineModule` (`utils/pipeline.py`) and runs the training loop.
+- `utils/dataset.py`: dataset loading, aspect-ratio/size bucketing, multi-process caching of latents and text embeddings, and the pipeline-aware dataloader. `utils/cache.py` is the on-disk cache (sqlite metadata + sharded `.bin` files, keyed by a fingerprint).
+- `utils/saver.py`: model/adapter saving and DeepSpeed checkpointing. `utils/offloading.py`: block swapping (`ModelOffloader`). `optimizers/`: custom optimizers.
+- `models/`: one file per model family. Two base classes in `models/base.py`:
+  - `BasePipeline`: older models built on Diffusers or the original code vendored in `submodules/`.
+  - `ComfyPipeline`: Z-Image and every later model. Loads VAE, text encoders, and diffusion model through the ComfyUI submodule, supports training adapters on quantized weights, and saves LoRAs in ComfyUI format (`diffusion_model.` prefix). **New models should use `ComfyPipeline`**; `models/z_image.py` and `models/krea2.py` are compact examples.
+
+### Model class contract
+
+- `name`: also the cache directory name (`<dataset_dir>/cache/<name>`). Renaming it silently invalidates users' caches.
+- `adapter_target_modules`, `checkpointable_layers`, `keep_in_high_precision`: class attributes used by LoRA targeting, activation checkpointing, and dtype casting.
+- `prepare_inputs(inputs, timestep_quantile=None)` returns `(model_inputs_tuple, (target, mask))`. `timestep_quantile` is used by eval to get deterministic timesteps.
+- `to_layers()` returns a list of `nn.Module`s that each take and return a **tuple of tensors** (wrap outputs in `make_contiguous`). These tuples are sent between GPUs by pipeline parallelism, so:
+  - only tensors, no Python objects (convert sizes etc. to tensors and back, as `z_image.py` does);
+  - shapes must be consistent across micro-batches (dynamic padding is deliberately disabled in some models for this reason);
+  - floating-point inputs to the first layer get `requires_grad_(True)` so activation checkpointing works.
+- Block swapping: implement `enable_block_swap`, `prepare_block_swap_training`, `prepare_block_swap_inference` using `ModelOffloader`.
+
+## Gotchas
+
+- **Keep model imports lazy in `train.py`.** Modules do `from utils.common import AUTOCAST_DTYPE`, which captures the value at import time, and `train.py` sets `common.AUTOCAST_DTYPE` only after reading the config. `dataset_util.UNCOND_FRACTION` and `NUM_PROC` are module globals set the same way. Moving model imports to the top of `train.py` breaks this.
+- **Heavy monkeypatching** of DeepSpeed, PEFT, and ComfyUI lives in `utils/patches.py`, `models/base.py`, and `train.py`. Check these before assuming library code behaves as documented.
+- **ComfyUI submodule bumps frequently break models** (see the many "fix X for newest ComfyUI" commits). After bumping, review the models that reach into `comfy.*` internals.
+- **Cache-affecting changes**: if you change what gets cached (latent scaling, text embedding format, preprocessing), users must re-run with `--regenerate_cache`. Add a note to the README "Recent changes" section.
+- **Config conventions**: `alpha` in the adapter config is rejected on purpose (alpha is forced to equal rank). One of `save_every_n_epochs`/`save_every_n_steps`/`save_every_n_examples` is required. The commented example files are the config documentation; new options should be documented in `examples/main_example.toml` or `examples/dataset.toml`.
+- Model weights are not in the repo. `configs/` only contains bundled tokenizer/config JSONs some models need.
+
+## Adding a new model
+
+Recent model commits (e.g. MOSS-Image, Qwen-Image-2.1) touch:
+
+1. `models/<name>.py`: the pipeline class.
+2. `train.py`: a new `elif model_type == ...` branch.
+3. `docs/supported_models.md`: a section with example config and saved LoRA format.
+4. `README.md`: the supported models list and a dated "Recent changes" entry.
+5. `submodules/ComfyUI`: bumped if the model needs newer ComfyUI code.
+6. Optionally an example TOML in `examples/`.
