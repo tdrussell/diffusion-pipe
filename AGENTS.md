@@ -55,8 +55,3 @@ Recent model commits (e.g. MOSS-Image, Qwen-Image-2.1) touch:
 4. `README.md`: the supported models list and a dated "Recent changes" entry.
 5. `submodules/ComfyUI`: bumped if the model needs newer ComfyUI code.
 6. Optionally an example TOML in `examples/`.
-
-## Style
-
-- No formatter config. Match surrounding code: 4-space indents, single quotes, long lines are fine.
-- Commit messages are short and plain ("fix X", "support Y", or just the model name).
