@@ -73,13 +73,15 @@ def frame_index_of(frame_u8_hwc_or_chw) -> int:
     return int(round(np.median(block) / FRAME_LEVEL_STEP))
 
 
-def write_video(path, w, h, fps, nframes, audio_rate=None, codec='libx264', fmt=None):
+def write_video(path, w, h, fps, nframes, audio_rate=None, codec='libx264', fmt=None, rotation=None):
     import av
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with av.open(path, 'w', format=fmt) as c:
         vs = c.add_stream(codec, rate=fps)
         vs.width, vs.height = w, h
         vs.pix_fmt = 'yuv420p'
+        if rotation:
+            vs.set_display_rotation(rotation)   # phone-style rotation metadata
         if codec == 'libx264':
             vs.options = {'crf': '10', 'preset': 'ultrafast'}
         a_s = None
@@ -235,6 +237,8 @@ def make_videos(root):
     write_video(f'{d}/v30_80.mp4', 256, 256, 30, 80, audio_rate=48000)
     _txt(f'{d}/v30_80.txt', 'video 30fps 80 frames with audio')
     write_video(f'{d}/v24_10.mp4', 320, 240, 24, 10)
+    write_video(f'{d}/v_rot.mp4', 320, 240, 24, 40, rotation=90)   # displays as 240x320
+    _txt(f'{d}/v_rot.txt', 'rotated video')
     _txt(f'{d}/v24_10.txt', 'short video')
     write_video(f'{d}/v_mkv.mkv', 240, 320, 24, 40, codec='ffv1', fmt='matroska')
     _txt(f'{d}/v_mkv.txt', 'mkv video')

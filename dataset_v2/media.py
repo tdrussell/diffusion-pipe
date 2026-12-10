@@ -187,8 +187,14 @@ class SourceMedia:
             w, h = vs.width, vs.height
             fps = float(vs.average_rate) if vs.average_rate else 0.0
             n = int(vs.frames or 0)
-            if ext_of(self.row.path) == '.mkv' or n <= 0:
-                n = sum(1 for _ in c.decode(vs))   # full decode fallback
+            full_count = ext_of(self.row.path) == '.mkv' or n <= 0
+            frames = c.decode(vs)
+            first = next(frames, None)
+            # Rotation metadata (phone videos): decoding applies it, so the probe must report the rotated size.
+            if first is not None and first.rotation and int(round(first.rotation / 90)) % 2:
+                w, h = h, w
+            if full_count:
+                n = (first is not None) + sum(1 for _ in frames)   # full decode fallback
         if fps <= 0 or n <= 0:
             raise SkipItem('decode_error: ValueError: cannot determine frame count/rate')
         self._probe = Probe(w, h, int(n * self.framerate / fps), True, n, fps)

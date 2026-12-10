@@ -99,6 +99,9 @@ class TestVideo:
         assert SourceMedia(rows['v_mkv.mkv'], reader, 24.0).probe().frames == 40
         # tar member
         assert SourceMedia(rows['vt.tar/tv.mp4'], reader, 24.0).probe().frames == 40
+        # rotation metadata: the probe reports the displayed (rotated) size
+        p = SourceMedia(rows['v_rot.mp4'], reader, 24.0).probe()
+        assert (p.w, p.h, p.frames) == (240, 320, 40)
         with pytest.raises(SkipItem, match='video_unsupported'):
             SourceMedia(rows['v24_40.mp4'], reader, None).probe()
 
@@ -110,6 +113,7 @@ class TestVideo:
         ('v24_40.mp4', 12.0, 9, 'single_middle'),
         ('v24_10.mp4', 30.0, 9, 'single_beginning'),
         ('v_mkv.mkv', 24.0, 17, 'single_middle'),
+        ('v_rot.mp4', 24.0, 17, 'single_middle'),
     ])
     def test_clip_windows(self, testdata, tmp_path, path, fr, fb, mode):
         cfg, rows, reader = manifest(testdata, path='videos')

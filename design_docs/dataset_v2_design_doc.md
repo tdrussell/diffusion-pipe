@@ -248,7 +248,7 @@ Files listed in the metadata file but missing on disk: warning with a count, and
 ### 5.4 Reference images (edit datasets) and masks
 - `control_path = '/dir'` or `['/dirA', '/dirB']`. For each item, reference *k* is the file in `control_path[k]` whose stem key equals the item's stem key, with any image extension. Control folders are searched recursively too, and tar members work. A missing reference is an **error** that names the item; it is a data bug. For a variable number of references per item, use the `refs` column of a metadata file.
 - `mask_path`: matched by stem key in the same way. A missing mask means no mask for that item. Missing masks are counted and reported once per directory, not once per file.
-- Masks must have the same pixel size as their item (error otherwise; legacy behavior). The mask value is the R channel: 255 = train, 0 = ignore.
+- Masks must have the same pixel size as their item. Otherwise the item is skipped with reason `mask_size_mismatch` (legacy raised an error; per §8.3, a single bad file is never fatal). The mask value is the R channel: 255 = train, 0 = ignore.
 
 ### 5.5 Captions
 For each item, in priority order: the metadata `caption` column, then the `.txt` sidecar (whole file, `.strip()`ed; an empty file means the caption `''`), then none. With no caption: skip the item if `skip_empty_caption`, otherwise use `['']`. Listing does **not** apply `skip_empty_caption`: the manifest keeps every item, with `raw_captions = []` meaning "no caption source". The setting is applied when caching and planning (it is part of `plan_fp`), so changing it doesn't require re-listing. Captions are **read during listing** (with `scan_threads` parallel reads), so no later pass touches the caption files.
@@ -418,7 +418,7 @@ Inputs: the resolved directory settings, the spec's `round_w`, `round_h` and `ro
 ### 8.3 Decoding and the probe
 - **Images**: `PIL.Image.open(BytesIO or path)`. *Probe* means reading `.size` without loading the pixels (header only). *Decode* means `convert_crop_and_resize(img, (bw, bh))`: if the image has transparency, convert to RGBA and composite on white; convert to RGB; then `ImageOps.fit` (center crop then resize, the legacy behavior). Apply EXIF orientation (`ImageOps.exif_transpose`) **before** both probing and resizing. The legacy code didn't do this, which is a bug for phone photos. The probe must report the post-transpose size.
 - **Videos**: ComfyUI `InputImpl.VideoFromFile(path or BytesIO)`, imported lazily.
-  - *Probe*: `get_dimensions()`, `get_frame_count()`, `get_frame_rate()`. For `.mkv` (and any container that reports 0 frames), fall back to a full decode.
+  - *Probe*: `get_dimensions()`, `get_frame_count()`, `get_frame_rate()`. For `.mkv` (and any container that reports 0 frames), fall back to a full decode. The probe decodes the first frame to honor rotation metadata (phone videos), because decoding applies the rotation.
   - Frames after framerate conversion = `int(src_frames * spec.framerate / src_fps)`.
   - *Decode*: compute the needed clip window first (`single_beginning`: start 0; `single_middle`: centered), in source time, with a small margin. Decode only that window, using `VideoFromFile(..., start_time=, duration=)` / `as_trimmed`. Then resample frames with `linspace` indices (legacy `convert_framerate`), cut exactly `fb` frames, and crop/resize each frame like an image.
   - Audio (if `spec.audio_sample_rate`): take the waveform from the same components, resample with PyAV's `AudioResampler` if the rate differs, and cut the window that matches the video clip. If it is short, zero-pad and count a warning (legacy behavior).
@@ -469,7 +469,7 @@ Training needs the same text, but reads it from the plan (§11) instead of recom
 ### 9.5 Text encoder passes
 For each text encoder *i* that has `cached=True`:
 1. The rank builds `(te_key, caption, is_video, refs?, target_size?)` for its item partition. `target_size` comes from the merged latents index, which is why TE passes run after the media pass. It also adds the empty-caption keys (not for `depends_on_resolution` encoders), and, if `caption_dropout > 0`, uncond keys: `('', refs)` for each item if the text encoder uses references, and `('', is_video, (w, h, frames))` for each media entry if it depends on resolution (§12.5). Then it dedupes within the rank and drops keys already in the index. Duplicates *across* ranks, such as a common caption, may be computed twice; merge dedupes them.
-2. If the text encoder uses references, a DataLoader decodes them (same worker setup as §9.3). Otherwise everything stays in the main process; no source reads at all.
+2. If the text encoder uses references, a DataLoader decodes them (same worker setup as §9.3). Otherwise everything stays in the main process; no source reads at all. A reference that fails to decode here (possible for pixel-space models, whose media pass doesn't decode references) is recorded as a skipped TE record, and planning drops that item with a count.
 3. Sort the pending work by caption length in chunks of `64 × batch_size` (less padding waste), batch by `text_encoder_caching_batch_size`, call `te.encode(TextEncodeBatch)`, unbatch, append.
 4. Commit, barrier, merge, unload.
 
@@ -642,7 +642,7 @@ For each example: read the latent record (`Storage.read_bytes(pack, offset, leng
 - List values (from records): list. `None` stays `None` in the list.
 - `mask`: if no example has a mask, `None`. Otherwise `float32 [B, H, W]` (or a list in free mode), with missing masks filled with ones, as in legacy.
 - `pixels` (pixel-space models): `uint8 [B, 3, F, H, W]` or a list. `audio_pixels` likewise, as a list. `ref_pixels`: per item, a list of uint8 `[3, 1, h, w]` reference tensors.
-- `caption: list[str]`, `is_video: list[bool]`, `extra: dict[str, list]`, `bucket: tuple`.
+- `caption: list[str]`, `is_video: list[bool]`, `extra: dict[str, list]` (union of the columns in the batch; `None` where an item's directory lacks a column), `bucket: tuple`.
 - Values that were skipped or are unsupported for a key: error naming the key.
 
 ### 12.5 Caption dropout
