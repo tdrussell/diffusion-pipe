@@ -219,7 +219,7 @@ Dependencies: `torch`, `numpy`, `pyarrow`, `Pillow`, `hashlib` (stdlib), and Com
 Folders and tar files can be mixed in one directory.
 
 ### 5.2 Unified relative path ("item path")
-Every item, mask and reference has a path relative to its root directory. A tar member's path is the tar's relative path followed by the member name: `shards/0001.tar/foo.jpg`. To resolve a path, walk its components; the first component that ends in `.tar` and is a regular file is the container, and the rest is the member name. The *stem key* used for matching is the item path without its final extension (`shards/0001.tar/foo`).
+Every item, mask and reference has a path relative to its root directory. A tar member's path is the tar's relative path followed by the member name: `shards/0001.tar/foo.jpg`. To resolve a path, walk its components; the first component that ends in a registered container suffix (currently only `.tar`, see §6.1) and is a regular file is the container, and the rest is the member name. The *stem key* used for matching is the item path without its final extension (`shards/0001.tar/foo`).
 
 For each tar member, listing records `(data_offset, data_size)` (`TarInfo.offset_data`, `TarInfo.size`). Reading a member is then a single byte-range read of the tar file: no extraction, and it works the same way over S3 later. Listing a tar walks only its headers; for an uncompressed tar, `tarfile` seeks past member data. Compressed tars are rejected (§3.1).
 
@@ -306,6 +306,18 @@ class Storage(Protocol):
 - `write_atomic` writes `path.tmp.<pid>`, fsyncs, renames, then fsyncs the directory.
 
 Notes for a future object-store backend: packs map to objects, and a record read is a ranged GET. Append-only writing maps to multipart upload of a pack, plus small segment objects. Nothing in the design requires in-place modification.
+
+### 6.1 Source reader
+`Storage` moves bytes; it knows nothing about containers. Every read of **source** data (media, captions, masks, references, metadata files) goes through `SourceReader` in `scan.py`/`media.py`. Listing, the media pass and pixel-space training loading never call `Storage.read_bytes` on source paths directly.
+
+```python
+class SourceReader(Protocol):
+    def read_item(self, row: ManifestRow) -> bytes                 # a plain file, or a member via its byte range
+    def read_path(self, path: str) -> bytes                        # masks, refs, sidecars, metadata file
+    def list_container(self, path: str) -> Iterator[MemberInfo]    # MemberInfo(name, data_offset, size)
+```
+
+The only implementation for now handles plain files and uncompressed tar. Which suffixes count as containers is a registry (`CONTAINER_SUFFIXES = {'.tar': TarHandler}`), not literal `.tar` checks scattered through the code. These seams exist so that source encryption and compressed tars (§18) can be added as new handlers without a refactor. Decoded source data is only ever held in memory, never written to temp files.
 
 ---
 
@@ -428,7 +440,7 @@ This replaces the legacy design of a coordinator process, `multiprocess.Manager`
 **Datasets in one run**: the training dataset plus every eval dataset. Directories are deduped by `(cache_dir, listing_fp)` for listing. Work units are deduped by key, so a directory used by two datasets at the same settings is encoded once.
 
 ### 9.2 Item partitioning
-Every rank enumerates the same (directory, item_idx) list, in deterministic order, and takes the items where `global_item_counter % world == rank`. Within a rank, the DataLoader workers further split their share by `worker_id`. Each rank computes keys **only for its own partition**; hashing is the main Python cost at 20M items, and this spreads it across ranks.
+Every rank enumerates the same list of work groups, in deterministic order, and takes the groups where `global_group_counter % world == rank`. For now a work group is a single (directory, item_idx). Keep the partitioning code in terms of groups, so that a later change can group all members of one container (§18) without touching the rest of the pass. Within a rank, the DataLoader workers further split their share by `worker_id`. Each rank computes keys **only for its own partition**; hashing is the main Python cost at 20M items, and this spreads it across ranks.
 
 Because partitioning is recomputed from scratch each run, a resumed run can use a different number of GPUs.
 
@@ -747,6 +759,15 @@ Tests run in CPU-only CI in under about 2 minutes. Mark video tests with `@pytes
 
 - **`iteration_order_dir` defaults to `~/.cache/diffusion-pipe/`.** Old orders accumulate (each is at most ~1 GB at extreme scale). Consider LRU cleanup later.
 - **S3/R2 backend**, and listing directly from object stores.
+- **Encrypted source data, and compressed tars.** This would encrypt source files only (individual files and tars), for minimal privacy on cloud storage or rented machines. Sketch, if picked up:
+  - **Format:** age (`.age` suffix, `pyrage`). Require key-file identities, because passphrase (scrypt) decryption costs about 1 s per file. The key path comes from the training config or an environment variable, never from `dataset.toml`.
+  - **Compressed tars:** `.tar.gz`/`.tgz`/`.tar.zst`/`.tar.xz`, optionally with `.age`, read whole into memory.
+  - **Reading:** new `SourceReader` container handlers (§6.1). Strip `.age` before matching stems and extensions.
+  - **Listing:** a shipped encryption tool writes an `__index__.json` as each tar's first member (names and captions), so listing streams only the start of each shard. Tars without it fall back to a full read.
+  - **Caching:** work groups (§9.2) become whole containers. Peak memory is about workers × decompressed shard size.
+  - **Pixel-space models:** compressed or encrypted tars are unsupported, because random access would need a full shard decode per sample. Individually encrypted files work. Random access inside encrypted *uncompressed* tars is possible later by implementing age's 64 KiB chunked payload directly.
+  - **Caveat to document:** this does not protect the cache. Latents decode back to approximately the original images, and the listing and the example index hold captions and paths in plain text. The protection is only meaningful if `cache_root` is on storage the user controls.
+  - **No lock-in today**, given the §6.1 and §9.2 seams.
 
 ## 19. Suggested implementation order
 
