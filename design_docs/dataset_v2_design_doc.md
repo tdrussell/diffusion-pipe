@@ -108,6 +108,8 @@ path = '/path/to/images1'
 Validation rules. All of these are errors raised at config load, with a message that names the directory.
 - `size_buckets` combined with `resolutions` or any AR key, at the same level.
 - Turning AR bucketing on or off per directory. Only the values can be overridden per directory, because a mix would make batches inconsistent.
+- Bucketing *mode* across levels: a directory may switch between sized mode (`size_buckets`) and AR mode, because both produce exact shapes. A directory setting `size_buckets` ignores the inherited `resolutions`/AR values, and a directory setting `resolutions` ignores an inherited `size_buckets`. It is an error if the result would mix exact-shape directories with free-mode (no AR bucketing) directories.
+- Partial AR keys: unless `ar_buckets` is given, `min_ar`, `max_ar` and `num_ar_buckets` must all be set (after inheritance). `ar_buckets` combined with any of those three (after inheritance): error.
 - `num_repeats <= 0`, `sampling_weight < 0`, `caption_dropout` outside `[0, 1)`.
 - `num_repeats` set (≠ 1) on any directory in random mode: **warning**, then ignored.
 - `sampling_weight` set in fixed mode: **warning**, then ignored.
@@ -205,7 +207,7 @@ cache_dataset.py       # CLI entry point (repo root)
 tests/dataset_v2/      # pytest suite + test-data generator + fake model specs
 ```
 
-Dependencies: `torch`, `numpy`, `pyarrow`, `Pillow`, `hashlib` (stdlib), and ComfyUI for video and audio. These are all already installed in `.venv`. Add `pytest` as a dev dependency. **No HF Datasets.**
+Dependencies: `torch`, `numpy`, `pyarrow`, `Pillow`, `av` (PyAV), `hashlib` (stdlib), and ComfyUI for video and audio. These are all already installed in `.venv`. `pytest` is a dev dependency, listed in `requirements-dev.txt`. **No HF Datasets.** torchaudio is not used: no version matching the installed torch is available, so audio resampling uses PyAV's `AudioResampler` (as ComfyUI does).
 
 ---
 
@@ -249,7 +251,7 @@ Files listed in the metadata file but missing on disk: warning with a count, and
 - Masks must have the same pixel size as their item (error otherwise; legacy behavior). The mask value is the R channel: 255 = train, 0 = ignore.
 
 ### 5.5 Captions
-For each item, in priority order: the metadata `caption` column, then the `.txt` sidecar (whole file, `.strip()`ed; an empty file means the caption `''`), then none. With no caption: skip the item if `skip_empty_caption`, otherwise use `['']`. Captions are **read during listing** (with `scan_threads` parallel reads), so no later pass touches the caption files.
+For each item, in priority order: the metadata `caption` column, then the `.txt` sidecar (whole file, `.strip()`ed; an empty file means the caption `''`), then none. With no caption: skip the item if `skip_empty_caption`, otherwise use `['']`. Listing does **not** apply `skip_empty_caption`: the manifest keeps every item, with `raw_captions = []` meaning "no caption source". The setting is applied when caching and planning (it is part of `plan_fp`), so changing it doesn't require re-listing. Captions are **read during listing** (with `scan_threads` parallel reads), so no later pass touches the caption files.
 
 The manifest stores **raw** captions. Processing happens later and is cheap and deterministic (§9.4), so changing `caption_prefix` doesn't require re-listing.
 
@@ -332,7 +334,7 @@ The only implementation for now handles plain files and uncompressed tar. Which 
   `target_rule` is the bucketing rule for *this resolution*, not the resulting shape, which isn't known until the media is decoded: `('ar', area, ar_list, frame_buckets, clip_mode)`, `('free', area, frame_buckets, clip_mode)` or `('sized', size_buckets, clip_mode)`. Rounding multiples, framerate, audio rate and reference sizing are part of `latent_fp`, because the spec owns them.
 - **TE key** = `h128('te', te_fp, processed_caption, is_video, ref_part, res_part)`.
   `ref_part` = `(ref_revs, ref_sizing)` if the text encoder uses references, else `()`. `res_part` = `(w, h, frames)` of the media entry if the text encoder depends on resolution, else `()`.
-  Identical captions collapse to a single record. The empty caption `''` (for each `is_video` value that occurs) is always cached, for caption dropout (§12.5).
+  Identical captions collapse to a single record. The empty caption `''` (for each `is_video` value that occurs) is always cached, for caption dropout (§12.5), except for text encoders with `depends_on_resolution`: they have no resolution-free empty-caption record, and their uncond records are cached per media entry shape only when `caption_dropout > 0` (§9.5). The empty caption is exactly `''`; `caption_prefix` is not applied to it.
 
 ### 7.2 Cache directory placement
 - Default: `<directory path>/cache/`.
@@ -373,7 +375,7 @@ Round-trip tests must cover bf16/fp16/fp32/int64/bool, 0-dim tensors, empty tens
 
 Unbatching model outputs: tensor values are split on dim 0; list values are indexed. Values that aren't length B are an error naming the key.
 
-Reserved keys that model outputs must not use: `mask`, `pixels`, `caption`, `is_video`, `extra`, `bucket`, `audio_pixels`. Latent and TE output keys must not collide with each other either. Both are checked on the first batch of each pass, with an error naming the colliding key.
+Reserved keys that model outputs must not use: `mask`, `pixels`, `caption`, `is_video`, `extra`, `bucket`, `audio_pixels`, `ref_pixels`. Tuples in model outputs are stored as pickled leaves. Latent and TE output keys must not collide with each other either. Both are checked on the first batch of each pass, with an error naming the colliding key.
 
 ### 7.4 Packs, index segments, commits (`store.py`)
 - Each writer (one per rank per run) has `writer_id = <uuid4 hex[:12]>`. It appends records to `packs/<writer_id>-<seq>.pack` and rolls over to a new pack at `pack_size_bytes` (default 2 GiB).
@@ -388,10 +390,10 @@ Reserved keys that model outputs must not use: `mask`, `pixels`, `caption`, `is_
 - **Locking**: rank 0 holds `fcntl.flock(LOCK_EX | LOCK_NB)` on `<cache_dir>/<model_name>/.lock` for the whole run. If it can't get the lock: "another cache_dataset.py is running on <dir>". Training doesn't lock, because it only reads immutable packs and plans.
 
 ### 7.5 Fingerprint of a plan
-`plan_fp = h128('plan', manifest_id, resolved directory settings (resolutions, AR, frames, size_buckets, clip mode, caption processing settings, caption_dropout > 0), latent_fp, [te_fp...], plan code version)`. Batch size, repeats, sampling weights and seed are **not** part of it, because they only affect sampling (§12).
+`plan_fp = h128('plan', manifest_id, resolved directory settings (resolutions, AR, frames, size_buckets, clip mode, caption processing settings including `skip_empty_caption`, caption_dropout > 0), latent_fp, [te_fp...], plan code version)`. Batch size, repeats, sampling weights and seed are **not** part of it, because they only affect sampling (§12).
 
 ### 7.6 Garbage
-Stores only grow. That is deliberate: two configs that share a directory (say, 512 and 1024 training) coexist in one store. `--gc` builds the set of records referenced by the *current* config's plans, deletes packs that hold no referenced record, and offers `--gc --compact`, which rewrites partially referenced packs. It also deletes plans other than the current ones. It always prints sizes before deleting.
+Stores only grow. That is deliberate: two configs that share a directory (say, 512 and 1024 training) coexist in one store. `--gc` builds the set of records referenced by the *current* config's plans, deletes packs that hold no referenced record (and their index rows), and deletes plans other than the current ones. It always prints sizes before deleting. Compaction (rewriting partially referenced packs) is deferred (§18).
 
 ---
 
@@ -419,9 +421,9 @@ Inputs: the resolved directory settings, the spec's `round_w`, `round_h` and `ro
   - *Probe*: `get_dimensions()`, `get_frame_count()`, `get_frame_rate()`. For `.mkv` (and any container that reports 0 frames), fall back to a full decode.
   - Frames after framerate conversion = `int(src_frames * spec.framerate / src_fps)`.
   - *Decode*: compute the needed clip window first (`single_beginning`: start 0; `single_middle`: centered), in source time, with a small margin. Decode only that window, using `VideoFromFile(..., start_time=, duration=)` / `as_trimmed`. Then resample frames with `linspace` indices (legacy `convert_framerate`), cut exactly `fb` frames, and crop/resize each frame like an image.
-  - Audio (if `spec.audio_sample_rate`): take the waveform from the same components, resample with torchaudio if the rate differs, and cut the window that matches the video clip. If it is short, zero-pad and count a warning (legacy behavior).
+  - Audio (if `spec.audio_sample_rate`): take the waveform from the same components, resample with PyAV's `AudioResampler` if the rate differs, and cut the window that matches the video clip. If it is short, zero-pad and count a warning (legacy behavior).
   - Videos for a model with `supports_video=False`: skip (`video_unsupported`).
-- **References**: decoded like images. Videos as references aren't supported (error). Sizing follows `RefSizing` (§10): `match_target` resizes to the item's `(bw, bh)`, and `own_ar(area)` resizes to the reference's own AR at `area`, rounded to the spec's multiples.
+- **References**: decoded like images. Videos as references aren't supported (error). Two files with the same stem key in one control or mask folder: error. Sizing follows `RefSizing` (§10): `match_target` resizes to the item's `(bw, bh)`, and `own_ar(area)` resizes to the reference's own AR at `area`, rounded to the spec's multiples.
 - **Errors**: any decode exception skips the item, with reason `decode_error: <exception type>: <message>` written to `skipped.jsonl` and a count in the summary. Errors are never fatal for a single file.
 
 `preprocess_item(item_row, target, spec, storage) -> MediaTensors(pixels, audio, mask, refs)` is **the single function** used by both caching and pixel-space training. That guarantees pixel models see exactly what a VAE model would have encoded.
@@ -431,7 +433,7 @@ Inputs: the resolved directory settings, the spec's `round_w`, `round_h` and `ro
 ## 9. Caching pipeline (`caching.py`, `cache_dataset.py`)
 
 ### 9.1 Process model
-`cache_dataset.py` parses the configs, constructs the model object **without** loading diffusion-model weights, gets the spec (§10), and then `torch.multiprocessing.spawn`s `num_gpus` workers. Each worker:
+`cache_dataset.py` parses the configs, constructs the model object **without** loading diffusion-model weights, gets the spec (§10), and then `torch.multiprocessing.spawn`s `num_gpus` workers. The CLI resolves the spec with a lazy dispatch on `model.type` that calls the model's `get_dataset_spec()`; until a model implements it (trainer integration), the CLI fails with a clear error for that model. The work itself is done by a library entry point in `caching.py` that takes a spec object directly, which is what tests call with fake specs. Each worker:
 1. Sets its device and initializes a `gloo` process group (TCP on localhost with a free port chosen by the parent). The group is used only for barriers and small broadcasts.
 2. Runs the passes below. Rank 0 does every single-writer step: listing, merges, plan concatenation, locking.
 
@@ -466,7 +468,7 @@ Training needs the same text, but reads it from the plan (§11) instead of recom
 
 ### 9.5 Text encoder passes
 For each text encoder *i* that has `cached=True`:
-1. The rank builds `(te_key, caption, is_video, refs?, target_size?)` for its item partition. `target_size` comes from the merged latents index, which is why TE passes run after the media pass. It also adds the empty-caption keys, and, if `caption_dropout > 0` and the text encoder uses references, `('' , refs)` keys for each item (§12.5). Then it dedupes within the rank and drops keys already in the index. Duplicates *across* ranks, such as a common caption, may be computed twice; merge dedupes them.
+1. The rank builds `(te_key, caption, is_video, refs?, target_size?)` for its item partition. `target_size` comes from the merged latents index, which is why TE passes run after the media pass. It also adds the empty-caption keys (not for `depends_on_resolution` encoders), and, if `caption_dropout > 0`, uncond keys: `('', refs)` for each item if the text encoder uses references, and `('', is_video, (w, h, frames))` for each media entry if it depends on resolution (§12.5). Then it dedupes within the rank and drops keys already in the index. Duplicates *across* ranks, such as a common caption, may be computed twice; merge dedupes them.
 2. If the text encoder uses references, a DataLoader decodes them (same worker setup as §9.3). Otherwise everything stays in the main process; no source reads at all.
 3. Sort the pending work by caption length in chunks of `64 × batch_size` (less padding waste), batch by `text_encoder_caching_batch_size`, call `te.encode(TextEncodeBatch)`, unbatch, append.
 4. Commit, barrier, merge, unload.
@@ -532,6 +534,8 @@ class DatasetSpec:
     text_encoders: list[TextEncoderSpec] = field(default_factory=list)
 ```
 
+Spec validation (at load): a text encoder with `uses_refs` must set `ref_sizing`, and `ref_sizing = match_target` requires `depends_on_resolution=True`, because match-target references depend on the target size, which is only in the TE key via `res_part`.
+
 The spec object has to be picklable, because it is passed to spawned processes. In practice, that means the model object must be cheap to construct and contain no loaded weights at spawn time. `load_*` happens inside each rank. Lifecycle (`.to(device)`, ComfyUI `load_model_if_needed`, freeing memory) is the model's concern, so the dataset code doesn't need to know about `nn.Module` versus ComfyUI wrappers.
 
 **Example (Qwen-Image-Edit)**: `ref_sizing=match_target` for latents. One TE with `uses_refs=True`, `ref_sizing=RefSizing('own_ar', 1024*1024)` (that model's VLM resizes references to 1024² regardless of training resolution), and `depends_on_resolution=False`. Its embeddings are therefore cached once per (caption, refs) and shared across resolutions.
@@ -577,7 +581,7 @@ The spec object has to be picklable, because it is passed to spawned processes. 
 
 `te{i}_records.arrow`: the unique TE records the plan uses: `pack_id, offset, length`.
 
-`plan.json`: `{plan_fp, manifest_id, counts, packs: {"latents": [names...], "te0": [names...]}, created, code_version}`. Pack ids in the tables index into these lists, so a plan doesn't depend on the mutable merged index.
+`plan.json`: `{plan_fp, manifest_id, counts, packs: {"latents": [names...], "te0": [names...]}, uncond: {"te0": {"image": [pack_id, offset, length], "video": [...]}}, created, code_version}`. `uncond` holds the locators of the resolution-free empty-caption records, so `get_uncond_record` needs no hashing at training time. Pack ids in the tables index into these lists, so a plan doesn't depend on the mutable merged index.
 
 Sizing check at the extreme of 20M items, 2 resolutions and 3 captions: about 40M media rows × ~60 B ≈ 2.4 GB, and 120M example rows × ~16–24 B ≈ 2–3 GB, all memory-mapped. Use the narrowest dtype that is safe for each column.
 
@@ -602,7 +606,7 @@ No hashing happens at training startup.
 
 ### 12.1 Global view
 `TrainingDataset(dataset_cfg, spec, batch_cfg, dp_rank, dp_world, barrier_fn, is_eval=False)`:
-- Loads each directory's plan, and gives each directory an id `d` and offsets that turn its local rows into global ones. Arrays are not concatenated; a small offset table maps global row → (directory, local row) with `searchsorted`.
+- Loads each directory's plan, and gives each directory an id `d` and offsets that turn its local rows into global ones. Directories are put in a canonical order (sorted by `d_hash`, §12.2) before assigning ids, so the order of `[[directory]]` entries never changes global ids or cached iteration orders. Arrays are not concatenated; a small offset table maps global row → (directory, local row) with `searchsorted`.
 - Builds the **global bucket table**: unique `(kind, w, h, frames)` for exact buckets and `(kind, area, frames)` for free ones, gathered across all directories. Each media row gets a global bucket id (an in-memory int32 array of length = total media rows; at most 40M × 4 B = 160 MB).
 - `batch_cfg`: `micro_bs(bucket) -> int` (nearest-resolution lookup, and the image override when frames == 1), `grad_accum`, `dp_world`. `GBS(b) = micro_bs(b) * grad_accum * dp_world`.
 
@@ -637,7 +641,7 @@ For each example: read the latent record (`Storage.read_bytes(pack, offset, leng
 - Tensor values: `torch.stack` if every shape matches, else a list (free-AR mode).
 - List values (from records): list. `None` stays `None` in the list.
 - `mask`: if no example has a mask, `None`. Otherwise `float32 [B, H, W]` (or a list in free mode), with missing masks filled with ones, as in legacy.
-- `pixels` (pixel-space models): `uint8 [B, 3, F, H, W]` or a list. `audio_pixels` likewise, as a list.
+- `pixels` (pixel-space models): `uint8 [B, 3, F, H, W]` or a list. `audio_pixels` likewise, as a list. `ref_pixels`: per item, a list of uint8 `[3, 1, h, w]` reference tensors.
 - `caption: list[str]`, `is_video: list[bool]`, `extra: dict[str, list]`, `bucket: tuple`.
 - Values that were skipped or are unsupported for a key: error naming the key.
 
@@ -648,12 +652,13 @@ Per example: `drop = rng.random() < caption_dropout`. The RNG is derived from `(
 `DataLoaderWrapper` keeps the legacy `PipelineDataLoader` behavior: infinite iteration, splitting into micro-batches for gradient accumulation, epoch tracking, and `sync_epoch`. It is rebuilt around these pieces:
 - A sampler that yields global batch counters `s0, s0+1, ...` forever (the DataLoader is created **once**; no re-creation per epoch, no `SkipFirstNSampler`).
 - `num_workers = num_dataloader_workers`, persistent workers, prefetch 2. Model-specific `prepare_inputs` stays in the trainer, not in the workers.
+- Optional hooks `prepare_fn(batch)` (called in the main process on the full per-rank batch; the trainer plugs in `prepare_inputs` and the pipeline-parallel target broadcast here) and `split_fn(batch, n)`. The default split works on the collated dict: tensors split on dim 0, lists sliced, `None` kept.
 - `state_dict() = {'mode', 'batches_consumed', 'order_fp', 'n_batches'}`, counting only batches *returned to the trainer* (not prefetched ones).
 - `load_state_dict`: in fixed mode, if `order_fp` matches, resume at `s = batches_consumed`. If it differs (dataset or batch size changed), keep the epoch and scale the position within it proportionally (`i_new = round(i_old / n_old * n_new)`), with a warning. In random mode, state is only `batches_consumed`, so the RNG continues from that step.
 - `epoch` is derived from *s*, so there is nothing to synchronize except across pipeline stages that don't load data (keep `sync_epoch`).
 
 ### 12.7 Pixel-space models at training time
-Workers read source bytes through `Storage` (a plain file, or a tar byte range), call `preprocess_item` with the target shape stored in the plan, and return uint8 tensors. Masks and references are loaded the same way. Throughput depends on `num_dataloader_workers` and the speed of the storage; document recommending ≥ 8 workers per rank, and log a warning if the main loop is waiting on data for more than X% of steps (measured in the wrapper).
+Workers read source bytes through `Storage` (a plain file, or a tar byte range), call `preprocess_item` with the target shape stored in the plan, and return uint8 tensors. Masks and references are loaded the same way. Throughput depends on `num_dataloader_workers` and the speed of the storage; document recommending ≥ 8 workers per rank, and log a warning if the main loop is waiting on data for more than 10% of steps (measured in the wrapper).
 
 ---
 
@@ -754,11 +759,13 @@ Tests run in CPU-only CI in under about 2 minutes. Mark video tests with `@pytes
 
 11. **Per-image `weight` is ignored in fixed mode**; it is only a sampling weight in random mode. A model can still read any extra metadata column, e.g. a `loss_weight`, from `batch['extra']`.
 12. **With repeats, the same example can land twice in one global batch** (fixed mode), as in legacy. This is intended; no constrained shuffling.
+13. **Implementation-time clarifications** (folded into the sections above): PyAV instead of torchaudio for audio resampling; library caching entry point taking a spec, with a CLI dispatch to `get_dataset_spec()`; uncond records for resolution-dependent text encoders are per shape and only when `caption_dropout > 0`; ref text encoders with `match_target` must be resolution-dependent; sized and AR modes may mix across directories but not with free mode; AR keys must be complete; `ref_pixels` batch key for pixel-space edit models; `DataLoaderWrapper` `prepare_fn`/`split_fn` hooks; `--gc --compact` deferred; `skip_empty_caption` applied at plan time; canonical directory order by `d_hash`.
 
 ## 18. Open items (not blocking implementation)
 
 - **`iteration_order_dir` defaults to `~/.cache/diffusion-pipe/`.** Old orders accumulate (each is at most ~1 GB at extreme scale). Consider LRU cleanup later.
 - **S3/R2 backend**, and listing directly from object stores.
+- **`--gc --compact`**: rewriting partially referenced packs. It must also rewrite the pack locators of the current plans in place (`plan.json` last), since plans reference packs by name.
 - **Encrypted source data, and compressed tars.** This would encrypt source files only (individual files and tars), for minimal privacy on cloud storage or rented machines. Sketch, if picked up:
   - **Format:** age (`.age` suffix, `pyrage`). Require key-file identities, because passphrase (scrypt) decryption costs about 1 s per file. The key path comes from the training config or an environment variable, never from `dataset.toml`.
   - **Compressed tars:** `.tar.gz`/`.tgz`/`.tar.zst`/`.tar.xz`, optionally with `.age`, read whole into memory.
