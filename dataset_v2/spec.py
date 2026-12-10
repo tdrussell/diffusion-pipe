@@ -1,0 +1,105 @@
+"""Model interface (design §10). This is the only coupling between models and the dataset code."""
+from dataclasses import dataclass, field
+from typing import Callable, Literal
+
+import torch
+
+
+@dataclass(frozen=True)
+class RefSizing:
+    mode: Literal['match_target', 'own_ar']
+    area: int | None = None            # own_ar: target area for each reference
+
+    def key(self):
+        return (self.mode, self.area)
+
+
+@dataclass
+class LatentEncodeBatch:
+    pixels: torch.Tensor               # uint8 [B,3,F,H,W] on the device
+    audio: list                        # list[float32 [C,S] | None], CPU
+    refs: list                         # per item: list of uint8 [3,1,h,w] on the device; [] if none
+    is_video: list
+
+
+@dataclass
+class TextEncodeBatch:
+    captions: list
+    is_video: list
+    refs: list | None = None           # only if uses_refs; sized by this TE's ref_sizing
+    target_size: list | None = None    # only if depends_on_resolution: [(w, h, frames), ...]
+
+
+@dataclass
+class TextEncoderSpec:
+    name: str                          # e.g. 'qwen_vl'; used in the store folder name
+    fingerprint: str                   # model name + relevant config + cache_version
+    load: Callable
+    unload: Callable
+    encode: Callable                   # TextEncodeBatch -> dict[str, Tensor | list]
+    uses_refs: bool = False
+    ref_sizing: RefSizing | None = None
+    depends_on_resolution: bool = False
+    cached: bool = True                # False: not cached; the model encodes raw captions at train time
+
+
+@dataclass
+class DatasetSpec:
+    model_name: str                    # store folder name; namespaces are per model
+    latent_fingerprint: str            # includes rounding, framerate, audio rate, ref sizing, cache_version
+    encode_latents: Callable | None    # LatentEncodeBatch -> dict; None = pixel-space model
+    load_vae: Callable | None
+    unload_vae: Callable | None
+    round_w: int
+    round_h: int
+    round_frames: int = 1
+    supports_video: bool = False
+    framerate: float | None = None
+    audio_sample_rate: int | None = None
+    ref_sizing: RefSizing = RefSizing('match_target')
+    text_encoders: list = field(default_factory=list)
+
+    @property
+    def is_pixel_space(self) -> bool:
+        return self.encode_latents is None
+
+    @property
+    def rounding(self):
+        from .buckets import Rounding
+        return Rounding(self.round_w, self.round_h, self.round_frames)
+
+    def cached_text_encoders(self):
+        return [(i, te) for i, te in enumerate(self.text_encoders) if te.cached]
+
+
+class SpecError(ValueError):
+    pass
+
+
+def validate_spec(spec: DatasetSpec):
+    if not spec.model_name or '/' in spec.model_name:
+        raise SpecError(f'invalid model_name {spec.model_name!r}')
+    if spec.round_w < 1 or spec.round_h < 1 or spec.round_frames < 1:
+        raise SpecError('round_w, round_h and round_frames must be >= 1')
+    if spec.encode_latents is not None and (spec.load_vae is None or spec.unload_vae is None):
+        raise SpecError('a spec with encode_latents must also provide load_vae and unload_vae')
+    if spec.supports_video and not spec.framerate:
+        raise SpecError('supports_video requires framerate')
+    if spec.audio_sample_rate and not spec.supports_video:
+        raise SpecError('audio_sample_rate requires supports_video')
+    if spec.ref_sizing.mode == 'own_ar' and not spec.ref_sizing.area:
+        raise SpecError("RefSizing('own_ar') requires area")
+    names = set()
+    for i, te in enumerate(spec.text_encoders):
+        where = f'text encoder {i} ({te.name})'
+        if te.name in names:
+            raise SpecError(f'{where}: duplicate text encoder name')
+        names.add(te.name)
+        if te.uses_refs:
+            if te.ref_sizing is None:
+                raise SpecError(f'{where}: uses_refs requires ref_sizing')
+            if te.ref_sizing.mode == 'match_target' and not te.depends_on_resolution:
+                raise SpecError(f"{where}: ref_sizing='match_target' requires depends_on_resolution=True, because "
+                                'match-target references depend on the target size')
+            if te.ref_sizing.mode == 'own_ar' and not te.ref_sizing.area:
+                raise SpecError(f"{where}: RefSizing('own_ar') requires area")
