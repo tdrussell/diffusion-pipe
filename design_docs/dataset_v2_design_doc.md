@@ -1,8 +1,8 @@
 # Dataset v2: Design Document
 
-Status: draft for review
-Branch: `dataset_v2`
-Inputs: `dataset_v2_notes.md` (requirements), the legacy code in `utils/dataset.py`, `utils/cache.py` and `models/base.py` (`PreprocessMediaFile`), and the design discussion summarized in §17.
+Status: Approved (by tdrussell)<br>
+Branch: `dataset_v2`<br>
+Inputs: `dataset_v2_initial_notes.md` (requirements), the legacy code in `utils/dataset.py`, `utils/cache.py` and `models/base.py` (`PreprocessMediaFile`), and the design discussion summarized in §17.
 
 This document says what to build and why. It is written so that an implementer with no other context can build the whole thing. Where a choice was made deliberately, the reasoning is given so that it isn't undone by accident.
 
