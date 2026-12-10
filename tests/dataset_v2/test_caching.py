@@ -165,6 +165,20 @@ def test_lock_contention(testdata, tmp_path):
             cache(ds, spec)
 
 
+def test_regenerate_respects_lock(testdata, tmp_path):
+    spec = make_spec(str(tmp_path / 'calls'))
+    ds = ds_config(testdata, AR, [{'path': 'images'}])
+    cache(ds, spec)
+    d = ds.directories[0]
+    md = os.path.join(d.cache_dir, spec.model_name)
+    before = sorted(os.listdir(md)), sorted(os.listdir(d.cache_dir))
+    with StoreLock(os.path.join(md, '.lock')):
+        with pytest.raises(StoreLockedError):
+            cache(ds, spec, regenerate_cache=True)
+    assert (sorted(os.listdir(md)), sorted(os.listdir(d.cache_dir))) == before
+    load_plan(d, spec)
+
+
 def test_edit_dataset_ref_and_res_te(testdata, tmp_path):
     log = CallLog(str(tmp_path / 'calls'))
     spec = make_spec(log.path, tes=('basic', 'ref', 'res', 'ref_match', 'uncached'))

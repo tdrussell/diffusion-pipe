@@ -27,6 +27,14 @@ def test_validate_spec(tmp_path):
     bad.load_vae = None
     with pytest.raises(SpecError, match='load_vae'):
         validate_spec(bad)
+    for name in ('', '.', '..', 'a/b', '.hidden'):
+        bad = make_spec(str(tmp_path / 'l'), model_name=name)
+        with pytest.raises(SpecError, match='model_name'):
+            validate_spec(bad)
+    bad = make_spec(str(tmp_path / 'l'))
+    bad.text_encoders[0] = dataclasses.replace(bad.text_encoders[0], name='../x')
+    with pytest.raises(SpecError, match='invalid name'):
+        validate_spec(bad)
     bad = make_spec(str(tmp_path / 'l'), tes=('basic', 'basic'))
     with pytest.raises(SpecError, match='duplicate'):
         validate_spec(bad)

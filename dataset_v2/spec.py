@@ -1,4 +1,5 @@
 """Model interface (design §10). This is the only coupling between models and the dataset code."""
+import re
 from dataclasses import dataclass, field
 from typing import Callable, Literal
 
@@ -76,9 +77,14 @@ class SpecError(ValueError):
     pass
 
 
+# Model and text encoder names become folder names under the cache dir. No separators, and no leading '.', so
+# '.' and '..' can't make a store path resolve to the cache dir or the dataset itself (regenerate deletes it).
+_SAFE_NAME = re.compile(r'[A-Za-z0-9_-][A-Za-z0-9._-]*')
+
+
 def validate_spec(spec: DatasetSpec):
-    if not spec.model_name or '/' in spec.model_name:
-        raise SpecError(f'invalid model_name {spec.model_name!r}')
+    if not isinstance(spec.model_name, str) or not _SAFE_NAME.fullmatch(spec.model_name):
+        raise SpecError(f'invalid model_name {spec.model_name!r} (allowed: letters, digits, _ - ., not starting with .)')
     if spec.round_w < 1 or spec.round_h < 1 or spec.round_frames < 1:
         raise SpecError('round_w, round_h and round_frames must be >= 1')
     if spec.encode_latents is not None and (spec.load_vae is None or spec.unload_vae is None):
@@ -92,6 +98,8 @@ def validate_spec(spec: DatasetSpec):
     names = set()
     for i, te in enumerate(spec.text_encoders):
         where = f'text encoder {i} ({te.name})'
+        if not isinstance(te.name, str) or not _SAFE_NAME.fullmatch(te.name):
+            raise SpecError(f'{where}: invalid name (allowed: letters, digits, _ - ., not starting with .)')
         if te.name in names:
             raise SpecError(f'{where}: duplicate text encoder name')
         names.add(te.name)

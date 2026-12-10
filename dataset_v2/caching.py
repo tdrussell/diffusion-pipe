@@ -323,16 +323,23 @@ class RankRunner:
     # -------------------------------------------------- setup
     def setup(self):
         def fn():
-            cache_dirs = sorted({g.d0.cache_dir for g in self.groups})
-            if self.opts.regenerate_cache:
-                for cd in cache_dirs:
-                    for p in (os.path.join(cd, self.spec.model_name), os.path.join(cd, 'listing')):
-                        if os.path.exists(p):
-                            log(f'--regenerate_cache: deleting {p}')
-                            self.storage.delete(p)
+            # Lock before deleting anything: --regenerate_cache must not delete stores another run is using.
             for md in self.model_dirs():
                 self.storage.makedirs(md)
                 self.locks.append(StoreLock(os.path.join(md, '.lock'), os.path.dirname(md)).acquire())
+            if self.opts.regenerate_cache:
+                # Empty each model dir but keep .lock (deleting it would let another run take a new lock).
+                for md in self.model_dirs():
+                    for name in sorted(os.listdir(md)):
+                        if name != '.lock':
+                            p = os.path.join(md, name)
+                            log(f'--regenerate_cache: deleting {p}')
+                            self.storage.delete(p)
+                for cd in sorted({g.d0.cache_dir for g in self.groups}):
+                    p = os.path.join(cd, 'listing')
+                    if os.path.exists(p):
+                        log(f'--regenerate_cache: deleting {p}')
+                        self.storage.delete(p)
             for g in self.groups:
                 ensure_manifest(g.d0, self.storage, rescan=self.opts.rescan, threads=self.opts.scan_threads)
             for s in self.all_stores():
