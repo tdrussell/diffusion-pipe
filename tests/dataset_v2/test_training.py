@@ -158,6 +158,18 @@ def test_resume_with_changed_batch_size(synth, tmp_path):
     assert abs(w2.batches_consumed - (len(t2) + len(t2) // 2)) <= 1
 
 
+@pytest.mark.parametrize('workers', [0, 2])
+def test_reset(synth, tmp_path, workers):
+    t = make_ds(synth, tmp_path, bs=2, ga=2)
+    w = DataLoaderWrapper(t, 2, workers)
+    first = [batch_sig(mb) for mb in drain(w, 6)]
+    drain(w, 2 * len(t) + 1)   # into epoch 2, stopping between the micro-batches of one batch
+    assert w.epoch == 2
+    w.reset()
+    assert w.epoch == 1 and w.batches_consumed == 0
+    assert [batch_sig(mb) for mb in drain(w, 6)] == first
+
+
 def test_prepare_and_split_hooks(synth, tmp_path):
     t = make_ds(synth, tmp_path, bs=2, ga=2)
     seen = []
@@ -288,6 +300,19 @@ def test_split_batch():
     parts = split_batch(b, 2)
     assert parts[1]['x'].tolist() == [2, 3] and parts[1]['l'] == [3, 4] and parts[1]['mask'] is None
     assert parts[0]['extra'] == {'k': [1, 2]} and parts[0]['bucket'] == (1, 2, 3)
+
+
+def test_split_batch_restacks_same_shaped_items():
+    a, b = torch.zeros(2, 3), torch.ones(3, 2)
+    batch = {'x': [a, b, a, a], 'mask': [a, b, a, a], 'n': [1, 2, 3, 4], 'none': [a, None, a, a],
+             'audio_pixels': [a, a, a, a], 'caption': ['p', 'q', 'r', 's']}
+    mixed, same = split_batch(batch, 2)
+    assert isinstance(mixed['x'], list) and isinstance(mixed['mask'], list)
+    assert same['x'].shape == (2, 2, 3) and same['mask'].shape == (2, 2, 3)
+    assert same['n'] == [3, 4]   # not tensors: stays a list
+    assert mixed['none'][1] is None and same['none'].shape == (2, 2, 3)
+    assert isinstance(same['audio_pixels'], list)   # collate keeps these as lists
+    assert same['caption'] == ['r', 's']
 
 
 def test_full_batches_through_loader(synth, tmp_path):

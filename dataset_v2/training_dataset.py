@@ -244,6 +244,10 @@ def _stack_or_list(vals):
     return list(vals)
 
 
+# Keys collate always keeps as per-item lists; every other tensor-valued key is stacked when shapes match.
+_LIST_KEYS = ('caption', 'is_video', 'extra', 'audio_pixels', 'ref_pixels')
+
+
 def collate(examples: list) -> dict:
     """Batch examples (design §12.4). Each example may carry '_hw' (pixel h, w) used to fill missing masks."""
     base = set(examples[0]) - {'mask', '_hw'}
@@ -253,7 +257,7 @@ def collate(examples: list) -> dict:
             raise ValueError(f'collate: key {sorted(diff)[0]!r} is missing from some examples in the batch')
     out = {}
     for k in base:
-        if k in ('caption', 'is_video', 'extra', 'audio_pixels', 'ref_pixels'):
+        if k in _LIST_KEYS:
             continue
         vals = [ex[k] for ex in examples]
         out[k] = _stack_or_list(vals) if torch.is_tensor(vals[0]) else list(vals)
@@ -281,7 +285,11 @@ def collate(examples: list) -> dict:
 
 
 def split_batch(batch: dict, n: int) -> list:
-    """Default micro-batch split: tensors on dim 0, lists sliced, None kept, dicts recursively; tuples copied."""
+    """Default micro-batch split: tensors on dim 0, lists sliced, None kept, dicts recursively; tuples copied.
+
+    A value that collate left as a list because shapes differed (free-AR mode) is stacked again in each micro-batch
+    whose items all have the same shape, so a micro-batch looks as if collate had built it from its own items.
+    """
     def size_of(b):
         for v in b.values():
             if torch.is_tensor(v) or isinstance(v, list):
@@ -308,7 +316,12 @@ def split_batch(batch: dict, n: int) -> list:
             return {k: part(x, i) for k, x in v.items()}
         return v
 
-    return [{k: part(v, i) for k, v in batch.items()} for i in range(n)]
+    def restack(k, v):
+        if k in _LIST_KEYS or not isinstance(v, list) or not v or not all(torch.is_tensor(x) for x in v):
+            return v
+        return _stack_or_list(v)
+
+    return [{k: restack(k, part(v, i)) for k, v in batch.items()} for i in range(n)]
 
 
 # ---------------------------------------------------------------- DataLoader wrapper
@@ -370,6 +383,14 @@ class DataLoaderWrapper:
 
     def _update_epoch(self):
         self.epoch = self.batches_consumed // self.n_batches + 1
+
+    def reset(self):
+        """Back to the first batch of epoch 1 (eval runs one full pass per timestep quantile)."""
+        self._it = None
+        self._pending = []
+        self._last_return = None
+        self.batches_consumed = 0
+        self._update_epoch()
 
     def __next__(self):
         if not self._pending:

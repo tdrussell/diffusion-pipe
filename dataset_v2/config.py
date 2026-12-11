@@ -40,6 +40,13 @@ LEGACY_KEYS = {
     'shuffle_metadata': 'dropped',
 }
 
+# Keys the legacy code read from the training config that v2 replaces. Rejected so they aren't silently ignored.
+TRAINING_LEGACY_KEYS = {
+    'uncond_fraction': LEGACY_KEYS['uncond_fraction'],
+    'map_num_proc': LEGACY_KEYS['map_num_proc'],
+    'video_clip_mode': 'set video_clip_mode in the dataset config (top level or per directory)',
+}
+
 VIDEO_CLIP_MODES = ('single_beginning', 'single_middle')
 
 
@@ -356,6 +363,9 @@ class TrainingDataConfig:
     micro_batch_size_per_gpu: object = 1
     image_micro_batch_size_per_gpu: object = None
     gradient_accumulation_steps: int = 1
+    eval_micro_batch_size_per_gpu: object = 1
+    eval_image_micro_batch_size_per_gpu: object = None
+    eval_gradient_accumulation_steps: int = 1
     caching_batch_size: int = 8
     video_caching_batch_size: int = 1
     text_encoder_caching_batch_size: int = 32
@@ -368,6 +378,9 @@ class TrainingDataConfig:
 def parse_training_config(cfg: dict, base_dir: str | None = None) -> TrainingDataConfig:
     if 'dataset' not in cfg:
         raise ConfigError('training config: dataset is required')
+    for k, hint in TRAINING_LEGACY_KEYS.items():
+        if k in cfg:
+            raise ConfigError(f'training config: {k} is no longer supported ({hint})')
     base_dir = base_dir or os.getcwd()
 
     def p(x):
@@ -379,12 +392,26 @@ def parse_training_config(cfg: dict, base_dir: str | None = None) -> TrainingDat
             raise ConfigError('training config: eval_datasets entries must be {name = ..., config = ...}')
         evals.append((str(e['name']), p(e['config'])))
     cbs = int(cfg.get('caching_batch_size', 8))
+    mbs = _parse_bs(cfg.get('micro_batch_size_per_gpu', 1), 'micro_batch_size_per_gpu')
+    image_mbs = _parse_bs(cfg.get('image_micro_batch_size_per_gpu'), 'image_micro_batch_size_per_gpu')
+    # Eval batch sizes default to the training ones. An explicit eval_micro_batch_size_per_gpu also applies to images
+    # unless eval_image_micro_batch_size_per_gpu is set.
+    if 'eval_micro_batch_size_per_gpu' in cfg:
+        eval_mbs = _parse_bs(cfg['eval_micro_batch_size_per_gpu'], 'eval_micro_batch_size_per_gpu')
+        eval_image_mbs = None
+    else:
+        eval_mbs, eval_image_mbs = mbs, image_mbs
+    if 'eval_image_micro_batch_size_per_gpu' in cfg:
+        eval_image_mbs = _parse_bs(cfg['eval_image_micro_batch_size_per_gpu'], 'eval_image_micro_batch_size_per_gpu')
     return TrainingDataConfig(
         dataset=p(cfg['dataset']),
         eval_datasets=tuple(evals),
-        micro_batch_size_per_gpu=_parse_bs(cfg.get('micro_batch_size_per_gpu', 1), 'micro_batch_size_per_gpu'),
-        image_micro_batch_size_per_gpu=_parse_bs(cfg.get('image_micro_batch_size_per_gpu'), 'image_micro_batch_size_per_gpu'),
+        micro_batch_size_per_gpu=mbs,
+        image_micro_batch_size_per_gpu=image_mbs,
         gradient_accumulation_steps=int(cfg.get('gradient_accumulation_steps', 1)),
+        eval_micro_batch_size_per_gpu=eval_mbs,
+        eval_image_micro_batch_size_per_gpu=eval_image_mbs,
+        eval_gradient_accumulation_steps=int(cfg.get('eval_gradient_accumulation_steps', 1)),
         caching_batch_size=cbs,
         video_caching_batch_size=int(cfg.get('video_caching_batch_size', 1)),
         text_encoder_caching_batch_size=int(cfg.get('text_encoder_caching_batch_size', cbs)),
@@ -418,6 +445,11 @@ class BatchConfig:
     @classmethod
     def from_training_config(cls, t: TrainingDataConfig, dp_world: int):
         return cls(t.micro_batch_size_per_gpu, t.image_micro_batch_size_per_gpu, t.gradient_accumulation_steps, dp_world)
+
+    @classmethod
+    def for_eval(cls, t: TrainingDataConfig, dp_world: int):
+        return cls(t.eval_micro_batch_size_per_gpu, t.eval_image_micro_batch_size_per_gpu,
+                   t.eval_gradient_accumulation_steps, dp_world)
 
     def micro_bs(self, side: float, frames: int) -> int:
         if frames == 1 and self.image_micro_batch_size_per_gpu is not None:

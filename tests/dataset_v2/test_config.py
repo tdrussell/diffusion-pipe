@@ -143,3 +143,22 @@ def test_training_config_and_batch_config(tmp_path):
     assert bc.micro_bs(900, 33) == 1
     assert bc.micro_bs(900, 1) == 8
     assert bc.gbs(512, 33) == 4 * 2 * 2
+
+
+def test_eval_batch_config_defaults():
+    base = {'dataset': '/x.toml', 'micro_batch_size_per_gpu': 2, 'image_micro_batch_size_per_gpu': 8,
+            'gradient_accumulation_steps': 4}
+    ev = BatchConfig.for_eval(parse_training_config(base), dp_world=1)
+    assert (ev.micro_bs(512, 33), ev.micro_bs(512, 1), ev.grad_accum) == (2, 8, 1)
+    ev = BatchConfig.for_eval(parse_training_config({**base, 'eval_micro_batch_size_per_gpu': 3,
+                                                     'eval_gradient_accumulation_steps': 2}), dp_world=1)
+    assert (ev.micro_bs(512, 33), ev.micro_bs(512, 1), ev.grad_accum) == (3, 3, 2)
+    ev = BatchConfig.for_eval(parse_training_config({**base, 'eval_image_micro_batch_size_per_gpu': [[512, 5]]}),
+                              dp_world=1)
+    assert (ev.micro_bs(512, 33), ev.micro_bs(512, 1)) == (2, 5)
+
+
+@pytest.mark.parametrize('key', ['uncond_fraction', 'map_num_proc', 'video_clip_mode'])
+def test_training_config_legacy_keys(key):
+    with pytest.raises(ConfigError, match=key):
+        parse_training_config({'dataset': '/x.toml', key: 1})
