@@ -1,0 +1,26 @@
+# Dataset for training a voice/audio-only LoRA on MiniMax H3.
+#
+# Put .wav / .mp3 / .flac (etc.) files in the directory, each with a matching .txt caption
+# (or a captions.json). Audio is trained with a dummy black video, so the video settings
+# below mostly just need to be valid.
+#
+# IMPORTANT: audio length determines which frame bucket each file lands in, exactly like
+# video: duration * 24fps, rounded down to the nearest frame bucket. All clips in one bucket
+# get padded/truncated to the same length, so group your dataset into similar durations.
+# frame_buckets below gives buckets of ~1.4s (34), ~2.8s (68), ~4.25s (102), ~5.7s (136) at
+# 24fps.
+
+resolutions = [64]  # tiny dummy video; only the audio matters, so keep this small
+
+enable_ar_bucket = true
+min_ar = 0.5
+max_ar = 2.0
+num_ar_buckets = 3
+
+# audio duration -> frame bucket: frames = int(duration_seconds * 24)
+frame_buckets = [34, 68, 102, 136]
+
+num_repeats = 8
+
+[[directory]]
+path = '/path/to/voice/clips'

@@ -24,7 +24,7 @@ import multiprocess as mp
 from tqdm import tqdm
 from comfy_api.latest import InputImpl
 
-from utils.common import is_main_process, VIDEO_EXTENSIONS, round_to_nearest_multiple
+from utils.common import is_main_process, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS, get_audio_file_duration, round_to_nearest_multiple
 from utils.cache import Cache
 import comfy.model_management as mm
 
@@ -723,7 +723,8 @@ class DirectoryDataset:
             load_from_cache_file=(not regenerate_cache and trust_cache),
             batched=True,
             batch_size=1,
-            num_proc=NUM_PROC,
+            # num_proc must not exceed dataset size; datasets>=4 raises IndexError on empty shards
+            num_proc=min(NUM_PROC, len(metadata_dataset)),
             remove_columns=metadata_dataset.column_names,
         )
         return metadata_dataset
@@ -781,7 +782,14 @@ class DirectoryDataset:
                 if frames > 1:
                     raise NotImplementedError('WebP videos are not supported.')
             try:
-                if image_file.suffix in VIDEO_EXTENSIONS:
+                if self.model_name == 'minimax_h3' and image_file.suffix in AUDIO_EXTENSIONS:
+                    # Audio file: pretend it's a video with duration*framerate frames, so audio
+                    # gets bucketed and batched like video. It trains with a dummy black video.
+                    duration = get_audio_file_duration(filepath_or_file)
+                    assert self.framerate is not None, "Need model framerate but don't have it. This shouldn't happen. Is the framerate attribute on the model set?"
+                    frames = int(duration * self.framerate)
+                    width, height = 32, 32
+                elif image_file.suffix in VIDEO_EXTENSIONS:
                     comfy_video = InputImpl.VideoFromFile(filepath_or_file)
                     if image_file.suffix.lower() == '.mkv':
                         # Can't get number of frames (it would show as 0) unless we actually load the video tensor.
@@ -1204,6 +1212,10 @@ class DatasetManager:
             # TODO: check if this is actually freeing memory.
             for model in self.submodels:
                 if not isinstance(model, nn.Module):
+                    # ComfyUI models are behind ModelWrapper: unload() drops the weights entirely,
+                    # including CPU-resident ones that mm.unload_all_models() (VRAM-only) cannot free.
+                    if hasattr(model, 'unload'):
+                        model.unload()
                     continue
                 if (self.model.name == 'sdxl' and model is self.vae) or self.keep_models_loaded:
                     # If full fine tuning SDXL, we need to keep the VAE weights around for saving the model.
@@ -1213,6 +1225,8 @@ class DatasetManager:
             # TODO: this keeps weights in RAM, which can OOM for very large text encoders. Not a big deal since you can
             # just relaunch the training script, since the data is now cached. But would be good to make it work in one pass.
             mm.unload_all_models()  # Comfy managed models
+            import gc
+            gc.collect()
 
         dist.barrier()
         if is_main_process():

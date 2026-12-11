@@ -641,6 +641,8 @@ if __name__ == '__main__':
 
     if args.test_sample:
         import torchvision
+        if config.get('blocks_to_swap', 0):
+            model.prepare_block_swap_inference(disable_block_swap=config.get('disable_block_swap_for_eval', False))
         img = model.sample(w=512, h=512)
         img = img.squeeze(0).movedim(-1, 0)
         print(img.shape, img.min().item(), img.max().item())

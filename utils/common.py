@@ -23,7 +23,26 @@ VIDEO_EXTENSIONS = set()
 for x in imageio.config.video_extensions:
     VIDEO_EXTENSIONS.add(x.extension)
     VIDEO_EXTENSIONS.add(x.extension.upper())
+
+AUDIO_EXTENSIONS = {'.wav', '.mp3', '.flac', '.opus', '.wma', '.mka', '.aac', '.aiff', '.aif', '.m4a', '.oga', '.ogg'}
 AUTOCAST_DTYPE = None
+
+
+def get_audio_file_duration(filepath):
+    import av
+    with av.open(str(filepath)) as container:
+        stream = container.streams.audio[0]
+        if stream.duration is not None and stream.time_base is not None:
+            return float(stream.duration * stream.time_base)
+        if stream.frames and stream.rate:
+            return float(stream.frames) / float(stream.rate)
+        # fallback: decode to count samples
+        resampler = av.audio.resampler.AudioResampler(format='fltp')
+        samples = 0
+        for frame in container.decode(stream):
+            for resampled in resampler.resample(frame):
+                samples += resampled.samples
+        return samples / float(stream.rate)
 
 
 def get_rank():
