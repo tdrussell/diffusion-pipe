@@ -64,3 +64,38 @@ def test_te_key_collision(testdata, tmp_path):
     ds = ds_config(testdata, {'resolutions': [64]}, [{'path': 'edit/target'}])
     with pytest.raises(ValueError, match='collides'):
         cache(ds, spec)
+
+
+class _Unpicklable:
+    """Stands in for a model pipeline that can't (or shouldn't) be pickled into dataset workers."""
+    def __reduce__(self):
+        raise AssertionError('the model object was pickled')
+
+    def encode(self, batch):
+        return {}
+
+    def load(self, device):
+        pass
+
+    def unload(self):
+        pass
+
+
+def test_without_callables_pickles_no_model(tmp_path):
+    import pickle
+    from dataset_v2.spec import te_without_callables, without_callables
+    m = _Unpicklable()
+    spec = make_spec(str(tmp_path / 'l'), tes=('basic', 'ref'))
+    spec = dataclasses.replace(spec, encode_latents=m.encode, load_vae=m.load, unload_vae=m.unload,
+                               text_encoders=[dataclasses.replace(te, encode=m.encode, load=m.load, unload=m.unload)
+                                              for te in spec.text_encoders])
+    with pytest.raises(AssertionError, match='pickled'):
+        pickle.dumps(spec)
+    w = pickle.loads(pickle.dumps(without_callables(spec)))
+    assert not w.is_pixel_space and w.rounding == spec.rounding and w.ref_sizing == spec.ref_sizing
+    assert [(te.name, te.fingerprint, te.ref_sizing) for te in w.text_encoders] == \
+        [(te.name, te.fingerprint, te.ref_sizing) for te in spec.text_encoders]
+    with pytest.raises(RuntimeError, match='worker'):
+        w.encode_latents(None)
+    pickle.dumps(te_without_callables(spec.text_encoders[1]))
+    assert without_callables(dataclasses.replace(spec, encode_latents=None, load_vae=None, unload_vae=None)).is_pixel_space

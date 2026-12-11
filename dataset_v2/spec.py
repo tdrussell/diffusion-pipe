@@ -1,6 +1,6 @@
 """Model interface (design §10). This is the only coupling between models and the dataset code."""
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Literal
 
 import torch
@@ -71,6 +71,26 @@ class DatasetSpec:
 
     def cached_text_encoders(self):
         return [(i, te) for i, te in enumerate(self.text_encoders) if te.cached]
+
+
+def _model_callable_stub(*args, **kwargs):
+    raise RuntimeError('model callables are not available in dataset worker processes')
+
+
+def te_without_callables(te: TextEncoderSpec) -> TextEncoderSpec:
+    return replace(te, load=_model_callable_stub, unload=_model_callable_stub, encode=_model_callable_stub)
+
+
+def without_callables(spec: DatasetSpec) -> DatasetSpec:
+    """A copy of the spec for dataset worker processes, which only read its plain fields.
+
+    The model's callables are replaced by a module-level stub, so unpickling the copy imports nothing from the model.
+    With spawned workers that import is slow, and models built on ComfyUI initialize CUDA when imported, which costs
+    a CUDA context (hundreds of MiB of GPU memory) per worker. is_pixel_space is unchanged."""
+    def stub(f):
+        return None if f is None else _model_callable_stub
+    return replace(spec, encode_latents=stub(spec.encode_latents), load_vae=stub(spec.load_vae),
+                   unload_vae=stub(spec.unload_vae), text_encoders=[te_without_callables(te) for te in spec.text_encoders])
 
 
 class SpecError(ValueError):

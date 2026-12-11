@@ -25,7 +25,7 @@ from .media import SkipItem, SourceMedia, describe_error, preprocess_item
 from .plan import (FragmentBuilder, concat_fragments, empty_te_key, item_captions, latent_key, latent_store_dir,
                    load_manifest, model_dir, plan_dir, plan_fingerprint, te_key, te_store_dir, write_fragment)
 from .scan import Manifest, SourceReader, ensure_manifest, listing_dir, listing_fingerprint
-from .spec import DatasetSpec, LatentEncodeBatch, TextEncodeBatch, validate_spec
+from .spec import DatasetSpec, LatentEncodeBatch, TextEncodeBatch, te_without_callables, validate_spec, without_callables
 from .storage import LocalStorage, default_storage
 from .store import (STATUS_OK, KeyIndex, StoreLock, StoreWriter, gc_plan, gc_store, merge_store, read_arrow,
                     read_record_bytes)
@@ -238,7 +238,7 @@ def process_media_item(row, entries, spec, reader, store) -> list:
 class MediaWorkDataset(torch.utils.data.IterableDataset):
     def __init__(self, tasks: list, spec):
         self.tasks = tasks
-        self.spec = spec
+        self.spec = without_callables(spec)  # pickled into the workers
 
     def __iter__(self):
         wi = torch.utils.data.get_worker_info()
@@ -673,9 +673,10 @@ class RefWorkDataset(torch.utils.data.IterableDataset):
     """Decodes references for a ref-using text encoder. Yields (work item, refs, error)."""
 
     def __init__(self, work, te, spec):
+        # te and spec are pickled into the workers
         self.work = work
-        self.te = te
-        self.spec = spec
+        self.te = te_without_callables(te)
+        self.spec = without_callables(spec)
 
     def __iter__(self):
         wi = torch.utils.data.get_worker_info()
