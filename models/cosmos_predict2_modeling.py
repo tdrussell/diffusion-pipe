@@ -1211,6 +1211,7 @@ class MiniTrainDIT(nn.Module):
         extra_t_extrapolation_ratio: float = 1.0,
         rope_enable_fps_modulation: bool = True,
         use_llm_adapter=False,
+        llm_adapter_config=None,
     ) -> None:
         atten_backend = 'torch'
 
@@ -1254,13 +1255,15 @@ class MiniTrainDIT(nn.Module):
         )
 
         if self.use_llm_adapter:
-            self.llm_adapter = LLMAdapter(
-                source_dim=1024,
-                target_dim=1024,
-                model_dim=1024,
-                num_layers=6,
-                self_attn=True,
-            )
+            # Overridable so tests can build a tiny adapter. The defaults are the real Anima adapter.
+            self.llm_adapter = LLMAdapter(**{
+                'source_dim': 1024,
+                'target_dim': 1024,
+                'model_dim': 1024,
+                'num_layers': 6,
+                'self_attn': True,
+                **(llm_adapter_config or {}),
+            })
 
         self.blocks = nn.ModuleList(
             [

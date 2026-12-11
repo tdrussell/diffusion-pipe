@@ -4,12 +4,15 @@ Notes for AI agents working in diffusion-pipe: a DeepSpeed pipeline-parallel tra
 
 ## Verifying changes
 
-- There is no test suite, linter, or CI. `test/` is a single manual DeepSpeed script, `tools/` holds one-off VAE/model check scripts, and `examples/` holds configs.
+- There is no linter or CI. Tests are in `tests/` (pytest, `pip install -r requirements-dev.txt`), run from the repo root with `python -m pytest`:
+  - `tests/dataset_v2/`: the new, not-yet-integrated dataset code. CPU only.
+  - `tests/models/`: per-model smoke tests that one training forward + backward pass runs, using a tiny randomly initialized model and fake cached inputs. No weight files needed, but they need a GPU (marker `gpu`; they skip without one). Only Cosmos-Predict2 / Anima so far. They don't check numerical correctness, and don't cover DeepSpeed, caching, or saving. To cover another model, follow `test_cosmos_predict2.py`. The pipeline must be constructible without loading the VAE and text encoders (Cosmos-Predict2 loads them lazily), and needs a way to build a randomly initialized diffusion model of a given size (`init_random_diffusion_model`). `tests/models/training_step.py` is model-agnostic.
+- `test/` is a single manual DeepSpeed script, `tools/` holds one-off VAE/model check scripts, and `examples/` holds configs.
 - Almost nothing imports without an NVIDIA GPU: `utils/dataset.py` and every model import `comfy.model_management`, which initializes CUDA at import time. On a machine without a GPU, the only available check is:
   ```
   python -m compileall -q models utils optimizers train.py
   ```
-  Real verification is a training run on a GPU. If you can't run one, say so rather than claiming the change works.
+  Real verification is a training run on a GPU. If you can't run one, say so rather than claiming the change works. The model smoke tests are a quick check, not a substitute.
 - Python 3.12+ is required (`utils/cache.py` uses `sqlite3.connect(autocommit=...)`).
 - Run everything from the repo root. Code relies on relative paths and inserts `submodules/ComfyUI` into `sys.path`. Launch command:
   ```

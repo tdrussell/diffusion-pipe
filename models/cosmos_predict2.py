@@ -119,20 +119,22 @@ def vae_encode(tensor, vae):
     return vae.model.encode(tensor, vae.scale)
 
 
-def get_dit_config(state_dict, key_prefix=''):
-    state_dict_keys = list(state_dict.keys())
+NUM_HEADS_BY_MODEL_CHANNELS = {2048: 16, 5120: 40, 1280: 20}
+
+
+def make_dit_config(*, in_channels, model_channels, num_blocks, num_heads, crossattn_emb_channels=1024, llm_adapter_config=None):
+    """MiniTrainDIT kwargs for the given architecture size. Everything else is fixed for Cosmos-Predict2 / Anima."""
     dit_config = {}
     dit_config["max_img_h"] = 1024
     dit_config["max_img_w"] = 1024
     dit_config["max_frames"] = 128
-    concat_padding_mask = True
-    dit_config["in_channels"] = (state_dict['{}x_embedder.proj.1.weight'.format(key_prefix)].shape[1] // 4) - int(concat_padding_mask)
+    dit_config["in_channels"] = in_channels
     dit_config["out_channels"] = 16
     dit_config["patch_spatial"] = 2
     dit_config["patch_temporal"] = 1
-    dit_config["model_channels"] = state_dict['{}x_embedder.proj.1.weight'.format(key_prefix)].shape[0]
-    dit_config["concat_padding_mask"] = concat_padding_mask
-    dit_config["crossattn_emb_channels"] = 1024
+    dit_config["model_channels"] = model_channels
+    dit_config["concat_padding_mask"] = True
+    dit_config["crossattn_emb_channels"] = crossattn_emb_channels
     dit_config["pos_emb_cls"] = "rope3d"
     dit_config["pos_emb_learnable"] = True
     dit_config["pos_emb_interpolation"] = "crop"
@@ -141,13 +143,10 @@ def get_dit_config(state_dict, key_prefix=''):
 
     dit_config["use_adaln_lora"] = True
     dit_config["adaln_lora_dim"] = 256
-    dit_config["num_blocks"] = count_blocks(state_dict_keys, '{}blocks.'.format(key_prefix) + '{}.')
-    if dit_config["model_channels"] == 2048:
-        dit_config["num_heads"] = 16
-    elif dit_config["model_channels"] == 5120:
-        dit_config["num_heads"] = 40
-    elif dit_config["model_channels"] == 1280:
-        dit_config["num_heads"] = 20
+    dit_config["num_blocks"] = num_blocks
+    dit_config["num_heads"] = num_heads
+    if llm_adapter_config is not None:
+        dit_config["llm_adapter_config"] = llm_adapter_config
 
     if dit_config["in_channels"] == 16:
         dit_config["extra_per_block_abs_pos_emb"] = False
@@ -166,6 +165,26 @@ def get_dit_config(state_dict, key_prefix=''):
     dit_config["rope_enable_fps_modulation"] = False
 
     return dit_config
+
+
+def get_dit_config(state_dict, key_prefix=''):
+    """Infer the architecture size from a checkpoint's state dict."""
+    x_embedder_weight = state_dict['{}x_embedder.proj.1.weight'.format(key_prefix)]
+    concat_padding_mask = True
+    model_channels = x_embedder_weight.shape[0]
+    return make_dit_config(
+        in_channels=(x_embedder_weight.shape[1] // 4) - int(concat_padding_mask),
+        model_channels=model_channels,
+        num_blocks=count_blocks(list(state_dict.keys()), '{}blocks.'.format(key_prefix) + '{}.'),
+        # 16 is the MiniTrainDIT default, used before for unrecognized sizes.
+        num_heads=NUM_HEADS_BY_MODEL_CHANNELS.get(model_channels, 16),
+    )
+
+
+def _param_dtype(name, p, dtype, transformer_dtype):
+    if any(keyword in name for keyword in KEEP_IN_HIGH_PRECISION) or p.ndim == 1:
+        return dtype
+    return transformer_dtype
 
 
 def _tokenize(tokenizer, prompts):
@@ -201,20 +220,13 @@ class CosmosPredict2Pipeline(BasePipeline):
         self.config = config
         self.model_config = self.config['model']
         self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
-        dtype = self.model_config['dtype']
         self.cache_text_embeddings = self.model_config.get('cache_text_embeddings', True)
         self.multiscale_loss_weight = self.model_config.get('multiscale_loss_weight', None)
 
-        # This isn't a nn.Module.
-        self.vae = WanVAE(
-            vae_pth=self.model_config['vae_path'],
-            device='cpu',
-            dtype=dtype,
-        )
-        # These need to be on the device the VAE will be moved to during caching.
-        self.vae.mean = self.vae.mean.to('cuda')
-        self.vae.std = self.vae.std.to('cuda')
-        self.vae.scale = [self.vae.mean, 1.0 / self.vae.std]
+        # The VAE and text encoder are loaded lazily, on first access of self.vae / self.text_encoder. Training from
+        # cached latents and text embeddings never touches them, which lets tests run without any weight files.
+        self._vae = None
+        self._text_encoder = None
 
         self.is_generic_llm = False
         self.t5_tokenizer = T5TokenizerFast(
@@ -224,6 +236,48 @@ class CosmosPredict2Pipeline(BasePipeline):
 
         if 't5_path' in self.model_config:
             self.tokenizer = self.t5_tokenizer
+        elif 'llm_path' in self.model_config:
+            llm_path = self.model_config['llm_path']
+            if os.path.isdir(llm_path):
+                # generic Transformers LLM
+                self.tokenizer = AutoTokenizer.from_pretrained(llm_path, local_files_only=True)
+            else:
+                # assume Qwen3-0.6b (Anima)
+                self.tokenizer = AutoTokenizer.from_pretrained('configs/qwen3_06b', local_files_only=True)
+            if self.tokenizer.pad_token is None:
+                self.tokenizer.pad_token = self.tokenizer.eos_token
+            self.is_generic_llm = True
+            # text encoder is different from Cosmos, use a different cache dir
+            self.name = 'anima'
+        else:
+            raise RuntimeError('Missing text encoder path')
+
+    @property
+    def vae(self):
+        if self._vae is None:
+            # This isn't a nn.Module.
+            vae = WanVAE(
+                vae_pth=self.model_config['vae_path'],
+                device='cpu',
+                dtype=self.model_config['dtype'],
+            )
+            # These need to be on the device the VAE will be moved to during caching.
+            vae.mean = vae.mean.to('cuda')
+            vae.std = vae.std.to('cuda')
+            vae.scale = [vae.mean, 1.0 / vae.std]
+            self._vae = vae
+        return self._vae
+
+    @property
+    def text_encoder(self):
+        if self._text_encoder is None:
+            self._text_encoder = self._load_text_encoder()
+            self._text_encoder.requires_grad_(False)
+        return self._text_encoder
+
+    def _load_text_encoder(self):
+        dtype = self.model_config['dtype']
+        if 't5_path' in self.model_config:
             t5_state_dict = load_state_dict(self.model_config['t5_path'])
             if self.model_config.get('text_encoder_nf4', False):
                 quantization_config = transformers.BitsAndBytesConfig(
@@ -233,7 +287,7 @@ class CosmosPredict2Pipeline(BasePipeline):
                 )
             else:
                 quantization_config = None
-            self.text_encoder = T5EncoderModel.from_pretrained(
+            text_encoder = T5EncoderModel.from_pretrained(
                 None,
                 config='configs/t5_old/config.json',
                 state_dict=t5_state_dict,
@@ -242,38 +296,28 @@ class CosmosPredict2Pipeline(BasePipeline):
                 quantization_config=quantization_config,
             )
             if quantization_config is None and self.model_config.get('text_encoder_fp8', False):
-                for name, p in self.text_encoder.named_parameters():
+                for name, p in text_encoder.named_parameters():
                     if p.ndim == 2 and not ('shared' in name or 'relative_attention_bias' in name):
                         p.data = p.data.to(torch.float8_e4m3fn)
-        elif 'llm_path' in self.model_config:
+            return text_encoder
+        else:
             llm_path = self.model_config['llm_path']
             if os.path.isdir(llm_path):
                 # generic Transformers LLM
-                self.tokenizer = AutoTokenizer.from_pretrained(llm_path, local_files_only=True)
                 text_encoder = AutoModelForCausalLM.from_pretrained(llm_path, dtype=dtype, local_files_only=True)
             else:
                 # assume Qwen3-0.6b (Anima)
-                self.tokenizer = AutoTokenizer.from_pretrained('configs/qwen3_06b', local_files_only=True)
                 llm_config = transformers.Qwen3Config.from_pretrained('configs/qwen3_06b', local_files_only=True)
                 with init_empty_weights():
                     text_encoder = transformers.Qwen3ForCausalLM(llm_config)
                 for key, tensor in iterate_safetensors(llm_path):
                     set_module_tensor_to_device(text_encoder, key, device='cpu', dtype=dtype, value=tensor)
-            self.text_encoder = text_encoder.model
-            if self.tokenizer.pad_token is None:
-                self.tokenizer.pad_token = self.tokenizer.eos_token
-            self.text_encoder.config.use_cache = False
-            self.is_generic_llm = True
-            # text encoder is different from Cosmos, use a different cache dir
-            self.name = 'anima'
-        else:
-            raise RuntimeError('Missing text encoder path')
-
-        self.text_encoder.requires_grad_(False)
+            text_encoder = text_encoder.model
+            text_encoder.config.use_cache = False
+            return text_encoder
 
     def load_diffusion_model(self):
         dtype = self.model_config['dtype']
-        transformer_dtype = self.model_config.get('transformer_dtype', dtype)
 
         state_dict = load_state_dict(self.model_config['transformer_path'])
         new_state_dict = {}
@@ -299,20 +343,49 @@ class CosmosPredict2Pipeline(BasePipeline):
             llm_adapter_state_dict = None  # llm_adapter gets loaded as part of the DiT
         else:
             self.use_llm_adapter = False
+            llm_adapter_state_dict = None
 
-        with init_empty_weights():
+        self._build_transformer(dit_config, state_dict, llm_adapter_state_dict)
+
+    def init_random_diffusion_model(self, *, model_channels, num_blocks, num_heads, crossattn_emb_channels, llm_adapter_config=None):
+        """Randomly initialized transformer of the given size, in place of load_diffusion_model(). For tests.
+
+        The LLM adapter is included if the text encoder is an LLM (Anima), like the real checkpoints.
+        llm_adapter_config overrides LLMAdapter kwargs; target_dim must equal crossattn_emb_channels.
+        """
+        self.use_llm_adapter = self.is_generic_llm
+        dit_config = make_dit_config(
+            in_channels=16,
+            model_channels=model_channels,
+            num_blocks=num_blocks,
+            num_heads=num_heads,
+            crossattn_emb_channels=crossattn_emb_channels,
+            llm_adapter_config=llm_adapter_config,
+        )
+        dit_config['use_llm_adapter'] = self.use_llm_adapter
+        self._build_transformer(dit_config)
+
+    def _build_transformer(self, dit_config, state_dict=None, llm_adapter_state_dict=None):
+        """Build the transformer from state_dict, or with random init if state_dict is None."""
+        dtype = self.model_config['dtype']
+        transformer_dtype = self.model_config.get('transformer_dtype', dtype)
+
+        if state_dict is None:
             transformer = MiniTrainDIT(**dit_config)
             for name, p in transformer.named_parameters():
-                if name not in state_dict:
-                    continue
-                dtype_to_use = dtype if (any(keyword in name for keyword in KEEP_IN_HIGH_PRECISION) or p.ndim == 1) else transformer_dtype
-                set_module_tensor_to_device(transformer, name, device='cpu', dtype=dtype_to_use, value=state_dict[name])
+                p.data = p.data.to(_param_dtype(name, p, dtype, transformer_dtype))
+        else:
+            with init_empty_weights():
+                transformer = MiniTrainDIT(**dit_config)
+                for name, p in transformer.named_parameters():
+                    if name not in state_dict:
+                        continue
+                    set_module_tensor_to_device(transformer, name, device='cpu', dtype=_param_dtype(name, p, dtype, transformer_dtype), value=state_dict[name])
 
-        if self.use_llm_adapter and llm_adapter_state_dict is not None:
-            llm_adapter = transformer.llm_adapter
-            for name, p in llm_adapter.named_parameters():
-                dtype_to_use = dtype if (any(keyword in name for keyword in KEEP_IN_HIGH_PRECISION) or p.ndim == 1) else transformer_dtype
-                set_module_tensor_to_device(llm_adapter, name, device='cpu', dtype=dtype_to_use, value=llm_adapter_state_dict[name])
+            if llm_adapter_state_dict is not None:
+                llm_adapter = transformer.llm_adapter
+                for name, p in llm_adapter.named_parameters():
+                    set_module_tensor_to_device(llm_adapter, name, device='cpu', dtype=_param_dtype(name, p, dtype, transformer_dtype), value=llm_adapter_state_dict[name])
 
         self.transformer = transformer
         self.transformer.train()
