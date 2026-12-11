@@ -23,6 +23,11 @@ import numpy as np
 
 from utils import dataset as dataset_util
 from utils import common
+from dataset_v2.config import BatchConfig, load_dataset_config, parse_training_config, with_eval_overrides
+from dataset_v2.plan import load_plan
+from dataset_v2.spec import without_callables
+from dataset_v2.training_dataset import TrainingDataset
+from utils.dataloader import TrainerDataLoader
 from utils.common import is_main_process, get_rank, empty_cuda_cache
 from utils.config import load_config
 from models.registry import get_model_class
@@ -203,6 +208,53 @@ def distributed_init(args):
     return world_size, rank, local_rank
 
 
+def check_v2_flags(args, config):
+    """Legacy flags that have no meaning when the dataset is cached by cache_dataset.py (D5 in DATASET_V2_MIGRATION.md)."""
+    caching_flags = [f'--{name}' for name in ('regenerate_cache', 'trust_cache', 'cache_only') if getattr(args, name)]
+    if 'regenerate_cache' in config:
+        caching_flags.append('regenerate_cache (config key)')
+    if caching_flags:
+        raise ValueError(
+            f'{", ".join(caching_flags)}: this model uses the new dataset code, where train.py does not cache. Cache with '
+            '`python cache_dataset.py --config <training config>` (it has --regenerate_cache and --rescan), then train.')
+    if args.dump_dataset:
+        raise ValueError('--dump_dataset is not supported for models that use the new dataset code.')
+    if args.i_know_what_i_am_doing and is_main_process():
+        print('WARNING: --i_know_what_i_am_doing has no effect for models that use the new dataset code.')
+
+
+def load_v2_dataset_configs(config, config_path):
+    """Parse the dataset keys of the training config and every dataset config. Returns (training data config,
+    train dataset config, {eval name: eval dataset config})."""
+    tcfg = parse_training_config(config, base_dir=os.path.dirname(os.path.realpath(config_path)))
+    train_cfg = load_dataset_config(tcfg.dataset)
+    eval_cfgs = {name: with_eval_overrides(load_dataset_config(path)) for name, path in tcfg.eval_datasets}
+    return tcfg, train_cfg, eval_cfgs
+
+
+def build_v2_dataloaders(tcfg, train_cfg, eval_cfgs, spec, model, model_engine):
+    dp_rank = model_engine.grid.get_data_parallel_rank()
+    dp_world = model_engine.grid.get_data_parallel_world_size()
+    # Workers never need the model's callables, and must not import the model module (CUDA, ComfyUI).
+    spec = without_callables(spec)
+
+    def make(ds_cfg, batch_cfg, is_eval):
+        return TrainingDataset(ds_cfg, spec, batch_cfg, dp_rank=dp_rank, dp_world=dp_world, barrier_fn=dist.barrier,
+                               is_eval=is_eval, iteration_order_dir=tcfg.iteration_order_dir)
+
+    train_dataloader = TrainerDataLoader(
+        make(train_cfg, BatchConfig.from_training_config(tcfg, dp_world), False), model, model_engine,
+        model_engine.gradient_accumulation_steps(), num_workers=tcfg.num_dataloader_workers,
+    )
+    # No workers for eval: reset() after each of the timestep quantiles would restart them.
+    eval_dataloaders = {
+        name: TrainerDataLoader(make(ds_cfg, BatchConfig.for_eval(tcfg, dp_world), True), model, model_engine,
+                                tcfg.eval_gradient_accumulation_steps, num_workers=0)
+        for name, ds_cfg in eval_cfgs.items()
+    }
+    return train_dataloader, eval_dataloaders
+
+
 def get_prodigy_d(optimizer):
     d = 0
     for group in optimizer.param_groups:
@@ -230,9 +282,6 @@ if __name__ == '__main__':
 
     config = load_config(args.config)
     common.AUTOCAST_DTYPE = config['model']['dtype']
-    dataset_util.UNCOND_FRACTION = config.get('uncond_fraction', 0.0)
-    if map_num_proc := config.get('map_num_proc', None):
-        dataset_util.NUM_PROC = map_num_proc
 
     # Initialize distributed environment before deepspeed
     world_size, rank, local_rank = distributed_init(args)
@@ -256,6 +305,24 @@ if __name__ == '__main__':
 
     model = get_model_class(model_type)(config)
 
+    # Models that implement get_dataset_spec() use dataset_v2: the dataset is cached beforehand by cache_dataset.py.
+    # The others still use the legacy dataset code (utils/dataset.py), which caches here. legacy_dataset is a test-only
+    # key that forces the legacy code, so its tests can run on a ported model; it goes away with the legacy code.
+    use_dataset_v2 = hasattr(model, 'get_dataset_spec') and not config.get('legacy_dataset', False)
+    if use_dataset_v2:
+        check_v2_flags(args, config)
+        tcfg, train_dataset_cfg, eval_dataset_cfgs = load_v2_dataset_configs(config, args.config)
+        dataset_spec = model.get_dataset_spec()
+        if not args.test_sample:
+            # Fail now, before loading the diffusion model, if caching hasn't been done for the current config.
+            for ds_cfg in (train_dataset_cfg, *eval_dataset_cfgs.values()):
+                for d in ds_cfg.directories:
+                    load_plan(d, dataset_spec)
+    else:
+        dataset_util.UNCOND_FRACTION = config.get('uncond_fraction', 0.0)
+        if map_num_proc := config.get('map_num_proc', None):
+            dataset_util.NUM_PROC = map_num_proc
+
     # import sys, PIL
     # test_image = sys.argv[1]
     # with torch.no_grad():
@@ -264,9 +331,6 @@ if __name__ == '__main__':
     #     pil_image = dataset.decode_latents_to_pil(latents, vae)
     #     pil_image.save('test.jpg')
     # quit()
-
-    with open(config['dataset']) as f:
-        dataset_config = toml.load(f)
 
     micro_batch_size_per_gpu = config.get('micro_batch_size_per_gpu', 1)
     if isinstance(micro_batch_size_per_gpu, int):
@@ -302,98 +366,103 @@ if __name__ == '__main__':
         'gradient_clipping': 0. if gradient_release else config.get('gradient_clipping', 1.0),
         'steps_per_print': config.get('steps_per_print', 1),
     }
-    caching_batch_size = config.get('caching_batch_size', 1)
-    dataset_manager = dataset_util.DatasetManager(model, regenerate_cache=regenerate_cache, trust_cache=args.trust_cache, caching_batch_size=caching_batch_size, keep_models_loaded=args.test_sample)
 
-    train_data = dataset_util.Dataset(dataset_config, model, skip_dataset_validation=args.i_know_what_i_am_doing)
-    dataset_manager.register(train_data)
+    if not use_dataset_v2:
+        with open(config['dataset']) as f:
+            dataset_config = toml.load(f)
+        caching_batch_size = config.get('caching_batch_size', 1)
+        dataset_manager = dataset_util.DatasetManager(model, regenerate_cache=regenerate_cache, trust_cache=args.trust_cache, caching_batch_size=caching_batch_size, keep_models_loaded=args.test_sample)
 
-    eval_data_map = {}
-    for i, eval_dataset in enumerate(config['eval_datasets']):
-        if type(eval_dataset) == str:
-            name = f'eval{i}'
-            config_path = eval_dataset
-        else:
-            name = eval_dataset['name']
-            config_path = eval_dataset['config']
-        with open(config_path) as f:
-            eval_dataset_config = toml.load(f)
-        eval_data_map[name] = dataset_util.Dataset(eval_dataset_config, model, skip_dataset_validation=args.i_know_what_i_am_doing)
-        dataset_manager.register(eval_data_map[name])
+        train_data = dataset_util.Dataset(dataset_config, model, skip_dataset_validation=args.i_know_what_i_am_doing)
+        dataset_manager.register(train_data)
 
-    # For testing
+        eval_data_map = {}
+        for i, eval_dataset in enumerate(config['eval_datasets']):
+            if type(eval_dataset) == str:
+                name = f'eval{i}'
+                config_path = eval_dataset
+            else:
+                name = eval_dataset['name']
+                config_path = eval_dataset['config']
+            with open(config_path) as f:
+                eval_dataset_config = toml.load(f)
+            eval_data_map[name] = dataset_util.Dataset(eval_dataset_config, model, skip_dataset_validation=args.i_know_what_i_am_doing)
+            dataset_manager.register(eval_data_map[name])
 
-    # import imageio
-    # from pathlib import Path
-    # import torch.nn.functional as F
-    # dataset_manager.cache(unload_models=False)
-    # output_dir = Path('/home/anon/tmp')
-    # train_data.post_init(
-    #     0,
-    #     1,
-    #     1,
-    #     1,
-    # )
-    # vae = model.vae
-    # vae.model.to('cuda')
-    # count = 1
-    # for item in train_data:
-    #     latents = item['latents'].to('cuda')
-    #     h, w = latents.shape[-2:]
-    #     mask = item['mask'].to('cuda')
-    #     caption = item['caption'][0]
-    #     mask = mask.unsqueeze(1)  # make mask (bs, 1, img_h, img_w)
-    #     mask = F.interpolate(mask, size=(h, w), mode='nearest-exact')  # resize to latent spatial dimension
-    #     mask = mask.unsqueeze(2)  # make mask same number of dims as target
-    #     latents = latents * mask.to(latents.device)
-    #     video = vae.model.decode(latents, vae.scale).float().clamp_(-1, 1).squeeze(0)
-    #     video = torch.permute(video, (1, 2, 3, 0))
-    #     video = (video + 1) / 2
-    #     video = (video * 255).type(torch.uint8).cpu()
-    #     imageio.v3.imwrite(output_dir / f'{count}.mp4', video, fps=16)
-    #     with open(output_dir / f'{count}.txt', 'w') as f:
-    #         f.write(caption)
-    #     if count >= 10:
-    #         break
-    #     count += 1
-    # quit()
+        # For testing
 
-    if args.dump_dataset:
-        # only works for flux
-        import torchvision
-        dataset_manager.cache(unload_models=False)
-        if is_main_process():
-            with torch.no_grad():
-                os.makedirs(args.dump_dataset, exist_ok=True)
-                vae = model.vae.to('cuda')
-                train_data.post_init(
-                    0,
-                    1,
-                    1,
-                    1,
-                    1,
-                )
-                for i, item in enumerate(train_data):
-                    latents = item['latents']
-                    latents = latents / vae.config.scaling_factor
-                    if hasattr(vae.config, 'shift_factor') and vae.config.shift_factor is not None:
-                        latents = latents + vae.config.shift_factor
-                    img = vae.decode(latents.to(vae.device, vae.dtype)).sample.to(torch.float32)
-                    img = img.squeeze(0)
-                    img = ((img + 1) / 2).clamp(0, 1)
-                    pil_img = torchvision.transforms.functional.to_pil_image(img)
-                    pil_img.save(args.dump_dataset / f'{i}.png')
-                    if i >= 100:
-                        break
-        dist.barrier()
-        quit()
+        # import imageio
+        # from pathlib import Path
+        # import torch.nn.functional as F
+        # dataset_manager.cache(unload_models=False)
+        # output_dir = Path('/home/anon/tmp')
+        # train_data.post_init(
+        #     0,
+        #     1,
+        #     1,
+        #     1,
+        # )
+        # vae = model.vae
+        # vae.model.to('cuda')
+        # count = 1
+        # for item in train_data:
+        #     latents = item['latents'].to('cuda')
+        #     h, w = latents.shape[-2:]
+        #     mask = item['mask'].to('cuda')
+        #     caption = item['caption'][0]
+        #     mask = mask.unsqueeze(1)  # make mask (bs, 1, img_h, img_w)
+        #     mask = F.interpolate(mask, size=(h, w), mode='nearest-exact')  # resize to latent spatial dimension
+        #     mask = mask.unsqueeze(2)  # make mask same number of dims as target
+        #     latents = latents * mask.to(latents.device)
+        #     video = vae.model.decode(latents, vae.scale).float().clamp_(-1, 1).squeeze(0)
+        #     video = torch.permute(video, (1, 2, 3, 0))
+        #     video = (video + 1) / 2
+        #     video = (video * 255).type(torch.uint8).cpu()
+        #     imageio.v3.imwrite(output_dir / f'{count}.mp4', video, fps=16)
+        #     with open(output_dir / f'{count}.txt', 'w') as f:
+        #         f.write(caption)
+        #     if count >= 10:
+        #         break
+        #     count += 1
+        # quit()
 
-    dataset_manager.cache()
-    if args.cache_only:
-        quit()
+        if args.dump_dataset:
+            # only works for flux
+            import torchvision
+            dataset_manager.cache(unload_models=False)
+            if is_main_process():
+                with torch.no_grad():
+                    os.makedirs(args.dump_dataset, exist_ok=True)
+                    vae = model.vae.to('cuda')
+                    train_data.post_init(
+                        0,
+                        1,
+                        1,
+                        1,
+                        1,
+                    )
+                    for i, item in enumerate(train_data):
+                        latents = item['latents']
+                        latents = latents / vae.config.scaling_factor
+                        if hasattr(vae.config, 'shift_factor') and vae.config.shift_factor is not None:
+                            latents = latents + vae.config.shift_factor
+                        img = vae.decode(latents.to(vae.device, vae.dtype)).sample.to(torch.float32)
+                        img = img.squeeze(0)
+                        img = ((img + 1) / 2).clamp(0, 1)
+                        pil_img = torchvision.transforms.functional.to_pil_image(img)
+                        pil_img.save(args.dump_dataset / f'{i}.png')
+                        if i >= 100:
+                            break
+            dist.barrier()
+            quit()
 
-    # Free up as much RAM as we can.
-    del dataset_manager
+        dataset_manager.cache()
+        if args.cache_only:
+            quit()
+
+        # Free up as much RAM as we can.
+        del dataset_manager
+
     if config['model'].get('cache_text_embeddings', True) and not args.test_sample:
         # Only ComfyUI-based models, and only if we are caching text embeddings (which most models require).
         model.free_vae_and_te()
@@ -697,28 +766,33 @@ if __name__ == '__main__':
          grid = model_engine.grid
          model_engine.first_last_stage_group = dist.new_group(ranks=[grid.pp_group[0], grid.pp_group[-1]])
 
-    train_data.post_init(
-        model_engine.grid.get_data_parallel_rank(),
-        model_engine.grid.get_data_parallel_world_size(),
-        micro_batch_size_per_gpu,
-        model_engine.gradient_accumulation_steps(),
-        image_micro_batch_size_per_gpu,
-    )
-    for eval_data in eval_data_map.values():
-        eval_data.post_init(
+    if use_dataset_v2:
+        train_dataloader, eval_dataloaders = build_v2_dataloaders(
+            tcfg, train_dataset_cfg, eval_dataset_cfgs, dataset_spec, model, model_engine)
+    else:
+        train_data.post_init(
             model_engine.grid.get_data_parallel_rank(),
             model_engine.grid.get_data_parallel_world_size(),
-            eval_micro_batch_size_per_gpu,
-            config['eval_gradient_accumulation_steps'],
-            eval_image_micro_batch_size_per_gpu,
+            micro_batch_size_per_gpu,
+            model_engine.gradient_accumulation_steps(),
+            image_micro_batch_size_per_gpu,
         )
+        for eval_data in eval_data_map.values():
+            eval_data.post_init(
+                model_engine.grid.get_data_parallel_rank(),
+                model_engine.grid.get_data_parallel_world_size(),
+                eval_micro_batch_size_per_gpu,
+                config['eval_gradient_accumulation_steps'],
+                eval_image_micro_batch_size_per_gpu,
+            )
 
     # Might be useful because we set things in fp16 / bf16 without explicitly enabling Deepspeed fp16 mode.
     # Unsure if really needed.
     communication_data_type = config['lora']['dtype'] if 'lora' in config else config['model']['dtype']
     model_engine.communication_data_type = communication_data_type
 
-    train_dataloader = dataset_util.PipelineDataLoader(train_data, model_engine, model_engine.gradient_accumulation_steps(), model)
+    if not use_dataset_v2:
+        train_dataloader = dataset_util.PipelineDataLoader(train_data, model_engine, model_engine.gradient_accumulation_steps(), model)
     steps_per_epoch = len(train_dataloader) // model_engine.gradient_accumulation_steps()
 
     scheduler_type = config.get('lr_scheduler', 'constant')
@@ -752,7 +826,9 @@ if __name__ == '__main__':
             optimizer.param_groups = param_groups
         dist.barrier()  # just so the print below doesn't get swamped
         assert load_path is not None
-        if args.reset_dataloader:
+        if use_dataset_v2:
+            train_dataloader.load_checkpoint_state(client_state['custom_loader'], reset_dataloader=args.reset_dataloader)
+        elif args.reset_dataloader:
             train_dataloader.epoch = client_state['custom_loader']['epoch']
         else:
             train_dataloader.load_state_dict(client_state['custom_loader'])
@@ -770,10 +846,11 @@ if __name__ == '__main__':
         for pg in optimizer.param_groups:
             pg['lr'] = config['force_constant_lr']
 
-    eval_dataloaders = {
-        name: dataset_util.PipelineDataLoader(eval_data, model_engine, config['eval_gradient_accumulation_steps'], model, num_dataloader_workers=0)
-        for name, eval_data in eval_data_map.items()
-    }
+    if not use_dataset_v2:
+        eval_dataloaders = {
+            name: dataset_util.PipelineDataLoader(eval_data, model_engine, config['eval_gradient_accumulation_steps'], model, num_dataloader_workers=0)
+            for name, eval_data in eval_data_map.items()
+        }
 
     epoch = train_dataloader.epoch
     tb_writer = SummaryWriter(log_dir=run_dir) if is_main_process() else None

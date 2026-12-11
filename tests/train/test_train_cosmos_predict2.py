@@ -54,6 +54,8 @@ def make_config(tmp_path, variant, adapter, pipeline_stages, gradient_accumulati
         'random_init': random_init_config(variant),
     }
     config = {
+        # Test-only: the legacy dataset code, which caches in train.py. Cosmos-Predict2 uses dataset_v2 otherwise.
+        'legacy_dataset': True,
         'output_dir': str(tmp_path / 'output'),
         'dataset': str(make_dataset_config(tmp_path, 'train', TRAIN_SIZES, TRAIN_CAPTIONS, masks_for=[0, 2])),
         'eval_datasets': [{'name': 'eval', 'config': str(make_dataset_config(tmp_path, 'eval', EVAL_SIZES, EVAL_CAPTIONS))}],

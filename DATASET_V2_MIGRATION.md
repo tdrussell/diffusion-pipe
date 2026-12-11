@@ -54,6 +54,8 @@ These are settled (from the design doc or the user). Don't reopen them without a
 - Cache namespaces are per model; no sharing between models (design §17.1).
 - Cosmos-Predict2 and Anima are image-only models: latents always have 1 frame, even though they use the Wan
   (video) VAE and the legacy code set `support_video=True` (user, 2026-12-11).
+- Single-node training only; multi-node is out of scope (user, 2026-12-11). For example, the fixed iteration order is
+  written to `iteration_order_dir`, by default under the home directory, and read there by every rank.
 
 Decided by the user on 2026-12-11:
 
@@ -202,6 +204,28 @@ Branch on `hasattr(model, 'get_dataset_spec')` (D1). In the v2 branch:
 - `model.uncond_dict` (legacy, set by `Dataset.cache_text_embeddings`) is only used by MiniMax H3. Not needed for
   Cosmos; v2 has `TrainingDataset.get_uncond_record(te_index, is_video)` for phase 2.
 
+Done. Where it differs from the plan above:
+- The trainer side lives in `utils/dataloader.py:TrainerDataLoader`, a `DataLoaderWrapper` subclass with
+  `set_eval_quantile`, the split-then-prepare `split_fn`, and `load_checkpoint_state` (D2 rejection,
+  `--reset_dataloader`). `prepare_fn` is unused. `train.py` builds the loaders in `build_v2_dataloaders`.
+- `dataset_v2.training_dataset.split_batch` now restacks, per micro-batch, list values whose items all have the same
+  shape (what `collate` would have built from those items). Without that, free-AR mode with micro-batch size 1 still
+  gave `prepare_inputs` a list of one tensor.
+- The legacy tuple split moved to `utils/pipeline.py` as `split_pipeline_batch` (renamed: it differs from
+  dataset_v2's `split_batch`), with the target broadcast as `broadcast_target`. The legacy loader uses both.
+- `parse_training_config` didn't reject the legacy training-config keys, as assumed above. It now rejects
+  `uncond_fraction`, `map_num_proc` and `video_clip_mode` with hints (also in `cache_dataset.py`).
+- Eval batch sizes: `TrainingDataConfig` has `eval_micro_batch_size_per_gpu`, `eval_image_micro_batch_size_per_gpu`,
+  `eval_gradient_accumulation_steps`, and `BatchConfig.for_eval`. One deliberate difference from legacy: without
+  any eval keys, eval image batches use `image_micro_batch_size_per_gpu` (legacy used `micro_batch_size_per_gpu`).
+  An explicit `eval_micro_batch_size_per_gpu` applies to images too unless the eval image key is set.
+- Before loading the diffusion model, `train.py` calls `load_plan` for every directory, so a missing or stale cache
+  fails in seconds (skipped with `--test_sample`, which needs no dataset).
+- Checked with a scratch copy of the e2e flow on v2 (cache, train to step 3, resume to step 5, same assertions):
+  Anima LoRA, Cosmos-Predict2 full fine-tune, and Anima LoRA on 2 GPUs with DP and with PP all pass.
+- The existing e2e tests failed after this (Cosmos took the v2 path with a legacy dataset TOML). Fixed by the
+  `legacy_dataset` key (see 1.5).
+
 ### 1.5 Tests for phase 1
 
 - **Contract test** (`tests/models/test_cosmos_predict2.py`): replace `encode_like_dataset_manager` with the v2 path.
@@ -221,6 +245,9 @@ Branch on `hasattr(model, 'get_dataset_spec')` (D1). In the v2 branch:
   data includes an empty caption and depends on 2 images per bucket, so either set `skip_empty_caption = false` or
   change that caption. Keep the 2-GPU variants for v2: DP and PP are where dataloader and DeepSpeed interact.
 - Run everything: `python -m pytest` (about 5 min with the e2e tests; `-m "not e2e"` for the quick loop).
+- The legacy e2e variant sets the test-only top-level config key `legacy_dataset = true`, which makes `train.py` take
+  the legacy path for a model that has `get_dataset_spec()` (decided by the user, 2026-12-11; added after 1.4). The
+  existing e2e tests set it already, so they run as before. Delete the key in phase 3.
 
 Done when: Cosmos-Predict2 and Anima train, evaluate, save and resume on v2 on 1 and 2 GPUs, the legacy path
 still passes its tests, and the user has reviewed.
@@ -256,8 +283,9 @@ Only after every model implements `get_dataset_spec()` and the user agrees:
 - Delete the legacy model hooks: `get_call_vae_fn`, `get_call_text_encoder_fn`, `get_preprocess_media_file_fn`,
   `model_specific_dataset_config_validation`, `uncond_dict`, and the `framerate` / `pixels_round_to_multiple` class
   attributes once nothing reads them.
-- `train.py`: remove the legacy branch, the `multiprocess` import and authkey line, the `UNCOND_FRACTION` /
-  `NUM_PROC` globals, the legacy flags (D5), and the commented-out dataset debugging blocks.
+- `train.py`: remove the legacy branch, the test-only `legacy_dataset` key (and its use in `tests/train/`), the
+  `multiprocess` import and authkey line, the `UNCOND_FRACTION` / `NUM_PROC` globals, the legacy flags (D5), and the
+  commented-out dataset debugging blocks.
 - `utils/patches.py`: remove `reduction.init_reductions()`.
 - `requirements.txt`: remove `datasets` and `multiprocess` if nothing else needs them (check `pip show` reverse
   deps). Add `pyarrow` explicitly: v2 uses it, and today it only arrives as a dependency of `datasets`.
