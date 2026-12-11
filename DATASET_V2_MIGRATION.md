@@ -267,11 +267,37 @@ still passes its tests, and the user has reviewed.
 
 ## Phase 2: port the remaining models
 
-Per model: implement the spec (per D3), adapt `prepare_inputs`, add `init_random_*` hooks and `random_init`
-support, add a `tests/models/test_<model>.py` (training step, stage boundaries, spec contract, differential), and
-add the model to the e2e tests (at least one LoRA run per family; full fine-tune where the save path differs).
-Follow the Cosmos-Predict2 implementation; `tests/models/training_step.py` and `tests/train/harness.py` are
-model-agnostic.
+Per model: implement the spec (per D3), adapt `prepare_inputs`, add `init_random_*` methods (diffusion model, VAE,
+text encoders, each tiny and randomly initialized), and add `tests/models/test_<model>.py` with the fast GPU tests
+below. Follow the Cosmos-Predict2 implementation; `tests/models/training_step.py` is model-agnostic.
+
+**Test strategy (decided by the user, 2026-12-11).** Only Cosmos-Predict2 / Anima have e2e tests (`tests/train/`).
+They cover the model-agnostic flow: config, caching, the dataloader, DeepSpeed (DP and PP), eval, checkpoints and
+resume. Other models get no e2e tests: at about 40 s each they would make the suite far too slow, and the
+model-specific code is covered by fast per-model tests (seconds each). So models don't need the `[model.random_init]`
+config key, only the `init_random_*` methods. Per model, `tests/models/test_<model>.py` has:
+- **Training step** on a hand-built batch in the cached format, LoRA and full fine-tune; with and without a mask.
+- **Activation checkpointing:** the training step with each mode train.py offers (`run_training_step(...,
+  checkpoint_func=get_activation_checkpoint_func(config))`). Also checks that `checkpointable_layers` names at least
+  one layer class.
+- **Pipeline stage boundaries** (`check_pipeline_stage_boundaries`).
+- **Spec contract:** a batch built with the spec's encoders, through `records` serialization and `collate`.
+- **Differential** (temporary, delete in phase 3): v2 preprocessing and encoding against the legacy code.
+- **Spec pickles:** `pickle.dumps(model.get_dataset_spec())` on a freshly built model. `cache_dataset.py` sends the
+  spec to one spawned process per GPU (the offloader's queue broke this for Cosmos in 1.2).
+- **Dataset path in-process:** `run_caching` with one process on a two-image temp dataset, then `TrainingDataset`,
+  `TrainerDataLoader` (a stub engine without pipeline parallelism) and a training step. Everything but DeepSpeed.
+- **Saving:** configure a LoRA, call the model's save method and check key names (ComfyUI `diffusion_model.` prefix
+  for `ComfyPipeline` models, PEFT renaming) and `save_dtype`; load it back with `load_adapter_weights`. The same for
+  the full fine-tune save path. The e2e tests check this for Cosmos only.
+- SDXL also: a training step with its text encoders trainable, the one thing that differs in its training and saving.
+
+Before the first phase 2 model, add the spec-pickles, in-process dataset path and saving tests to
+`test_cosmos_predict2.py` first, with shared helpers in `tests/models/` like `training_step.py`, so later models only
+call them.
+
+Not covered by any test: loading real weight files (paths, key names in real checkpoints), and block swapping. Real
+weights need a real training run.
 
 Legacy hooks per model, from a survey of the code at the commit above. "inherits" means the model relies on the
 base-class implementation in `models/base.py`:
@@ -302,7 +328,7 @@ Only after every model implements `get_dataset_spec()` and the user agrees:
 - `utils/patches.py`: remove `reduction.init_reductions()`.
 - `requirements.txt`: remove `datasets` and `multiprocess` if nothing else needs them (check `pip show` reverse
   deps). Add `pyarrow` explicitly: v2 uses it, and today it only arrives as a dependency of `datasets`.
-- Tests: delete the differential tests and the legacy e2e variants.
+- Tests: delete the differential tests and the legacy e2e variants (the e2e suite then takes about 5 min).
 - Docs:
   - Rewrite `examples/dataset.toml` for v2 keys and update `examples/main_example.toml` (`caching_num_workers`,
     `num_dataloader_workers`, no `uncond_fraction` / `map_num_proc` / `video_clip_mode` in the training config).
