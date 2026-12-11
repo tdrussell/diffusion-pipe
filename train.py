@@ -313,9 +313,6 @@ if __name__ == '__main__':
     if model_type == 'flux':
         from models import flux
         model = flux.FluxPipeline(config)
-    elif model_type == 'ltx-video':
-        from models import ltx_video
-        model = ltx_video.LTXVideoPipeline(config)
     elif model_type == 'hunyuan-video':
         from models import hunyuan_video
         model = hunyuan_video.HunyuanVideoPipeline(config)

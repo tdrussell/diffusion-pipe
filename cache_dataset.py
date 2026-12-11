@@ -16,7 +16,6 @@ from dataset_v2.config import BatchConfig, load_dataset_config, load_training_co
 # model.type → (module, class). Mirrors the dispatch in train.py.
 MODEL_CLASSES = {
     'flux': ('models.flux', 'FluxPipeline'),
-    'ltx-video': ('models.ltx_video', 'LTXVideoPipeline'),
     'hunyuan-video': ('models.hunyuan_video', 'HunyuanVideoPipeline'),
     'sdxl': ('models.sdxl', 'SDXLPipeline'),
     'cosmos': ('models.cosmos', 'CosmosPipeline'),
