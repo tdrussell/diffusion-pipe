@@ -12,21 +12,26 @@ def _check_layer_output(i, layer, output):
         assert torch.is_tensor(x), f'layer {i} ({type(layer).__name__}) output[{j}] is {type(x).__name__}, expected a tensor'
 
 
+def _load_micro_batch(model, batch, device):
+    # model.prepare_inputs(), then utils.dataset.split_batch() (which turns None into empty tensors), then the
+    # clone/detach/move PipelineEngine._exec_load_micro_batch does.
+    features, label = split_batch(model.prepare_inputs(batch), 1)[0]
+    x = tuple(t.clone().detach().to(device) for t in features)
+    label = tuple(t.to(device).detach() for t in label)
+    return x, label
+
+
 def run_training_step(model, batch, device='cuda'):
     """Run one forward and backward pass the way a single-stage DeepSpeed pipeline does.
 
     batch is a collated batch dict, as produced by utils.dataset.Dataset (the same thing prepare_inputs gets
     during training). The model's diffusion model must already be built and on `device`.
 
-    Follows the real path: model.prepare_inputs(), then utils.dataset.split_batch() (which turns None into empty
-    tensors), then each layer of model.to_layers() in order, then model.get_loss_fn(), then backward().
-    Every intermediate layer output is checked to be a tuple of tensors, and the final output must have the
-    target's shape. Returns the loss.
+    Follows the real path: prepare_inputs and micro-batch loading, then each layer of model.to_layers() in order,
+    then model.get_loss_fn(), then backward(). Every intermediate layer output is checked to be a tuple of tensors,
+    and the final output must have the target's shape. Returns the loss.
     """
-    features, label = split_batch(model.prepare_inputs(batch), 1)[0]
-    # PipelineEngine._exec_load_micro_batch does the same clone/detach/move.
-    x = tuple(t.clone().detach().to(device) for t in features)
-    label = tuple(t.to(device).detach() for t in label)
+    x, label = _load_micro_batch(model, batch, device)
 
     layers = model.to_layers()
     for i, layer in enumerate(layers):
@@ -42,6 +47,45 @@ def run_training_step(model, batch, device='cuda'):
     loss = model.get_loss_fn()(output, label)
     loss.backward()
     return loss
+
+
+def check_pipeline_stage_boundaries(model, batch, device='cuda'):
+    """Check that training works with a pipeline stage boundary between any two layers of model.to_layers().
+
+    Needs only one GPU. For each possible boundary, runs the layers before it, hands their output to the layers
+    after it the way DeepSpeed's pipeline engine does between stages (as fresh tensors, floating-point ones
+    requiring grad), then runs the loss and backward. DeepSpeed needs, at every boundary:
+    - every floating-point tensor sent requires grad: the sending stage calls autograd.backward() on them with
+      the gradients it gets back;
+    - every floating-point tensor received gets a gradient: _exec_send_grads asserts this. A tensor that later
+      layers pass along but never use fails this.
+    Leaves gradients on the model's parameters.
+    """
+    x, label = _load_micro_batch(model, batch, device)
+    layers = model.to_layers()
+    loss_fn = model.get_loss_fn()
+    problems = []
+    for k in range(1, len(layers)):
+        sent = x
+        for layer in layers[:k]:
+            sent = layer(sent)
+        _check_layer_output(k - 1, layers[k - 1], sent)
+        where = f'between layer {k - 1} ({type(layers[k - 1]).__name__}) and layer {k} ({type(layers[k]).__name__})'
+
+        not_requiring_grad = [j for j, t in enumerate(sent) if t.is_floating_point() and not t.requires_grad]
+        if not_requiring_grad:
+            problems.append(f'{where}: sent floating-point tensors {not_requiring_grad} do not require grad')
+
+        received = tuple(t.detach().clone().requires_grad_(t.is_floating_point()) for t in sent)
+        output = received
+        for layer in layers[k:]:
+            output = layer(output)
+        loss_fn(output, label).backward()
+        without_grad = [j for j, t in enumerate(received) if t.is_floating_point() and t.grad is None]
+        if without_grad:
+            problems.append(f'{where}: received floating-point tensors {without_grad} get no gradient')
+
+    assert not problems, 'pipeline parallelism would fail:\n' + '\n'.join(problems)
 
 
 def check_gradients(params):

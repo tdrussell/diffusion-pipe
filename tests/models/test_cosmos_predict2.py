@@ -3,6 +3,7 @@
 No weight files are needed. Both are image models, so latents always have 1 frame.
 
 - test_training_step: the batch is hand-built in the cached format; the VAE and text encoder are never loaded.
+- test_pipeline_stage_boundaries: training would also work with a pipeline stage boundary between any two layers.
 - test_training_step_from_encoders: the batch comes from the model's real caching functions (get_call_vae_fn,
   get_call_text_encoder_fn) run on a random VAE and text encoder, so what caching produces and what
   prepare_inputs consumes must agree.
@@ -18,7 +19,7 @@ from models import cosmos_predict2  # noqa: E402
 from tests.models.cosmos_predict2_tiny import (  # noqa: E402
     TEXT_DIM, TINY_DIT, TINY_LLM_ADAPTER, TINY_QWEN3, TINY_T5, TINY_VAE,
 )
-from tests.models.training_step import check_gradients, run_training_step  # noqa: E402
+from tests.models.training_step import check_gradients, check_pipeline_stage_boundaries, run_training_step  # noqa: E402
 
 pytestmark = pytest.mark.gpu
 
@@ -139,6 +140,15 @@ def test_training_step(variant, adapter, with_mask):
     # Training from cached inputs must not load the VAE or text encoder.
     assert model._vae is None
     assert model._text_encoder is None
+
+
+@pytest.mark.parametrize('adapter', ['lora', 'full'])
+@pytest.mark.parametrize('variant', ['cosmos_predict2', 'anima'])
+def test_pipeline_stage_boundaries(variant, adapter):
+    # pipeline_stages > 1 can put a stage boundary between any two layers; simulate each one on a single GPU.
+    torch.manual_seed(0)
+    model = make_model(variant, adapter)
+    check_pipeline_stage_boundaries(model, make_batch(model, with_mask=True))
 
 
 @pytest.mark.parametrize('cache_text_embeddings', [True, False], ids=['cached_te', 'uncached_te'])

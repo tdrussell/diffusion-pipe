@@ -561,8 +561,9 @@ class CosmosPredict2Pipeline(BasePipeline):
             InitialLayer(transformer, text_encoder, self.is_generic_llm),
             LLMAdapterLayer(transformer.llm_adapter if self.use_llm_adapter else None),
         ]
+        num_blocks = len(transformer.blocks)
         for i, block in enumerate(transformer.blocks):
-            layers.append(TransformerLayer(block, i, self.offloader))
+            layers.append(TransformerLayer(block, i, self.offloader, is_last=(i == num_blocks - 1)))
         layers.append(FinalLayer(transformer))
         return layers
 
@@ -746,11 +747,12 @@ class LLMAdapterLayer(nn.Module):
 
 
 class TransformerLayer(nn.Module):
-    def __init__(self, block, block_idx, offloader):
+    def __init__(self, block, block_idx, offloader, is_last=False):
         super().__init__()
         self.block = block
         self.block_idx = block_idx
         self.offloader = offloader
+        self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
@@ -760,6 +762,10 @@ class TransformerLayer(nn.Module):
         x_B_T_H_W_D = self.block(x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, rope_emb_L_1_1_D=rope_emb_L_1_1_D, adaln_lora_B_T_3D=adaln_lora_B_T_3D)
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
+        if self.is_last:
+            # FinalLayer doesn't use crossattn_emb or rope_emb. Don't send them: with a pipeline stage boundary before
+            # FinalLayer, they would get no gradient there and DeepSpeed would fail in _exec_send_grads.
+            return make_contiguous(x_B_T_H_W_D, t_embedding_B_T_D, adaln_lora_B_T_3D)
         return make_contiguous(x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, rope_emb_L_1_1_D, adaln_lora_B_T_3D)
 
 
@@ -774,7 +780,7 @@ class FinalLayer(nn.Module):
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, rope_emb_L_1_1_D, adaln_lora_B_T_3D = inputs
+        x_B_T_H_W_D, t_embedding_B_T_D, adaln_lora_B_T_3D = inputs
         x_B_T_H_W_O = self.final_layer(x_B_T_H_W_D, t_embedding_B_T_D, adaln_lora_B_T_3D=adaln_lora_B_T_3D)
         net_output_B_C_T_H_W = self.unpatchify(x_B_T_H_W_O)
         return net_output_B_C_T_H_W
