@@ -2,7 +2,7 @@
 
 import torch
 
-from utils.dataset import split_batch
+from utils.pipeline import split_pipeline_batch
 
 
 def _check_layer_output(i, layer, output):
@@ -13,9 +13,9 @@ def _check_layer_output(i, layer, output):
 
 
 def _load_micro_batch(model, batch, device):
-    # model.prepare_inputs(), then utils.dataset.split_batch() (which turns None into empty tensors), then the
+    # model.prepare_inputs(), then utils.pipeline.split_pipeline_batch() (which turns None into empty tensors), then the
     # clone/detach/move PipelineEngine._exec_load_micro_batch does.
-    features, label = split_batch(model.prepare_inputs(batch), 1)[0]
+    features, label = split_pipeline_batch(model.prepare_inputs(batch), 1)[0]
     x = tuple(t.clone().detach().to(device) for t in features)
     label = tuple(t.to(device).detach() for t in label)
     return x, label

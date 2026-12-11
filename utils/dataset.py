@@ -26,6 +26,7 @@ from comfy_api.latest import InputImpl
 
 from utils.common import is_main_process, VIDEO_EXTENSIONS, round_to_nearest_multiple
 from utils.cache import Cache
+from utils.pipeline import broadcast_target, split_pipeline_batch
 import comfy.model_management as mm
 
 
@@ -1270,17 +1271,6 @@ class DatasetManager:
         pipe.send(cpu_results)
 
 
-def split_batch(batch, pieces):
-    # Each of features, label is a tuple of tensors.
-    features, label = batch
-    split_size = features[0].size(0) // pieces
-    # The tuples passed to Deepspeed need to only contain tensors. For None (e.g. mask, or optional conditioning), convert to empty tensor.
-    split_features = zip(*(torch.split(tensor, split_size) if tensor is not None else [torch.tensor([])]*pieces for tensor in features))
-    split_label = zip(*(torch.split(tensor, split_size) if tensor is not None else [torch.tensor([])]*pieces for tensor in label))
-    # Deepspeed works with a tuple of (features, labels).
-    return list(zip(split_features, split_label))
-
-
 # Splits an example (feature dict) along the batch dimension into a list of examples.
 # Keeping this code because we might want to switch to this way of doing things eventually.
 # def split_batch(example, pieces):
@@ -1374,35 +1364,13 @@ class PipelineDataLoader:
             features, label = self.model.prepare_inputs(batch, timestep_quantile=self.eval_quantile)
             *target_list, mask = label
             # The target depends on the noise, so we must broadcast it from the first stage to the last.
-            # NOTE: I had to patch the pipeline parallel TrainSchedule so that the LoadMicroBatch commands
-            # would line up on the first and last stage so that this doesn't deadlock.
             broadcasted_targets = []
             for t in target_list:
-                broadcasted_targets.append(self._broadcast_target(t))
+                broadcasted_targets.append(broadcast_target(self.model_engine, t))
             label = (*broadcasted_targets, mask)
             self.num_batches_pulled += 1
-            for micro_batch in split_batch((features, label), self.gradient_accumulation_steps):
+            for micro_batch in split_pipeline_batch((features, label), self.gradient_accumulation_steps):
                 yield micro_batch
-
-    def _broadcast_target(self, target):
-        model_engine = self.model_engine
-        if not model_engine.is_pipe_parallel:
-            return target
-
-        assert model_engine.is_first_stage() or model_engine.is_last_stage()
-        grid = model_engine.grid
-
-        src_rank = grid.stage_to_global(0)
-        dest_rank = grid.stage_to_global(model_engine.num_stages - 1)
-        assert src_rank in grid.pp_group
-        assert dest_rank in grid.pp_group
-        target = target.to('cuda')  # must be on GPU to broadcast
-
-        if model_engine.is_first_stage():
-            dist.send(target, dest_rank)
-        else:
-            dist.recv(target, src_rank)
-        return target
 
     # Only the first and last stages in the pipeline pull from the dataloader. Parts of the code need
     # to know the epoch, so we synchronize the epoch so the processes that don't use the dataloader

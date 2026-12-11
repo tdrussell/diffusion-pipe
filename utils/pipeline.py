@@ -1,7 +1,47 @@
+import torch
 from torch import nn
 
+from deepspeed import comm as dist
 from deepspeed.pipe import PipelineModule
 from deepspeed.runtime.pipe import LayerSpec
+
+
+def split_pipeline_batch(batch, pieces):
+    """Split a prepared `(features, label)` batch (each a tuple of tensors, from `prepare_inputs`) into `pieces`
+    micro-batches along dim 0. DeepSpeed needs tuples of tensors only, so None (e.g. no mask, or optional
+    conditioning) becomes an empty tensor."""
+    features, label = batch
+    split_size = features[0].size(0) // pieces
+    split_features = zip(*(torch.split(tensor, split_size) if tensor is not None else [torch.tensor([])]*pieces for tensor in features))
+    split_label = zip(*(torch.split(tensor, split_size) if tensor is not None else [torch.tensor([])]*pieces for tensor in label))
+    return list(zip(split_features, split_label))
+
+
+def broadcast_target(model_engine, target):
+    """With pipeline parallelism, send the first stage's target to the last stage.
+
+    The target depends on the noise and timesteps, which `prepare_inputs` samples independently on the first and last
+    stage, so the loss must use the first stage's. Only the first and last stage call this, for the same batches in
+    the same order. NOTE: the pipeline TrainSchedule is patched so the LoadMicroBatch commands line up on the first and
+    last stage, so that this doesn't deadlock.
+    """
+    if not model_engine.is_pipe_parallel:
+        return target
+
+    assert model_engine.is_first_stage() or model_engine.is_last_stage()
+    grid = model_engine.grid
+
+    src_rank = grid.stage_to_global(0)
+    dest_rank = grid.stage_to_global(model_engine.num_stages - 1)
+    assert src_rank in grid.pp_group
+    assert dest_rank in grid.pp_group
+    target = target.to('cuda')  # must be on GPU to broadcast
+
+    if model_engine.is_first_stage():
+        dist.send(target, dest_rank)
+    else:
+        dist.recv(target, src_rank)
+    return target
 
 
 # PipelineModule partition_method doesn't support uneven partitioning
