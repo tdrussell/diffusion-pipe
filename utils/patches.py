@@ -1,10 +1,9 @@
 from typing import Optional
-import sys
-import os.path
 from functools import reduce
 from operator import mul
-sys.path.insert(0, os.path.join(os.path.abspath(os.path.dirname(__file__)), '../submodules/HunyuanVideo'))
-sys.path.insert(0, os.path.join(os.path.abspath(os.path.dirname(__file__)), '../submodules/ComfyUI'))
+from utils.submodules import add_submodule_path
+add_submodule_path('HunyuanVideo')
+add_submodule_path('ComfyUI')
 
 import torch
 from torch import nn, Tensor

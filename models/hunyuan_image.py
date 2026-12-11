@@ -1,8 +1,7 @@
 import re
 from pathlib import Path
-import sys
-import os
-sys.path.insert(0, os.path.join(os.path.abspath(os.path.dirname(__file__)), '../submodules/HunyuanImage-2.1'))
+from utils.submodules import add_submodule_path
+add_submodule_path('HunyuanImage-2.1')
 
 import torch
 from torch import nn

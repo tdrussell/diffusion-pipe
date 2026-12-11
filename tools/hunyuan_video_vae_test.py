@@ -1,8 +1,7 @@
 from pathlib import Path
-import sys
 import argparse
-import os.path
-sys.path.insert(0, os.path.abspath('submodules/HunyuanVideo'))
+from utils.submodules import add_submodule_path
+add_submodule_path('HunyuanVideo')
 
 import torch
 from PIL import Image

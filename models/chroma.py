@@ -1,8 +1,7 @@
 import math
 from dataclasses import dataclass
-import sys
-import os.path
-sys.path.insert(0, os.path.join(os.path.abspath(os.path.dirname(__file__)), '../submodules/flow'))
+from utils.submodules import add_submodule_path
+add_submodule_path('flow')
 
 import diffusers
 import torch

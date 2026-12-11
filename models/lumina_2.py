@@ -1,9 +1,8 @@
 import math
 from typing import List, Tuple
-import sys
-import os.path
 import re
-sys.path.insert(0, os.path.join(os.path.abspath(os.path.dirname(__file__)), '../submodules'))
+from utils.submodules import add_submodule_path
+add_submodule_path()
 
 import diffusers
 import transformers

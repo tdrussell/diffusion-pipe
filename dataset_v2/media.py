@@ -6,8 +6,6 @@ exactly what a VAE model would have encoded.
 """
 import io
 import math
-import os
-import sys
 import warnings
 from dataclasses import dataclass, field
 
@@ -31,9 +29,8 @@ def import_comfy_video():
     """Lazy import of ComfyUI's VideoFromFile (only video paths pay for it)."""
     global _COMFY
     if _COMFY is None:
-        root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'submodules', 'ComfyUI')
-        if root not in sys.path:
-            sys.path.insert(0, root)
+        from utils.submodules import add_submodule_path
+        add_submodule_path('ComfyUI')
         from comfy_api.latest import InputImpl
         _COMFY = InputImpl.VideoFromFile
     return _COMFY

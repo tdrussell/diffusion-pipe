@@ -1,7 +1,7 @@
 import os
-import sys
 import types
-sys.path.insert(0, os.path.join(os.path.abspath(os.path.dirname(__file__)), '../submodules/ComfyUI'))
+from utils.submodules import add_submodule_path
+add_submodule_path('ComfyUI')
 
 import torch
 from torch import nn

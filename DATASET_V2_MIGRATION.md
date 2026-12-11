@@ -130,9 +130,10 @@ The lazy `vae` / `text_encoder` properties already ensure that. `load_*` runs in
 Done. What came up, relevant to every model in phase 2:
 - The pipeline must pickle: `CosmosPredict2Pipeline.__getstate__` leaves out the dummy `ModelOffloader` (it holds a
   queue). Most models create one in `__init__`, so this may move to `CommonPipeline` with D3.
-- Spawned processes hit the ComfyUI `utils` name clash (AGENTS.md gotchas). `cache_dataset.py` imports our `utils`
-  first; dataset workers get `dataset_v2.spec.without_callables(spec)`, so they don't import the model module (that
-  had cost a CUDA context, 386 MiB, per media worker).
+- Spawned processes hit a name clash between our `utils` and ComfyUI's. Fixed for good by making `utils` / `models`
+  regular packages and adding submodule paths with `utils.submodules.add_submodule_path` (AGENTS.md gotchas). Dataset
+  workers get `dataset_v2.spec.without_callables(spec)`, so they don't import the model module (that had cost a CUDA
+  context, 386 MiB, per media worker).
 - Checked by hand on random weights: cached records from `cache_dataset.py` on 1 and 2 GPUs match the legacy
   encoding fns (text embeddings exactly, latents within GPU noise). The automated version is the 1.5 differential
   test.
