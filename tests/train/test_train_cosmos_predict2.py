@@ -1,0 +1,148 @@
+"""End to end: train.py trains tiny random Cosmos-Predict2 / Anima models, evaluates, saves, and resumes.
+
+Each test launches `deepspeed train.py` twice: a fresh run to step 3, then --resume_from_checkpoint to step 5.
+Nothing here checks numerical correctness; it checks that the whole training flow runs and that its outputs
+(TensorBoard scalars, saved models, checkpoints, resume position) are what the config asks for.
+
+The dataset has 4 training images in 2 aspect-ratio buckets of 2, and a global batch of 2, so an epoch is 2 steps:
+run 1 crosses an epoch boundary and stops mid-epoch, and run 2 resumes mid-epoch and crosses another.
+"""
+
+import pytest
+import torch
+from safetensors import safe_open
+
+from tests.models.cosmos_predict2_tiny import random_init_config
+from tests.train.harness import check_finite_series, make_image_dir, only_run_dir, read_scalars, run_train, write_toml
+
+pytestmark = [pytest.mark.gpu, pytest.mark.e2e]
+
+if not torch.cuda.is_available():
+    pytest.skip('needs an NVIDIA GPU', allow_module_level=True)
+
+TRAIN_SIZES = [(80, 80), (72, 72), (128, 64), (120, 60)]  # 2 square, 2 at AR 2
+TRAIN_CAPTIONS = ['a red square', 'a blue square with a long caption about nothing in particular', 'a wide image', '']
+EVAL_SIZES = [(64, 64), (96, 96)]
+EVAL_CAPTIONS = ['an eval image', 'another eval image']
+
+FIRST_RUN_STEPS = 3
+RESUMED_RUN_STEPS = 5
+SAVE_EVERY = EVAL_EVERY = 2
+
+
+def make_dataset_config(tmp_path, name, sizes, captions, masks_for=()):
+    image_dir, mask_dir = make_image_dir(tmp_path / name, sizes, captions, masks_for=masks_for)
+    directory = {'path': str(image_dir), 'num_repeats': 1}
+    if mask_dir:
+        directory['mask_path'] = str(mask_dir)
+    return write_toml(tmp_path / f'{name}.toml', {
+        'resolutions': [64],
+        'enable_ar_bucket': True,
+        'min_ar': 0.5,
+        'max_ar': 2.0,
+        'num_ar_buckets': 3,
+        'directory': [directory],
+    })
+
+
+def make_config(tmp_path, variant, adapter, pipeline_stages, gradient_accumulation_steps):
+    model = {
+        'type': variant,
+        'dtype': 'bfloat16',
+        # Selects the variant; never opened with random_init. No vae_path / transformer_path needed either.
+        ('llm_path' if variant == 'anima' else 't5_path'): 'random_init',
+        'random_init': random_init_config(variant),
+    }
+    config = {
+        'output_dir': str(tmp_path / 'output'),
+        'dataset': str(make_dataset_config(tmp_path, 'train', TRAIN_SIZES, TRAIN_CAPTIONS, masks_for=[0, 2])),
+        'eval_datasets': [{'name': 'eval', 'config': str(make_dataset_config(tmp_path, 'eval', EVAL_SIZES, EVAL_CAPTIONS))}],
+        'epochs': 100,
+        'max_steps': FIRST_RUN_STEPS,
+        'micro_batch_size_per_gpu': 1,
+        'pipeline_stages': pipeline_stages,
+        'gradient_accumulation_steps': gradient_accumulation_steps,
+        'gradient_clipping': 1.0,
+        'eval_every_n_steps': EVAL_EVERY,
+        'eval_before_first_step': True,
+        'save_every_n_steps': SAVE_EVERY,
+        'activation_checkpointing': True,
+        'partition_method': 'parameters',
+        'save_dtype': 'bfloat16',
+        'model': model,
+        'optimizer': {'type': 'adamw', 'lr': 1e-4, 'weight_decay': 0.01},
+    }
+    if adapter == 'lora':
+        config['adapter'] = {'type': 'lora', 'rank': 4, 'dtype': 'bfloat16'}
+    return config
+
+
+def check_saved_model(save_dir, adapter):
+    if adapter == 'lora':
+        path, prefix = save_dir / 'adapter_model.safetensors', 'diffusion_model.'
+        assert (save_dir / 'adapter_config.json').exists()
+    else:
+        path, prefix = save_dir / 'model.safetensors', 'net.'
+    assert path.exists(), f'missing {path}'
+    with safe_open(path, 'pt') as f:
+        keys = list(f.keys())
+        assert keys, f'{path} is empty'
+        assert all(k.startswith(prefix) for k in keys), [k for k in keys if not k.startswith(prefix)][:5]
+        if adapter == 'lora':
+            assert all('lora_' in k for k in keys), [k for k in keys if 'lora_' not in k][:5]
+        else:
+            assert not any('lora_' in k for k in keys)
+        dtypes = {f.get_tensor(k).dtype for k in keys}
+    assert dtypes == {torch.bfloat16}, f'save_dtype is bfloat16 but saved {dtypes}'
+
+
+def train_and_resume(tmp_path, variant, adapter, num_gpus=1, pipeline_stages=1, gradient_accumulation_steps=2):
+    config = make_config(tmp_path, variant, adapter, pipeline_stages, gradient_accumulation_steps)
+    config_path = write_toml(tmp_path / 'config.toml', config)
+    run_train(config_path, tmp_path / 'train_1.log', num_gpus=num_gpus)
+
+    config['max_steps'] = RESUMED_RUN_STEPS
+    write_toml(config_path, config)
+    log = run_train(config_path, tmp_path / 'train_2.log', num_gpus=num_gpus, resume=True)
+
+    # 2 steps per epoch: run 1 ends during epoch 2.
+    assert f'Resuming at epoch: 2, step: {FIRST_RUN_STEPS + 1}' in log
+
+    run_dir = only_run_dir(config['output_dir'])
+    scalars = read_scalars(run_dir)
+    check_finite_series(scalars, 'train/loss', range(1, RESUMED_RUN_STEPS + 1))
+    # Epochs 1 and 2 finish at steps 2 and 4, one in each run.
+    check_finite_series(scalars, 'train/epoch_loss', [1, 2])
+    # Eval before the first step (not again on resume), then every EVAL_EVERY steps.
+    check_finite_series(scalars, 'eval/loss', [0, 2, 4])
+
+    # Saves every SAVE_EVERY steps, plus a final save at the end of each run.
+    saved = sorted(p.name for p in run_dir.glob('step*'))
+    assert saved == ['step2', 'step3', 'step4', 'step5'], saved
+    for name in saved:
+        check_saved_model(run_dir / name, adapter)
+    # A training-state checkpoint at the end of each run (none during: no checkpoint_every_* setting).
+    checkpoints = sorted(p.name for p in run_dir.glob('global_step*'))
+    assert len(checkpoints) == 2, checkpoints
+
+
+@pytest.mark.parametrize('adapter', ['lora', 'full'])
+@pytest.mark.parametrize('variant', ['cosmos_predict2', 'anima'])
+def test_train_and_resume(tmp_path, variant, adapter):
+    train_and_resume(tmp_path, variant, adapter)
+
+
+two_gpus = pytest.mark.skipif(torch.cuda.device_count() < 2, reason='needs 2 GPUs')
+
+
+@pytest.mark.slow
+@two_gpus
+def test_train_and_resume_data_parallel(tmp_path):
+    # Global batch = 1 micro-batch x 2 ranks, so the 2-image buckets still give 2 steps per epoch.
+    train_and_resume(tmp_path, 'anima', 'lora', num_gpus=2, pipeline_stages=1, gradient_accumulation_steps=1)
+
+
+@pytest.mark.slow
+@two_gpus
+def test_train_and_resume_pipeline_parallel(tmp_path):
+    train_and_resume(tmp_path, 'anima', 'lora', num_gpus=2, pipeline_stages=2, gradient_accumulation_steps=2)

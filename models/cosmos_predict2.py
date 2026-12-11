@@ -25,7 +25,7 @@ from accelerate.utils import set_module_tensor_to_device
 
 from models.base import BasePipeline, PreprocessMediaFile, make_contiguous
 from models.cosmos_predict2_modeling import MiniTrainDIT
-from utils.common import load_state_dict, AUTOCAST_DTYPE, is_main_process, iterate_safetensors
+from utils.common import load_state_dict, AUTOCAST_DTYPE, is_main_process, iterate_safetensors, seeded_cpu_rng
 from utils.offloading import ModelOffloader
 from models.wan.vae2_1 import WanVAE_
 
@@ -259,10 +259,26 @@ class CosmosPredict2Pipeline(BasePipeline):
         else:
             raise RuntimeError('Missing text encoder path')
 
+        # Test-only (see AGENTS.md): build every component with seeded random weights instead of loading files.
+        # t5_path / llm_path still select the variant; no path is opened. Sub-tables give the init_random_* kwargs.
+        self.random_init = self.model_config.get('random_init', None)
+        if self.random_init is not None:
+            # Never mix random-weight latents/embeddings into a real cache.
+            self.name += '_random_init'
+
+    def _random_init_rng(self, component):
+        # A fixed seed per component, so every rank and process builds identical weights, whatever the call order.
+        offset = ['diffusion_model', 'vae', 'text_encoder'].index(component)
+        return seeded_cpu_rng(self.random_init.get('seed', 0) * 3 + offset)
+
     @property
     def vae(self):
         if self._vae is None:
-            self._vae = self._make_vae(self.model_config['vae_path'])
+            if self.random_init is not None:
+                with self._random_init_rng('vae'):
+                    self.init_random_vae(**self.random_init.get('vae', {}))
+            else:
+                self._vae = self._make_vae(self.model_config['vae_path'])
         return self._vae
 
     def _make_vae(self, vae_pth, **vae_kwargs):
@@ -289,7 +305,11 @@ class CosmosPredict2Pipeline(BasePipeline):
     @property
     def text_encoder(self):
         if self._text_encoder is None:
-            self._text_encoder = self._load_text_encoder().requires_grad_(False)
+            if self.random_init is not None:
+                with self._random_init_rng('text_encoder'):
+                    self.init_random_text_encoder(**self.random_init.get('text_encoder', {}))
+            else:
+                self._text_encoder = self._load_text_encoder().requires_grad_(False)
         return self._text_encoder
 
     def init_random_text_encoder(self, **config_overrides):
@@ -352,6 +372,11 @@ class CosmosPredict2Pipeline(BasePipeline):
             return text_encoder
 
     def load_diffusion_model(self):
+        if self.random_init is not None:
+            with self._random_init_rng('diffusion_model'):
+                self.init_random_diffusion_model(**self.random_init['diffusion_model'])
+            return
+
         dtype = self.model_config['dtype']
 
         state_dict = load_state_dict(self.model_config['transformer_path'])
@@ -690,7 +715,9 @@ class InitialLayer(nn.Module):
         t_embedding_B_T_D, adaln_lora_B_T_3D = self.t_embedder(timesteps_B_T)
         t_embedding_B_T_D = self.t_embedding_norm(t_embedding_B_T_D)
 
-        outputs =  make_contiguous(x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, t5_input_ids, attn_mask, t5_attn_mask, rope_emb_L_1_1_D, adaln_lora_B_T_3D, timesteps_B_T)
+        # Only pass what later layers use: with pipeline parallelism, every floating-point tensor sent to the next
+        # stage must receive a gradient there, or DeepSpeed fails in _exec_send_grads.
+        outputs = make_contiguous(x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, t5_input_ids, attn_mask, t5_attn_mask, rope_emb_L_1_1_D, adaln_lora_B_T_3D)
         for tensor in outputs:
             if torch.is_floating_point(tensor):
                 tensor.requires_grad_(True)
@@ -704,7 +731,7 @@ class LLMAdapterLayer(nn.Module):
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, t5_input_ids, attn_mask, t5_attn_mask, rope_emb_L_1_1_D, adaln_lora_B_T_3D, timesteps_B_T = inputs
+        x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, t5_input_ids, attn_mask, t5_attn_mask, rope_emb_L_1_1_D, adaln_lora_B_T_3D = inputs
 
         if self.llm_adapter is not None:
             crossattn_emb = self.llm_adapter(
@@ -715,7 +742,7 @@ class LLMAdapterLayer(nn.Module):
             )
             crossattn_emb[~t5_attn_mask.bool()] = 0
 
-        return make_contiguous(x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, rope_emb_L_1_1_D, adaln_lora_B_T_3D, timesteps_B_T)
+        return make_contiguous(x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, rope_emb_L_1_1_D, adaln_lora_B_T_3D)
 
 
 class TransformerLayer(nn.Module):
@@ -727,13 +754,13 @@ class TransformerLayer(nn.Module):
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, rope_emb_L_1_1_D, adaln_lora_B_T_3D, timesteps_B_T = inputs
+        x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, rope_emb_L_1_1_D, adaln_lora_B_T_3D = inputs
 
         self.offloader.wait_for_block(self.block_idx)
         x_B_T_H_W_D = self.block(x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, rope_emb_L_1_1_D=rope_emb_L_1_1_D, adaln_lora_B_T_3D=adaln_lora_B_T_3D)
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
-        return make_contiguous(x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, rope_emb_L_1_1_D, adaln_lora_B_T_3D, timesteps_B_T)
+        return make_contiguous(x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, rope_emb_L_1_1_D, adaln_lora_B_T_3D)
 
 
 class FinalLayer(nn.Module):
@@ -747,7 +774,7 @@ class FinalLayer(nn.Module):
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, rope_emb_L_1_1_D, adaln_lora_B_T_3D, timesteps_B_T = inputs
+        x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, rope_emb_L_1_1_D, adaln_lora_B_T_3D = inputs
         x_B_T_H_W_O = self.final_layer(x_B_T_H_W_D, t_embedding_B_T_D, adaln_lora_B_T_3D=adaln_lora_B_T_3D)
         net_output_B_C_T_H_W = self.unpatchify(x_B_T_H_W_O)
         return net_output_B_C_T_H_W

@@ -15,21 +15,15 @@ if not torch.cuda.is_available():
     pytest.skip('needs an NVIDIA GPU', allow_module_level=True)
 
 from models import cosmos_predict2  # noqa: E402
+from tests.models.cosmos_predict2_tiny import (  # noqa: E402
+    TEXT_DIM, TINY_DIT, TINY_LLM_ADAPTER, TINY_QWEN3, TINY_T5, TINY_VAE,
+)
 from tests.models.training_step import check_gradients, run_training_step  # noqa: E402
 
 pytestmark = pytest.mark.gpu
 
 # Path config values only select the variant. Nothing should ever open them.
 NOT_LOADED = '/nonexistent/weights-are-not-loaded-in-tests'
-
-TEXT_DIM = 64
-TINY_DIT = dict(model_channels=128, num_blocks=2, num_heads=2, crossattn_emb_channels=TEXT_DIM)
-# Anima only. target_dim must equal crossattn_emb_channels.
-TINY_LLM_ADAPTER = dict(source_dim=TEXT_DIM, target_dim=TEXT_DIM, model_dim=TEXT_DIM, num_layers=1, num_heads=2)
-# Text encoder output dims must be TEXT_DIM.
-TINY_T5 = dict(d_model=TEXT_DIM, d_kv=32, d_ff=128, num_layers=1, num_heads=2)
-TINY_QWEN3 = dict(hidden_size=TEXT_DIM, intermediate_size=128, num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1, head_dim=32)
-TINY_VAE = dict(dim=32)
 
 CAPTIONS = ['a photo of a cat', 'a long caption about a dog sitting on a red couch in the afternoon sun']
 BATCH_SIZE = len(CAPTIONS)

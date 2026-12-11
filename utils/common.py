@@ -51,6 +51,17 @@ def one_at_a_time():
         dist.barrier()
 
 
+@contextmanager
+def seeded_cpu_rng(seed):
+    """Run the body with the global CPU torch RNG seeded to `seed`, then restore its previous state.
+
+    Used by model.random_init (tests) so every process builds identical random weights.
+    """
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(seed)
+        yield
+
+
 def empty_cuda_cache():
     gc.collect()
     torch.cuda.empty_cache()
