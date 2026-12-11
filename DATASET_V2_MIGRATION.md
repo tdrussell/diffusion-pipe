@@ -149,6 +149,10 @@ moot (a single item stacks fine).
 Remove `model_specific_dataset_config_validation` use from the v2 path. If a model needs validation, it belongs in
 the spec or the model, not in the dataset code.
 
+Done. `prepare_inputs` needed no change for v2 batches (same keys; the mask is float32 instead of float16, same
+values) apart from a clear error when one micro-batch mixes shapes. Checked with a throwaway test on batches from
+`TrainingDataset` (both variants, cached and uncached TE, masks); the 1.5 contract test makes it permanent.
+
 ### 1.4 `train.py` v2 path
 
 Branch on `hasattr(model, 'get_dataset_spec')` (D1). In the v2 branch:
@@ -161,7 +165,11 @@ Branch on `hasattr(model, 'get_dataset_spec')` (D1). In the v2 branch:
   barrier_fn=dist.barrier)` using `model_engine.grid.get_data_parallel_rank()` / `_world_size()`, and the same for
   each eval dataset with `is_eval=True`.
 - Wrap in `DataLoaderWrapper(ds, gradient_accumulation_steps, num_workers=config num_dataloader_workers,
-  prepare_fn=..., split_fn=...)`:
+  prepare_fn=..., split_fn=...)`. **Split before preparing** (found in 1.3): the loader's batch holds a whole step
+  (micro-batch × grad accum), so in free-AR mode it mixes shapes even with micro-batch size 1, and `prepare_inputs`
+  can't stack it. So `prepare_fn` stays unset (or only moves data), and `split_fn` splits the raw batch dict with
+  `dataset_v2.training_dataset.split_batch`, then runs `prepare_inputs`, the target broadcast and the tuple
+  conversion on each micro-batch. Legacy prepared the whole batch at once; per micro-batch is statistically the same.
   - `prepare_fn(batch)`: `model.prepare_inputs(batch, timestep_quantile=<current eval quantile or None>)`, then
     the pipeline-parallel target broadcast. Port `PipelineDataLoader._broadcast_target`
     (`utils/dataset.py:1387`): with `pipeline_stages > 1` the noise and timesteps are sampled independently on the
@@ -183,6 +191,9 @@ Branch on `hasattr(model, 'get_dataset_spec')` (D1). In the v2 branch:
   `load_state_dict` before the first iteration (v2 raises otherwise). Reject legacy state per D2. `--reset_dataloader`
   sets `.epoch` directly today; in v2 the epoch is derived from `batches_consumed`, so set
   `batches_consumed = (epoch - 1) * n_batches` instead.
+- **Eval micro-batch size.** Legacy reads `eval_micro_batch_size_per_gpu` / `eval_image_micro_batch_size_per_gpu`
+  (default: the training values); `BatchConfig` has no eval variants. Build the eval `BatchConfig` from those keys in
+  train.py, or add them to `dataset_v2.config`.
 - `steps_per_epoch = len(train_dataloader) // gradient_accumulation_steps` keeps its meaning (v2 `__len__` is
   `n_batches * grad_accum`, like legacy).
 - When plans are missing or stale, `TrainingDataset` raises `DatasetNotCachedError`. Let it propagate with its

@@ -596,6 +596,14 @@ class CosmosPredict2Pipeline(BasePipeline):
     # t=0 and t=1, and 0.5 at t=0.5. So, the middle timesteps are downweighted slightly. I left out this weighting because I don't
     # see any justification or point to doing it. As such, everything here aligns with the other rectified flow models.
     def prepare_inputs(self, inputs, timestep_quantile=None):
+        if isinstance(inputs['latents'], list):
+            # dataset_v2 collates differently shaped items into lists, which happens only with aspect-ratio bucketing off.
+            raise ValueError(
+                f'{self.name} needs every item in a micro-batch to have the same size, but got '
+                f'{len(inputs["latents"])} items of different sizes. This happens when aspect-ratio bucketing is off '
+                '(no min_ar / max_ar / num_ar_buckets / ar_buckets at the top level of the dataset config): turn it on, '
+                'or set the micro-batch size to 1 (micro_batch_size_per_gpu, or image_micro_batch_size_per_gpu if set).'
+            )
         latents = inputs['latents'].float()
         mask = inputs['mask']
 
