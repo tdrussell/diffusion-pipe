@@ -21,7 +21,6 @@ MODEL_CLASSES = {
     'lumina_2': ('models.lumina_2', 'Lumina2Pipeline'),
     'wan': ('models.wan.wan', 'WanPipeline'),
     'chroma': ('models.chroma', 'ChromaPipeline'),
-    'hidream': ('models.hidream', 'HiDreamPipeline'),
     'sd3': ('models.sd3', 'SD3Pipeline'),
     'cosmos_predict2': ('models.cosmos_predict2', 'CosmosPredict2Pipeline'),
     'anima': ('models.cosmos_predict2', 'CosmosPredict2Pipeline'),

@@ -328,9 +328,6 @@ if __name__ == '__main__':
     elif model_type == 'chroma':
         from models import chroma
         model = chroma.ChromaPipeline(config)
-    elif model_type == 'hidream':
-        from models import hidream
-        model = hidream.HiDreamPipeline(config)
     elif model_type == 'sd3':
         from models import sd3
         model = sd3.SD3Pipeline(config)

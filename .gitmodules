@@ -7,9 +7,6 @@
 [submodule "submodules/flow"]
 	path = submodules/flow
 	url = https://github.com/lodestone-rock/flow
-[submodule "submodules/HiDream"]
-	path = submodules/HiDream
-	url = https://github.com/HiDream-ai/HiDream-I1
 [submodule "submodules/OmniGen2"]
 	path = submodules/OmniGen2
 	url = https://github.com/VectorSpaceLab/OmniGen2
