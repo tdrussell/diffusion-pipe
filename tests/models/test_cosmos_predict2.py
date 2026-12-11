@@ -3,6 +3,7 @@
 No weight files are needed. Both are image models, so latents always have 1 frame.
 
 - test_training_step: the batch is hand-built in the cached format; the VAE and text encoder are never loaded.
+- test_training_step_activation_checkpointing: the same, with each activation checkpointing mode train.py offers.
 - test_pipeline_stage_boundaries: training would also work with a pipeline stage boundary between any two layers.
 - test_training_step_from_encoders: the batch comes from the model's DatasetSpec encoders, run on a random VAE and
   text encoder, stored and loaded as dataset_v2 records and collated as dataset_v2 does, so what caching produces
@@ -32,6 +33,7 @@ from tests.models.cosmos_predict2_tiny import (  # noqa: E402
     TEXT_DIM, TINY_DIT, TINY_LLM_ADAPTER, TINY_QWEN3, TINY_T5, TINY_VAE,
 )
 from tests.models.training_step import check_gradients, check_pipeline_stage_boundaries, run_training_step  # noqa: E402
+from utils.pipeline import get_activation_checkpoint_func  # noqa: E402
 
 pytestmark = pytest.mark.gpu
 
@@ -162,6 +164,29 @@ def test_training_step(variant, adapter, with_mask):
     # Training from cached inputs must not load the VAE or text encoder.
     assert model._vae is None
     assert model._text_encoder is None
+
+
+# The activation checkpointing modes train.py offers: activation_checkpointing = true (optionally with
+# reentrant_activation_checkpointing = true) and 'unsloth'.
+CHECKPOINT_CONFIGS = {
+    'non_reentrant': {'activation_checkpointing': True, 'reentrant_activation_checkpointing': False},
+    'reentrant': {'activation_checkpointing': True, 'reentrant_activation_checkpointing': True},
+    'unsloth': {'activation_checkpointing': 'unsloth', 'reentrant_activation_checkpointing': True},
+}
+
+
+@pytest.mark.parametrize('checkpointing', list(CHECKPOINT_CONFIGS))
+@pytest.mark.parametrize('adapter', ['lora', 'full'])
+@pytest.mark.parametrize('variant', ['cosmos_predict2', 'anima'])
+def test_training_step_activation_checkpointing(variant, adapter, checkpointing):
+    torch.manual_seed(0)
+    model = make_model(variant, adapter)
+    checkpoint_func = get_activation_checkpoint_func(CHECKPOINT_CONFIGS[checkpointing])
+
+    loss = run_training_step(model, make_batch(model, with_mask=True), checkpoint_func=checkpoint_func)
+
+    assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
+    check_trainable(model, adapter)
 
 
 @pytest.mark.parametrize('adapter', ['lora', 'full'])

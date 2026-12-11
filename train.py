@@ -34,8 +34,7 @@ from models.registry import get_model_class
 import utils.saver
 from utils.isolate_rng import isolate_rng
 from utils.patches import apply_patches
-from utils.unsloth_utils import unsloth_checkpoint
-from utils.pipeline import ManualPipelineModule
+from utils.pipeline import ManualPipelineModule, get_activation_checkpoint_func
 
 # needed for broadcasting Queue in dataset.py
 mp.current_process().authkey = b'afsaskgfdjh4'
@@ -528,18 +527,8 @@ if __name__ == '__main__':
 
     layers = model.to_layers()
     additional_pipeline_module_kwargs = {}
-    activation_checkpointing = config['activation_checkpointing']
-    if activation_checkpointing:
-        if activation_checkpointing == True:
-            # TODO: block swapping doesn't work with Deepspeed non-reentrant checkpoint, but PyTorch native one is fine. Some
-            # weights end up on CPU where they shouldn't. Why? Are we giving anything up by not using the Deepspeed implementation?
-            #checkpoint_func = deepspeed.checkpointing.non_reentrant_checkpoint
-            from functools import partial
-            checkpoint_func = partial(torch.utils.checkpoint.checkpoint, use_reentrant=config['reentrant_activation_checkpointing'])
-        elif activation_checkpointing == 'unsloth':
-            checkpoint_func = unsloth_checkpoint
-        else:
-            raise NotImplementedError(f'activation_checkpointing={activation_checkpointing} is not implemented')
+    if config['activation_checkpointing']:
+        checkpoint_func = get_activation_checkpoint_func(config)
         additional_pipeline_module_kwargs.update({
             'activation_checkpoint_interval': 1,
             'checkpointable_layers': model.checkpointable_layers,

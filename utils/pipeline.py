@@ -1,9 +1,28 @@
+from functools import partial
+
 import torch
 from torch import nn
 
 from deepspeed import comm as dist
 from deepspeed.pipe import PipelineModule
 from deepspeed.runtime.pipe import LayerSpec
+
+from utils.unsloth_utils import unsloth_checkpoint
+
+
+def get_activation_checkpoint_func(config):
+    """The activation checkpoint function for config['activation_checkpointing'] (true or 'unsloth'), as passed to the
+    PipelineModule. The config must have its defaults filled in (utils.config)."""
+    activation_checkpointing = config['activation_checkpointing']
+    if activation_checkpointing == True:
+        # TODO: block swapping doesn't work with Deepspeed non-reentrant checkpoint, but PyTorch native one is fine. Some
+        # weights end up on CPU where they shouldn't. Why? Are we giving anything up by not using the Deepspeed implementation?
+        #checkpoint_func = deepspeed.checkpointing.non_reentrant_checkpoint
+        return partial(torch.utils.checkpoint.checkpoint, use_reentrant=config['reentrant_activation_checkpointing'])
+    elif activation_checkpointing == 'unsloth':
+        return unsloth_checkpoint
+    else:
+        raise NotImplementedError(f'activation_checkpointing={activation_checkpointing} is not implemented')
 
 
 def split_pipeline_batch(batch, pieces):

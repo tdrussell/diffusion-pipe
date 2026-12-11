@@ -21,23 +21,50 @@ def _load_micro_batch(model, batch, device):
     return x, label
 
 
-def run_training_step(model, batch, device='cuda'):
+def _range_call(layer):
+    # How PipelineModule.forward calls a layer when activation checkpointing is on (activation_checkpoint_interval=1):
+    # through exec_range_func, with the tuple unpacked into arguments and a single argument unwrapped.
+    def call(*inputs):
+        return layer(inputs[0] if len(inputs) == 1 else inputs)
+    return call
+
+
+def run_training_step(model, batch, device='cuda', checkpoint_func=None):
     """Run one forward and backward pass the way a single-stage DeepSpeed pipeline does.
 
-    batch is a collated batch dict, as produced by utils.dataset.Dataset (the same thing prepare_inputs gets
-    during training). The model's diffusion model must already be built and on `device`.
+    batch is a collated batch dict, as the dataset produces it (the same thing prepare_inputs gets during
+    training). The model's diffusion model must already be built and on `device`.
 
     Follows the real path: prepare_inputs and micro-batch loading, then each layer of model.to_layers() in order,
     then model.get_loss_fn(), then backward(). Every intermediate layer output is checked to be a tuple of tensors,
     and the final output must have the target's shape. Returns the loss.
+
+    With checkpoint_func (utils.pipeline.get_activation_checkpoint_func(config)), layers run the way PipelineModule
+    runs them with activation checkpointing: those whose class name is in model.checkpointable_layers under
+    checkpoint_func, the others directly. At least one layer must be checkpointed; otherwise checkpointable_layers
+    names no layer class and checkpointing silently does nothing.
     """
     x, label = _load_micro_batch(model, batch, device)
 
     layers = model.to_layers()
+    num_checkpointed = 0
     for i, layer in enumerate(layers):
-        x = layer(x)
+        if checkpoint_func is None:
+            x = layer(x)
+        else:
+            if not isinstance(x, tuple):
+                x = (x,)
+            if type(layer).__name__ in model.checkpointable_layers:
+                x = checkpoint_func(_range_call(layer), *x)
+                num_checkpointed += 1
+            else:
+                x = _range_call(layer)(*x)
         if i < len(layers) - 1:
             _check_layer_output(i, layer, x)
+    if checkpoint_func is not None:
+        layer_classes = sorted({type(layer).__name__ for layer in layers})
+        assert num_checkpointed > 0, (
+            f'checkpointable_layers {model.checkpointable_layers} matches none of the layer classes {layer_classes}')
 
     output = x
     target = label[0]
