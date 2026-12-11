@@ -249,6 +249,19 @@ Done. Where it differs from the plan above:
   the legacy path for a model that has `get_dataset_spec()` (decided by the user, 2026-12-11; added after 1.4). The
   existing e2e tests set it already, so they run as before. Delete the key in phase 3.
 
+Done. What came up:
+- Contract test: `test_training_step_from_encoders` now builds its batch with `encode_like_dataset_v2` (spec encoders,
+  `records` round trip, `collate`), with a mask on one item so collate's fill-in is covered.
+- Differential test (`test_v2_encoding_matches_legacy`, delete in phase 3): pixels, masks and text embeddings match
+  legacy; latents within 1e-3, not bit-exact. Caching divides by 255 on the GPU, which computes x / 255 via the
+  reciprocal, so some float32 pixel values differ in the last bit, and the Wan VAE runs in float32. Differences are
+  around 1e-4, so v2 caches differ from legacy caches by that much. Harmless.
+- E2E: the single-GPU tests run on both implementations (`legacy_dataset = true` for legacy); the 2-GPU DP and PP tests
+  run on v2 only (they mostly cover DeepSpeed wiring both paths share). `test_v2_fails_without_cache` checks that
+  `train.py` stops with the caching command before loading the diffusion model. A resume-from-legacy-checkpoint e2e
+  test was left out on purpose (user): only `test_trainer_dataloader.py` covers D2.
+- Full suite: 177 tests, about 8.5 min with 2 GPUs.
+
 Done when: Cosmos-Predict2 and Anima train, evaluate, save and resume on v2 on 1 and 2 GPUs, the legacy path
 still passes its tests, and the user has reviewed.
 

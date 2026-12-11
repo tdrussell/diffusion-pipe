@@ -4,13 +4,25 @@ No weight files are needed. Both are image models, so latents always have 1 fram
 
 - test_training_step: the batch is hand-built in the cached format; the VAE and text encoder are never loaded.
 - test_pipeline_stage_boundaries: training would also work with a pipeline stage boundary between any two layers.
-- test_training_step_from_encoders: the batch comes from the model's real caching functions (get_call_vae_fn,
-  get_call_text_encoder_fn) run on a random VAE and text encoder, so what caching produces and what
-  prepare_inputs consumes must agree.
+- test_training_step_from_encoders: the batch comes from the model's DatasetSpec encoders, run on a random VAE and
+  text encoder, stored and loaded as dataset_v2 records and collated as dataset_v2 does, so what caching produces
+  and what prepare_inputs consumes must agree.
+- test_v2_encoding_matches_legacy: dataset_v2 preprocessing and the spec's encoders give the same pixels, latents,
+  masks and text embeddings as the legacy dataset code. Temporary: delete with the legacy code
+  (DATASET_V2_MIGRATION.md phase 3).
 """
 
+from types import SimpleNamespace
+
+import numpy as np
 import pytest
 import torch
+from PIL import Image
+
+from dataset_v2 import records
+from dataset_v2.media import SourceMedia
+from dataset_v2.spec import LatentEncodeBatch, TextEncodeBatch
+from dataset_v2.training_dataset import collate
 
 if not torch.cuda.is_available():
     pytest.skip('needs an NVIDIA GPU', allow_module_level=True)
@@ -110,20 +122,30 @@ def make_batch(model, with_mask):
 
 
 @torch.no_grad()
-def encode_like_dataset_manager(model, pixels, captions):
-    """Run the model's caching functions the way utils.dataset.DatasetManager does, and collate the results into
-    a training batch. pixels is what PreprocessMediaFile produces for images, stacked: (B, 3, 1, H, W) in [0, 1].
+def encode_like_dataset_v2(model, pixels, captions, masks):
+    """Build a training batch the way dataset_v2 does: encode with the spec's encoders (as caching does), store and
+    load each record (records.encode / decode), and collate. pixels: uint8 (B, 3, 1, H, W), as media preprocessing
+    produces them; masks: per item uint8 (H, W) or None.
     """
-    # DatasetManager moves whichever submodel it is about to use to the GPU, and results back to the CPU.
-    vae = model.get_vae().to('cuda')
-    batch = dict(model.get_call_vae_fn(vae)(pixels))
-    for text_encoder in model.get_text_encoders():
-        text_encoder.to('cuda')
-        batch.update(model.get_call_text_encoder_fn(text_encoder)(captions, [False] * len(captions)))
-    batch = {k: v.cpu() for k, v in batch.items()}
-    batch['mask'] = None
-    batch['caption'] = captions
-    return batch
+    spec = model.get_dataset_spec()
+    batch_size = len(captions)
+    is_video = [False] * batch_size
+    spec.load_vae('cuda')
+    out = spec.encode_latents(LatentEncodeBatch(pixels.to('cuda'), [None] * batch_size, [[] for _ in captions], is_video))
+    latent_records = records.unbatch(out, batch_size)
+    for rec, mask in zip(latent_records, masks):
+        if mask is not None:
+            rec['mask'] = mask  # caching stores the mask in the latent record
+    examples = [records.decode(records.encode(rec)) for rec in latent_records]
+    for _, te in spec.cached_text_encoders():
+        te.load('cuda')
+        out = te.encode(TextEncodeBatch(captions, is_video))
+        for example, rec in zip(examples, records.unbatch(out, batch_size)):
+            example.update(records.decode(records.encode(rec)))
+    # The fields TrainingDataset.load_example adds.
+    for example, caption in zip(examples, captions):
+        example.update(_hw=tuple(pixels.shape[-2:]), caption=caption, is_video=False, extra={})
+    return collate(examples)
 
 
 @pytest.mark.parametrize('with_mask', [False, True], ids=['no_mask', 'mask'])
@@ -159,11 +181,17 @@ def test_training_step_from_encoders(variant, cache_text_embeddings):
     model.init_random_vae(**TINY_VAE)
     model.init_random_text_encoder(**(TINY_QWEN3 if variant == 'anima' else TINY_T5))
 
-    pixels = torch.rand(BATCH_SIZE, 3, 1, LATENT_H * SPATIAL_COMPRESSION, LATENT_W * SPATIAL_COMPRESSION)
-    batch = encode_like_dataset_manager(model, pixels, CAPTIONS)
+    pixel_h, pixel_w = LATENT_H * SPATIAL_COMPRESSION, LATENT_W * SPATIAL_COMPRESSION
+    pixels = torch.randint(0, 256, (BATCH_SIZE, 3, 1, pixel_h, pixel_w), dtype=torch.uint8)
+    # A mask on the first item only: collate fills in ones for the other.
+    mask = torch.full((pixel_h, pixel_w), 255, dtype=torch.uint8)
+    mask[:, : pixel_w // 2] = 0
+    batch = encode_like_dataset_v2(model, pixels, CAPTIONS, [mask] + [None] * (BATCH_SIZE - 1))
 
     assert batch['latents'].shape == (BATCH_SIZE, LATENT_CHANNELS, 1, LATENT_H, LATENT_W)
     assert torch.isfinite(batch['latents']).all()
+    assert batch['mask'].shape == (BATCH_SIZE, pixel_h, pixel_w) and batch['mask'].dtype == torch.float32
+    assert batch['mask'][0].min() == 0 and (batch['mask'][1] == 1).all()
     if cache_text_embeddings:
         prompt_embeds, attn_mask = batch['prompt_embeds'], batch['attn_mask']
         assert prompt_embeds.shape == (BATCH_SIZE, TEXT_SEQ_LEN, TEXT_DIM)
@@ -185,3 +213,78 @@ def test_training_step_from_encoders(variant, cache_text_embeddings):
     check_trainable(model, 'lora')
     assert not any(p.requires_grad or p.grad is not None for p in model.text_encoder.parameters()), 'text encoder must stay frozen'
     assert not any(p.requires_grad for p in model.get_vae().parameters()), 'VAE must stay frozen'
+
+
+class _FileReader:
+    """The part of dataset_v2.scan.SourceReader that SourceMedia uses, for plain files."""
+
+    def read_item(self, row):
+        return open(row.path, 'rb').read()
+
+    def read_path(self, path):
+        return open(path, 'rb').read()
+
+
+def _write_test_images(tmp_path):
+    """Two images whose aspect ratios differ from the target (so they are cropped and resized), one RGBA (composited
+    on white), and a mask for the first. No EXIF rotation: dataset_v2 handles it differently on purpose."""
+    rng = np.random.default_rng(0)
+    rgb = tmp_path / 'rgb.png'
+    Image.fromarray(rng.integers(0, 256, (70, 100, 3), dtype=np.uint8)).save(rgb)
+    rgba = tmp_path / 'rgba.png'
+    Image.fromarray(rng.integers(0, 256, (90, 60, 4), dtype=np.uint8), mode='RGBA').save(rgba)
+    mask = tmp_path / 'rgb_mask.png'
+    mask_pixels = np.full((70, 100), 255, dtype=np.uint8)
+    mask_pixels[:, :37] = 0
+    mask_pixels[:10] = 128
+    Image.fromarray(mask_pixels, mode='L').save(mask)
+    return [(rgb, mask), (rgba, None)]
+
+
+@torch.no_grad()
+@pytest.mark.parametrize('variant', ['cosmos_predict2', 'anima'])
+def test_v2_encoding_matches_legacy(tmp_path, variant):
+    torch.manual_seed(0)
+    model = make_model(variant, 'lora')
+    model.init_random_vae(**TINY_VAE)
+    model.init_random_text_encoder(**(TINY_QWEN3 if variant == 'anima' else TINY_T5))
+    target = (LATENT_W * SPATIAL_COMPRESSION, LATENT_H * SPATIAL_COMPRESSION, 1)
+    images = _write_test_images(tmp_path)
+
+    # Legacy: PreprocessMediaFile (float pixels in [0, 1], float16 mask), then the legacy VAE function.
+    preprocess = model.get_preprocess_media_file_fn()
+    legacy_items = [preprocess((None, str(path)), mask_path and str(mask_path), size_bucket=target)[0] for path, mask_path in images]
+    legacy_pixels = torch.stack([pixels for pixels, _, _ in legacy_items])
+    legacy_latents = model.get_call_vae_fn(model.get_vae().to('cuda'))(legacy_pixels)['latents'].cpu()
+
+    # dataset_v2: media preprocessing (uint8 pixels and mask), then the spec's encoder.
+    v2_pixels, v2_masks = [], []
+    for path, mask_path in images:
+        row = SimpleNamespace(path=str(path), media_type=0, mask=mask_path and str(mask_path), refs=[])
+        media = SourceMedia(row, _FileReader())
+        v2_pixels.append(media.render(target)[0])
+        v2_masks.append(media.mask(target[:2]))
+    v2_pixels = torch.stack(v2_pixels)
+    spec = model.get_dataset_spec()
+    spec.load_vae('cuda')
+    batch = LatentEncodeBatch(v2_pixels.to('cuda'), [None, None], [[], []], [False, False])
+    v2_latents = spec.encode_latents(batch)['latents'].cpu()
+
+    # ToTensor() of a uint8 image is exactly x / 255.
+    assert torch.equal(v2_pixels.float() / 255, legacy_pixels)
+    # Not bit-exact: caching divides by 255 on the GPU, via the reciprocal, so some float32 pixel values differ in the
+    # last bit, and the VAE runs in float32. That gives differences around 1e-4; encoding bugs (scaling, range,
+    # crop) give differences orders of magnitude larger.
+    torch.testing.assert_close(v2_latents, legacy_latents, atol=1e-3, rtol=0)
+    legacy_mask = legacy_items[0][2]
+    assert torch.allclose(v2_masks[0].float() / 255, legacy_mask.float(), atol=1e-3)   # legacy stored float16
+    assert v2_masks[1] is None and legacy_items[1][2] is None
+
+    captions = CAPTIONS
+    legacy_te = model.get_call_text_encoder_fn(model.text_encoder.to('cuda'))(captions, [False] * len(captions))
+    (te,) = spec.text_encoders
+    te.load('cuda')
+    v2_te = te.encode(TextEncodeBatch(captions, [False] * len(captions)))
+    assert set(v2_te) == set(legacy_te)
+    for key in legacy_te:
+        assert torch.equal(v2_te[key].cpu(), legacy_te[key].cpu()), key

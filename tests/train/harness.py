@@ -1,8 +1,8 @@
 """Model-agnostic helpers for end-to-end tests that run train.py under the deepspeed launcher.
 
-The tests run in a subprocess exactly as a user would launch training, so they cover config handling, dataset
-caching, the dataloader, DeepSpeed, eval, saving, and checkpoint resume. Models are built from the test-only
-`[model.random_init]` config key, so no weight files are needed.
+The tests run in a subprocess exactly as a user would launch training (and caching, for dataset_v2), so they cover
+config handling, dataset caching, the dataloader, DeepSpeed, eval, saving, and checkpoint resume. Models are built
+from the test-only `[model.random_init]` config key, so no weight files are needed.
 """
 
 import glob
@@ -55,9 +55,25 @@ def write_toml(path, data):
     return path
 
 
-def run_train(config_path, log_path, num_gpus=1, resume=False, timeout=900):
-    """Launch `deepspeed train.py` from the repo root and wait. Fails the test with the log tail unless training
-    completes. Returns the full log text."""
+def _run_logged(cmd, log_path, timeout):
+    """Run cmd from the repo root with output to log_path. Returns (exit code or 'timeout', log text)."""
+    env = {**os.environ, 'PYTHONUNBUFFERED': '1'}
+    with open(log_path, 'w') as log_file:
+        try:
+            proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env, stdout=log_file, stderr=subprocess.STDOUT, timeout=timeout)
+            returncode = proc.returncode
+        except subprocess.TimeoutExpired:
+            returncode = 'timeout'
+    return returncode, Path(log_path).read_text(errors='replace')
+
+
+def _fail(what, returncode, log, log_path):
+    tail = '\n'.join(log.splitlines()[-LOG_TAIL_LINES:])
+    raise AssertionError(f'{what} failed (exit {returncode}). Full log: {log_path}\n...\n{tail}')
+
+
+def launch_train(config_path, log_path, num_gpus=1, resume=False, timeout=900):
+    """Launch `deepspeed train.py` from the repo root and wait. Returns (exit code or 'timeout', log text)."""
     deepspeed_bin = Path(sys.executable).parent / 'deepspeed'
     port = str(free_port())
     cmd = [
@@ -68,17 +84,24 @@ def run_train(config_path, log_path, num_gpus=1, resume=False, timeout=900):
     ]
     if resume:
         cmd.append('--resume_from_checkpoint')
-    env = {**os.environ, 'PYTHONUNBUFFERED': '1'}
-    with open(log_path, 'w') as log_file:
-        try:
-            proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env, stdout=log_file, stderr=subprocess.STDOUT, timeout=timeout)
-            returncode = proc.returncode
-        except subprocess.TimeoutExpired:
-            returncode = 'timeout'
-    log = Path(log_path).read_text(errors='replace')
+    return _run_logged(cmd, log_path, timeout)
+
+
+def run_train(config_path, log_path, num_gpus=1, resume=False, timeout=900):
+    """launch_train, and fail the test with the log tail unless training completes. Returns the full log text."""
+    returncode, log = launch_train(config_path, log_path, num_gpus=num_gpus, resume=resume, timeout=timeout)
     if returncode != 0 or 'TRAINING COMPLETE!' not in log:
-        tail = '\n'.join(log.splitlines()[-LOG_TAIL_LINES:])
-        raise AssertionError(f'train.py failed (exit {returncode}). Full log: {log_path}\n...\n{tail}')
+        _fail('train.py', returncode, log, log_path)
+    return log
+
+
+def run_cache(config_path, log_path, num_gpus=1, timeout=600):
+    """Run `python cache_dataset.py` (dataset_v2 caching) from the repo root on num_gpus GPUs, and fail the test with
+    the log tail if it fails. Returns the full log text."""
+    cmd = [sys.executable, 'cache_dataset.py', '--config', str(config_path), '--num_gpus', str(num_gpus)]
+    returncode, log = _run_logged(cmd, log_path, timeout)
+    if returncode != 0:
+        _fail('cache_dataset.py', returncode, log, log_path)
     return log
 
 

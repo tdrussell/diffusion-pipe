@@ -6,6 +6,10 @@ Nothing here checks numerical correctness; it checks that the whole training flo
 
 The dataset has 4 training images in 2 aspect-ratio buckets of 2, and a global batch of 2, so an epoch is 2 steps:
 run 1 crosses an epoch boundary and stops mid-epoch, and run 2 resumes mid-epoch and crosses another.
+
+Both dataset implementations run while the migration is in progress (DATASET_V2_MIGRATION.md): 'v2' caches with
+cache_dataset.py first; 'legacy' sets the test-only legacy_dataset key and caches inside train.py. The assertions are
+the same. Delete the legacy variants with the legacy code.
 """
 
 import pytest
@@ -13,7 +17,9 @@ import torch
 from safetensors import safe_open
 
 from tests.models.cosmos_predict2_tiny import random_init_config
-from tests.train.harness import check_finite_series, make_image_dir, only_run_dir, read_scalars, run_train, write_toml
+from tests.train.harness import (
+    check_finite_series, launch_train, make_image_dir, only_run_dir, read_scalars, run_cache, run_train, write_toml,
+)
 
 pytestmark = [pytest.mark.gpu, pytest.mark.e2e]
 
@@ -30,22 +36,27 @@ RESUMED_RUN_STEPS = 5
 SAVE_EVERY = EVAL_EVERY = 2
 
 
-def make_dataset_config(tmp_path, name, sizes, captions, masks_for=()):
+def make_dataset_config(tmp_path, dataset_impl, name, sizes, captions, masks_for=()):
     image_dir, mask_dir = make_image_dir(tmp_path / name, sizes, captions, masks_for=masks_for)
     directory = {'path': str(image_dir), 'num_repeats': 1}
     if mask_dir:
         directory['mask_path'] = str(mask_dir)
-    return write_toml(tmp_path / f'{name}.toml', {
+    config = {
         'resolutions': [64],
-        'enable_ar_bucket': True,
         'min_ar': 0.5,
         'max_ar': 2.0,
         'num_ar_buckets': 3,
         'directory': [directory],
-    })
+    }
+    if dataset_impl == 'legacy':
+        config['enable_ar_bucket'] = True
+    else:
+        # The training data has an empty caption, and each bucket needs both of its images.
+        config['skip_empty_caption'] = False
+    return write_toml(tmp_path / f'{name}.toml', config)
 
 
-def make_config(tmp_path, variant, adapter, pipeline_stages, gradient_accumulation_steps):
+def make_config(tmp_path, dataset_impl, variant, adapter, pipeline_stages=1, gradient_accumulation_steps=2):
     model = {
         'type': variant,
         'dtype': 'bfloat16',
@@ -53,12 +64,12 @@ def make_config(tmp_path, variant, adapter, pipeline_stages, gradient_accumulati
         ('llm_path' if variant == 'anima' else 't5_path'): 'random_init',
         'random_init': random_init_config(variant),
     }
+    train_dataset = make_dataset_config(tmp_path, dataset_impl, 'train', TRAIN_SIZES, TRAIN_CAPTIONS, masks_for=[0, 2])
+    eval_dataset = make_dataset_config(tmp_path, dataset_impl, 'eval', EVAL_SIZES, EVAL_CAPTIONS)
     config = {
-        # Test-only: the legacy dataset code, which caches in train.py. Cosmos-Predict2 uses dataset_v2 otherwise.
-        'legacy_dataset': True,
         'output_dir': str(tmp_path / 'output'),
-        'dataset': str(make_dataset_config(tmp_path, 'train', TRAIN_SIZES, TRAIN_CAPTIONS, masks_for=[0, 2])),
-        'eval_datasets': [{'name': 'eval', 'config': str(make_dataset_config(tmp_path, 'eval', EVAL_SIZES, EVAL_CAPTIONS))}],
+        'dataset': str(train_dataset),
+        'eval_datasets': [{'name': 'eval', 'config': str(eval_dataset)}],
         'epochs': 100,
         'max_steps': FIRST_RUN_STEPS,
         'micro_batch_size_per_gpu': 1,
@@ -76,6 +87,11 @@ def make_config(tmp_path, variant, adapter, pipeline_stages, gradient_accumulati
     }
     if adapter == 'lora':
         config['adapter'] = {'type': 'lora', 'rank': 4, 'dtype': 'bfloat16'}
+    if dataset_impl == 'legacy':
+        # Test-only: the legacy dataset code, which caches in train.py. Cosmos-Predict2 uses dataset_v2 otherwise.
+        config['legacy_dataset'] = True
+    else:
+        config['iteration_order_dir'] = str(tmp_path / 'iteration_orders')  # default is under ~/.cache
     return config
 
 
@@ -98,9 +114,11 @@ def check_saved_model(save_dir, adapter):
     assert dtypes == {torch.bfloat16}, f'save_dtype is bfloat16 but saved {dtypes}'
 
 
-def train_and_resume(tmp_path, variant, adapter, num_gpus=1, pipeline_stages=1, gradient_accumulation_steps=2):
-    config = make_config(tmp_path, variant, adapter, pipeline_stages, gradient_accumulation_steps)
+def train_and_resume(tmp_path, dataset_impl, variant, adapter, num_gpus=1, pipeline_stages=1, gradient_accumulation_steps=2):
+    config = make_config(tmp_path, dataset_impl, variant, adapter, pipeline_stages, gradient_accumulation_steps)
     config_path = write_toml(tmp_path / 'config.toml', config)
+    if dataset_impl == 'v2':
+        run_cache(config_path, tmp_path / 'cache.log', num_gpus=num_gpus)
     run_train(config_path, tmp_path / 'train_1.log', num_gpus=num_gpus)
 
     config['max_steps'] = RESUMED_RUN_STEPS
@@ -130,8 +148,18 @@ def train_and_resume(tmp_path, variant, adapter, num_gpus=1, pipeline_stages=1, 
 
 @pytest.mark.parametrize('adapter', ['lora', 'full'])
 @pytest.mark.parametrize('variant', ['cosmos_predict2', 'anima'])
-def test_train_and_resume(tmp_path, variant, adapter):
-    train_and_resume(tmp_path, variant, adapter)
+@pytest.mark.parametrize('dataset_impl', ['v2', 'legacy'])
+def test_train_and_resume(tmp_path, dataset_impl, variant, adapter):
+    train_and_resume(tmp_path, dataset_impl, variant, adapter)
+
+
+def test_v2_fails_without_cache(tmp_path):
+    # train.py doesn't cache for dataset_v2: it must stop with the caching command, before loading the diffusion model.
+    config_path = write_toml(tmp_path / 'config.toml', make_config(tmp_path, 'v2', 'anima', 'lora'))
+    returncode, log = launch_train(config_path, tmp_path / 'train.log')
+    assert returncode != 0, 'train.py succeeded without a cached dataset'
+    assert 'DatasetNotCachedError' in log and 'cache_dataset.py --config' in log, log[-3000:]
+    assert 'trainable params' not in log, 'the error should come before the diffusion model is loaded'
 
 
 two_gpus = pytest.mark.skipif(torch.cuda.device_count() < 2, reason='needs 2 GPUs')
@@ -141,10 +169,10 @@ two_gpus = pytest.mark.skipif(torch.cuda.device_count() < 2, reason='needs 2 GPU
 @two_gpus
 def test_train_and_resume_data_parallel(tmp_path):
     # Global batch = 1 micro-batch x 2 ranks, so the 2-image buckets still give 2 steps per epoch.
-    train_and_resume(tmp_path, 'anima', 'lora', num_gpus=2, pipeline_stages=1, gradient_accumulation_steps=1)
+    train_and_resume(tmp_path, 'v2', 'anima', 'lora', num_gpus=2, pipeline_stages=1, gradient_accumulation_steps=1)
 
 
 @pytest.mark.slow
 @two_gpus
 def test_train_and_resume_pipeline_parallel(tmp_path):
-    train_and_resume(tmp_path, 'anima', 'lora', num_gpus=2, pipeline_stages=2, gradient_accumulation_steps=2)
+    train_and_resume(tmp_path, 'v2', 'anima', 'lora', num_gpus=2, pipeline_stages=2, gradient_accumulation_steps=2)
