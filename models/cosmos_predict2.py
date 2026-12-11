@@ -75,6 +75,10 @@ def _video_vae(pretrained_path=None, z_dim=None, device='cpu', **kwargs):
         dropout=0.0)
     cfg.update(**kwargs)
 
+    if pretrained_path is None:
+        # random init (tests)
+        return WanVAE_(**cfg)
+
     # init model
     with torch.device('meta'):
         model = WanVAE_(**cfg)
@@ -91,7 +95,9 @@ class WanVAE:
                  z_dim=16,
                  vae_pth=None,
                  dtype=torch.float,
-                 device="cpu"):
+                 device="cpu",
+                 **vae_kwargs):
+        # vae_pth=None means random init. vae_kwargs override the WanVAE_ architecture.
         self.dtype = dtype
         self.device = device
 
@@ -111,6 +117,7 @@ class WanVAE:
         self.model = _video_vae(
             pretrained_path=vae_pth,
             z_dim=z_dim,
+            **vae_kwargs,
         ).eval().requires_grad_(False).to(device)
 
 
@@ -255,25 +262,53 @@ class CosmosPredict2Pipeline(BasePipeline):
     @property
     def vae(self):
         if self._vae is None:
-            # This isn't a nn.Module.
-            vae = WanVAE(
-                vae_pth=self.model_config['vae_path'],
-                device='cpu',
-                dtype=self.model_config['dtype'],
-            )
-            # These need to be on the device the VAE will be moved to during caching.
-            vae.mean = vae.mean.to('cuda')
-            vae.std = vae.std.to('cuda')
-            vae.scale = [vae.mean, 1.0 / vae.std]
-            self._vae = vae
+            self._vae = self._make_vae(self.model_config['vae_path'])
         return self._vae
+
+    def _make_vae(self, vae_pth, **vae_kwargs):
+        # This isn't a nn.Module.
+        vae = WanVAE(
+            vae_pth=vae_pth,
+            device='cpu',
+            dtype=self.model_config['dtype'],
+            **vae_kwargs,
+        )
+        # These need to be on the device the VAE will be moved to during caching.
+        vae.mean = vae.mean.to('cuda')
+        vae.std = vae.std.to('cuda')
+        vae.scale = [vae.mean, 1.0 / vae.std]
+        return vae
+
+    def init_random_vae(self, **vae_kwargs):
+        """Randomly initialized VAE, in place of loading vae_path. For tests.
+
+        vae_kwargs override the WanVAE_ architecture, e.g. dim to make it small. z_dim stays 16.
+        """
+        self._vae = self._make_vae(None, **vae_kwargs)
 
     @property
     def text_encoder(self):
         if self._text_encoder is None:
-            self._text_encoder = self._load_text_encoder()
-            self._text_encoder.requires_grad_(False)
+            self._text_encoder = self._load_text_encoder().requires_grad_(False)
         return self._text_encoder
+
+    def init_random_text_encoder(self, **config_overrides):
+        """Randomly initialized text encoder of the type the config selects, in place of loading t5_path / llm_path. For tests.
+
+        config_overrides update the bundled T5 / Qwen3-0.6B transformers config, e.g. to make it tiny. The output
+        hidden size (T5 d_model, Qwen3 hidden_size) is the text embedding dim the diffusion model must accept.
+        """
+        if 't5_path' in self.model_config:
+            config_dict, _ = transformers.T5Config.get_config_dict('configs/t5_old/config.json')
+            text_encoder = T5EncoderModel(transformers.T5Config(**{**config_dict, **config_overrides}))
+        else:
+            if os.path.isdir(self.model_config['llm_path']):
+                raise NotImplementedError('random init is only implemented for the Qwen3-0.6B (Anima) text encoder')
+            config_dict, _ = transformers.Qwen3Config.get_config_dict('configs/qwen3_06b')
+            llm_config = transformers.Qwen3Config(**{**config_dict, **config_overrides})
+            text_encoder = transformers.Qwen3ForCausalLM(llm_config).model
+            text_encoder.config.use_cache = False
+        self._text_encoder = text_encoder.to(self.model_config['dtype']).eval().requires_grad_(False)
 
     def _load_text_encoder(self):
         dtype = self.model_config['dtype']
