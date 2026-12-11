@@ -28,7 +28,7 @@ The new dataset system has three jobs:
 - Multi-node training.
 - Slicing one video into several clips. One video gives one latent per resolution.
 - Random augmentations such as flips or random crops. They become possible for pixel-space models later.
-- Backward compatibility with legacy cache files or the HF Datasets cache. A new cache is built.
+- Backward compatibility with legacy cache files or the HF Datasets cache. A new cache is built. A legacy cache doesn't coexist with a new one for the same model: caching a model fails if `<path>/cache/<model_name>/` holds legacy files, and `--regenerate_cache` deletes them (`legacy.py`). Legacy caches of other models are left alone.
 - Integration into `train.py`. That is a separate phase; §15 lists what the trainer will need.
 
 ---
@@ -143,7 +143,7 @@ num_dataloader_workers = 2               # training-time workers per rank (pixel
 
 - Default: trust existing listings and caches, compute only missing records, and write plans.
 - `--rescan`: list every directory again, compare against the existing manifest, and print added/removed/changed counts. Only new or changed items get computed.
-- `--regenerate_cache`: delete this model's stores, plans and the listing for every directory in the config, then rebuild from scratch. It is passed as a parameter to every function that needs it (no globals).
+- `--regenerate_cache`: delete this model's stores, plans and the listing for every directory in the config, plus this model's legacy cache files in `<path>/cache/<model_name>/`, then rebuild from scratch. Without it, caching fails if this model has a legacy cache. It is passed as a parameter to every function that needs it (no globals).
 - `--gc`: delete records that the current config doesn't reference, along with plans other than the current ones (§7.6). Prints what it will delete and asks for confirmation; `--yes` skips the prompt.
 - `--num_gpus`: defaults to all visible CUDA devices. If 0 or no CUDA is available, runs on CPU with one process. Tests use CPU with 2 processes (§14).
 

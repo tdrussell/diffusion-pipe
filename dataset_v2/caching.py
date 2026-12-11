@@ -20,6 +20,7 @@ from . import records
 from .buckets import target_rules
 from .config import BatchConfig, DatasetConfig, DirectoryConfig
 from .keys import hilo_to_key, keys_to_hilo
+from .legacy import check_no_legacy_cache, delete_legacy_cache
 from .media import SkipItem, SourceMedia, describe_error, preprocess_item
 from .plan import (FragmentBuilder, concat_fragments, empty_te_key, item_captions, latent_key, latent_store_dir,
                    load_manifest, model_dir, plan_dir, plan_fingerprint, te_key, te_store_dir, write_fragment)
@@ -323,6 +324,10 @@ class RankRunner:
     # -------------------------------------------------- setup
     def setup(self):
         def fn():
+            source_paths = sorted({d.path for d in self.dirs})
+            if not self.opts.regenerate_cache:
+                # Before creating anything, so a failed run leaves the dataset folders untouched.
+                check_no_legacy_cache(source_paths, self.spec.model_name)
             # Lock before deleting anything: --regenerate_cache must not delete stores another run is using.
             for md in self.model_dirs():
                 self.storage.makedirs(md)
@@ -340,6 +345,8 @@ class RankRunner:
                     if os.path.exists(p):
                         log(f'--regenerate_cache: deleting {p}')
                         self.storage.delete(p)
+                for path in source_paths:
+                    delete_legacy_cache(path, self.spec.model_name, self.storage, log)
             for g in self.groups:
                 ensure_manifest(g.d0, self.storage, rescan=self.opts.rescan, threads=self.opts.scan_threads)
             for s in self.all_stores():

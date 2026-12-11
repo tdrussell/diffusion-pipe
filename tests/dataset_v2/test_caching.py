@@ -339,3 +339,84 @@ def test_video_caching(testdata, tmp_path):
     cache(ds, spec2)
     p2 = load_plan(ds.directories[0], spec2)
     assert p2.meta['counts']['skipped_by_reason'].get('video_unsupported', 0) >= 5
+
+
+def _make_legacy_cache(cache, model_name):
+    """Write a legacy cache for one model (layout of utils/dataset.py and utils/cache.py). Returns the files."""
+    rels = [f'{model_name}/metadata/metadata.arrow', f'{model_name}/cache_64x64x1/latents/metadata.db',
+            f'{model_name}/cache_64x64x1/latents/shard_0.bin', f'{model_name}/ar_frames_1.000_1/latents/shard_0.bin',
+            f'{model_name}/uncond_text_embeddings_0/shard_0.bin']
+    for rel in rels:
+        p = cache / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b'legacy')
+    return [cache / r for r in rels]
+
+
+def _tree(root):
+    return sorted(str(p) for p in root.rglob('*'))
+
+
+@pytest.mark.parametrize('use_cache_root', [False, True])
+def test_legacy_cache_same_model_requires_regenerate(testdata, tmp_path, use_cache_root):
+    from dataset_v2.legacy import LegacyCacheError, find_legacy_cache
+    log = CallLog(str(tmp_path / 'calls'))
+    spec = make_spec(log.path)
+    top = {**AR, 'cache_root': str(tmp_path / 'cache_root')} if use_cache_root else AR
+    ds = ds_config(testdata, top, [{'path': 'images'}])
+    d = ds.directories[0]
+    legacy_root = testdata / 'images' / 'cache'
+    _make_legacy_cache(legacy_root, spec.model_name)
+    other = _make_legacy_cache(legacy_root, 'other_model')
+    before = _tree(legacy_root)
+
+    with pytest.raises(LegacyCacheError, match='--regenerate_cache') as e:
+        cache(ds, spec)
+    assert str(legacy_root / spec.model_name) in str(e.value)
+    assert 'other_model' not in str(e.value)
+    assert log.counts() == {}
+    # Nothing was created or deleted.
+    assert _tree(legacy_root) == before
+    assert not os.path.exists(os.path.join(d.cache_dir, 'listing'))
+
+    cache(ds, spec, regenerate_cache=True)
+    assert find_legacy_cache(d.path, spec.model_name) == []
+    load_plan(d, spec)
+    # The other model's legacy cache is untouched.
+    assert all(p.read_bytes() == b'legacy' for p in other)
+    assert find_legacy_cache(d.path, 'other_model')
+    expected = ['other_model'] if use_cache_root else ['listing', 'other_model', spec.model_name, 'source.json']
+    assert sorted(p.name for p in legacy_root.iterdir()) == sorted(expected)
+    if not use_cache_root:
+        tes = [f'te_{i}_{te.name}' for i, te in spec.cached_text_encoders()]
+        assert sorted(os.listdir(legacy_root / spec.model_name)) == sorted(['.lock', 'latents', 'plans'] + tes)
+
+    # The next run (no flags) is a no-op.
+    log.reset()
+    cache(ds, spec)
+    assert log.counts() == {}
+
+
+def test_legacy_cache_other_model_coexists(testdata, tmp_path):
+    log = CallLog(str(tmp_path / 'calls'))
+    spec = make_spec(log.path)
+    ds = ds_config(testdata, AR, [{'path': 'images'}])
+    legacy_root = testdata / 'images' / 'cache'
+    other = _make_legacy_cache(legacy_root, 'other_model')
+    (legacy_root / 'latents_0123abcd.arrow').write_bytes(b'legacy')     # pre-2024-11 layout: no model, ignored
+    cache(ds, spec)
+    load_plan(ds.directories[0], spec)
+    cache(ds, spec, regenerate_cache=True)
+    load_plan(ds.directories[0], spec)
+    assert all(p.read_bytes() == b'legacy' for p in other)
+    assert (legacy_root / 'latents_0123abcd.arrow').exists()
+
+
+def test_legacy_cache_two_ranks(testdata, tmp_path):
+    spec = make_spec(str(tmp_path / 'calls'))
+    ds = ds_config(testdata, AR, [{'path': 'images'}])
+    _make_legacy_cache(testdata / 'images' / 'cache', spec.model_name)
+    with pytest.raises(Exception, match='regenerate_cache'):
+        cache(ds, spec, nprocs=2)
+    cache(ds, spec, nprocs=2, regenerate_cache=True)
+    load_plan(ds.directories[0], spec)

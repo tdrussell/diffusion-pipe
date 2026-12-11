@@ -16,6 +16,8 @@ then loads the plans and fails with "dataset not fully cached for this config" i
   new or changed items are recomputed.
 - Changing settings (resolutions, captions, `caption_prefix`, ...) recomputes only what is affected.
 - `--regenerate_cache` deletes this model's caches and the listings for the configured directories and rebuilds them.
+- A cache written by the previous dataset code for the same model (in `<path>/cache/<model>/`) can't be reused. Caching
+  stops with an error if one is found; run with `--regenerate_cache` to delete it and build the new cache.
 - `--gc` deletes cached records and plans that the current config doesn't use (asks first; `--yes` to skip).
   Caches only grow otherwise, so that e.g. 512 and 1024 configs over the same data can share one cache.
 - `--num_gpus N` (default: all visible GPUs; `0` = CPU).

@@ -59,7 +59,8 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--config', required=True, help='training config (toml)')
     p.add_argument('--regenerate_cache', action='store_true',
-                   help="delete this model's stores, plans and the listing for every directory, then rebuild")
+                   help="delete this model's stores, plans and the listing for every directory, and any cache "
+                        "written for this model by the legacy dataset code, then rebuild")
     p.add_argument('--rescan', action='store_true', help='list every directory again and compute what changed')
     p.add_argument('--num_gpus', type=int, default=None, help='default: all visible CUDA devices; 0 = CPU')
     p.add_argument('--gc', action='store_true',

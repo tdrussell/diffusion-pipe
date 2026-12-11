@@ -73,11 +73,12 @@ Listed bottom-up, roughly the order to read them in.
 ### Cache
 
 - **`store.py`**: `StoreWriter` appends records to `packs/<writer_id>-<seq>.pack` and commits `segments/*.seg.arrow` every ~30 s and on exit. A crash loses only uncommitted work, and a resumed run always starts new packs. `merge_store` folds segments into `index.arrow` (sorted and deduped, with the index written before the segments are deleted, so a crash mid-merge is safe). `KeyIndex` memory-maps the index for vectorized `contains_many`/`locate_many`. `StoreLock` (`flock`) keeps two caching runs off the same store. Skipped items are stored as `status = 1` rows with zero length, and their reasons go to `skipped.jsonl`. Also `gc_store`/`gc_plan` for `--gc`.
+- **`legacy.py`**: recognizes a cache written by the legacy dataset code for the model being cached, in `<path>/cache/<model_name>/` (`<path>/cache/` is also the new default location). Caching refuses to run while one exists, and `--regenerate_cache` deletes it. Other models' legacy caches are left alone.
 
 ### Caching orchestration
 
 - **`caching.py`**: `run_caching(datasets, spec, opts)` is the library entry point; tests call it directly with fake specs. It spawns one `RankRunner` per GPU (or runs inline for one process), connected by a `gloo` group used only for barriers and small gathers. `RankRunner.run()` does, in order:
-  1. `setup`: rank 0 takes the store locks, handles `--regenerate_cache`, ensures a manifest for every directory, and merges leftover segments from an interrupted run.
+  1. `setup`: rank 0 fails if this model has a legacy cache (see `legacy.py`), takes the store locks, handles `--regenerate_cache`, ensures a manifest for every directory, and merges leftover segments from an interrupted run.
   2. `media_pass`: each rank takes a strided share of the items, computes latent keys for its share only, and keeps the missing ones. DataLoader workers (`MediaWorkDataset`) decode each item once for all its missing resolutions. The main loop groups the results into per-shape queues, calls `spec.encode_latents` when a queue is full (or when pending bytes exceed a cap), and appends the records. Pixel-space models write probe-only records (shape, no data).
   3. `te_pass`, once per cached text encoder: build the missing TE keys from the manifest captions, plus empty-caption and caption-dropout records. This runs after the media pass because resolution-dependent encoders need the shapes from the merged latent index. Work is sorted by caption length, batched, encoded and appended. References are decoded in workers only if the encoder uses them.
   4. `plans`: each rank builds a plan fragment for its items, and rank 0 concatenates them.
