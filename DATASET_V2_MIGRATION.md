@@ -1,0 +1,266 @@
+# Plan: switching training over to dataset_v2
+
+Working document for the migration from the legacy dataset code (`utils/dataset.py`) to `dataset_v2/`. It is
+written for an agent starting with no context.
+
+Written 2026-12-11, at commit `91c24dd` on `dev`. Check `git log` for what has happened since.
+
+## How to use this document
+
+1. Read `AGENTS.md` first (repo conventions, gotchas, how to run tests).
+2. Then the parts of `design_docs/dataset_v2_design_doc.md` this plan relies on: §3 (config and CLI), §8.1 (pixel
+   tensor convention), §10 (model interface, `DatasetSpec`), §12 (training-time dataset), §15 (trainer
+   integration), §16 (legacy feature mapping), §17 (decisions already made). User docs: `docs/dataset_v2.md`.
+3. Work phase by phase. Each phase ends with the test suite green and the user reviewing before moving to the next phase.
+4. Items marked **[decide]** need the user's answer. Ask before building on them. D1-D5 are decided; D3 is to be
+   revisited before phase 2.
+
+## Current state
+
+**dataset_v2** is complete as a standalone package with its own tests (`tests/dataset_v2/`, CPU only, about 30 s).
+`cache_dataset.py` is the caching CLI: it builds the model, calls `model.get_dataset_spec()`, and runs
+`dataset_v2.caching.run_caching`. **No model implements `get_dataset_spec()` yet**, so nothing uses v2.
+
+**Legacy path** (everything the switch replaces):
+
+| Piece | Where |
+|---|---|
+| Dataset loading, bucketing, caching orchestration (`Dataset`, `DirectoryDataset`, `DatasetManager`) | `utils/dataset.py` |
+| Training dataloader (`PipelineDataLoader`), micro-batch split (`split_batch`), PP target broadcast | `utils/dataset.py:1273-1450` |
+| On-disk cache (sqlite + shards) | `utils/cache.py` (only used by `utils/dataset.py`) |
+| Media preprocessing (`PreprocessMediaFile`) | `models/base.py:56` |
+| Model hooks: `get_call_vae_fn`, `get_call_text_encoder_fn`, `get_preprocess_media_file_fn`, `model_specific_dataset_config_validation`, `framerate`, `pixels_round_to_multiple`, `model.uncond_dict` | `models/base.py` and each model |
+| Trainer wiring: `DatasetManager`, `dataset_util.Dataset`, `post_init`, `PipelineDataLoader`, `UNCOND_FRACTION`, `NUM_PROC`, `--regenerate_cache`, `--trust_cache`, `--cache_only`, `--dump_dataset` | `train.py` |
+| HF `datasets` + `multiprocess` usage, `mp.current_process().authkey` hack, `utils/reduction.py` patch | `utils/dataset.py`, `train.py:22,35`, `utils/patches.py:463` |
+
+**Tests that exist and matter here** (all for Cosmos-Predict2 / Anima, the first model to port):
+- `tests/models/test_cosmos_predict2.py`: a training step on hand-built cached inputs; a training step on a batch
+  built with the legacy caching functions (`get_call_vae_fn` / `get_call_text_encoder_fn`) on random weights;
+  a check of every possible pipeline stage boundary on one GPU. Helpers in `tests/models/training_step.py`.
+- `tests/train/test_train_cosmos_predict2.py`: launches `deepspeed train.py` twice (train to step 3, resume to
+  step 5) and checks logged losses/eval, saved models, checkpoints and the resume position. 1-GPU variants, plus
+  2-GPU data- and pipeline-parallel variants (`slow`). Helpers in `tests/train/harness.py`.
+- Models are built without weight files via `init_random_*` methods and the test-only `[model.random_init]`
+  config key (see AGENTS.md).
+
+The end-to-end test was written against the legacy path on purpose: it records how training behaves today, and
+the same assertions must pass on v2.
+
+## Decisions
+
+These are settled (from the design doc or the user). Don't reopen them without a reason.
+- Caching is a separate step: `python cache_dataset.py --config <training config>`. `train.py` doesn't cache. It
+  fails with an actionable error if plans are missing or stale (design §3.3).
+- Cache namespaces are per model; no sharing between models (design §17.1).
+- Cosmos-Predict2 and Anima are image-only models: latents always have 1 frame, even though they use the Wan
+  (video) VAE and the legacy code set `support_video=True` (user, 2026-12-11).
+
+Decided by the user on 2026-12-11:
+
+**D1. Run both paths side by side while porting.** `train.py` takes the v2 path when the model class has
+`get_dataset_spec`, and the legacy path otherwise. Models are ported one at a time while every other model keeps
+working. Legacy code is deleted only in phase 3.
+
+**D2. Resuming legacy checkpoints: not supported.** If `client_state['custom_loader']` is in the legacy format
+(`{'epoch', 'num_batches_pulled'}`, `utils/saver.py:124`, no `batches_consumed`), the v2 path raises a clear error
+saying a run started on the legacy dataset code can't be resumed on v2 and must be restarted. This applies with
+`--reset_dataloader` too. No compatibility mapping.
+
+**D3. How models provide a spec: decide after phase 1.** Cosmos-Predict2 implements `get_dataset_spec()` natively in
+phase 1. Before phase 2, choose between native specs per model and a generic `get_dataset_spec()` in
+`CommonPipeline` that wraps the existing `get_call_vae_fn` / `get_call_text_encoder_fn` (uint8 pixels converted to
+float in [0, 1]), overridden only where a model needs more (edit/refs, audio, uncached TEs).
+
+**D4. Fingerprints.** `latent_fingerprint` and each `TextEncoderSpec.fingerprint` list the relevant config keys
+explicitly per model (or per family), plus a `cache_version` constant per model to bump on code changes. They change
+whenever cached outputs would change (VAE/TE weight path, dtype, model options that affect encoding, rounding,
+framerate), and not otherwise (`transformer_path`, LoRA settings, learning rates). Don't hash the whole `[model]`
+table.
+
+**D5. Legacy `train.py` flags in the v2 path.**
+- `--regenerate_cache`, `--trust_cache`, `--cache_only`, and the `regenerate_cache` config key: error with a message
+  pointing at `cache_dataset.py` (`--regenerate_cache` / `--rescan` there).
+- `--dump_dataset`: error in the v2 path; delete in phase 3.
+- `--i_know_what_i_am_doing`: accepted and ignored with a warning in the v2 path; delete in phase 3.
+- `--test_sample`: keep it working.
+
+## Phase 1: Cosmos-Predict2 / Anima end to end on v2
+
+The goal is to train Cosmos-Predict2 and Anima on v2 with the legacy path still working for every other model (D1).
+
+### 1.1 Shared config normalization (prerequisite)
+
+`cache_dataset.py` passes the raw TOML dict to the model constructor, while `train.py` first runs
+`set_config_defaults()` (`train.py:93`), which among other things turns `model.dtype` from a string into a
+`torch.dtype`. `CosmosPredict2Pipeline` uses `model_config['dtype']` as a dtype (VAE and text encoder loading,
+`init_random_*`), so building it from `cache_dataset.py` fails today.
+
+Move `set_config_defaults()` (and the JSON round trip at `train.py:285`) into a shared module, e.g.
+`utils/config.py`, and call it from both `train.py` and `cache_dataset.py`. Keep the model imports lazy (see the
+AGENTS.md `AUTOCAST_DTYPE` gotcha). `cache_dataset.py` should also set `common.AUTOCAST_DTYPE` the way `train.py`
+does, so the model modules import with the same value in both.
+
+Also consolidate the model dispatch: `cache_dataset.py:MODEL_CLASSES` duplicates `train.py`'s `if/elif` chain. Use
+one registry (e.g. `models/registry.py`, mapping type to `(module, class)` with lazy `importlib`) from both.
+
+### 1.2 `CosmosPredict2Pipeline.get_dataset_spec()` (`models/cosmos_predict2.py`)
+
+Build a `dataset_v2.spec.DatasetSpec` (definition in `dataset_v2/spec.py`, worked examples in
+`tests/dataset_v2/fake_specs.py`):
+- `model_name=self.name`: `cosmos_predict2` or `anima`, plus `_random_init` under `random_init`, so that suffix
+  carries over for free.
+- `encode_latents(batch: LatentEncodeBatch)`: `batch.pixels` is uint8 `[B, 3, 1, H, W]` on the device. Convert with
+  `.float() / 255` and call the existing `vae_encode` (which does `* 2 - 1` and the Wan scaling). Return
+  `{'latents': ...}` with the same shape and dtype the legacy cache stored, `[B, 16, 1, H/8, W/8]`.
+- `load_vae(device)` / `unload_vae()`: `self.vae.model.to(device)` (the property loads lazily or via `random_init`)
+  and back to CPU/meta. Keep `vae.mean` / `vae.std` on the device the VAE runs on.
+- `round_w = round_h = 16` (legacy `pixels_round_to_multiple`), `supports_video=False` (image-only, see Decisions),
+  no framerate or audio.
+- One `TextEncoderSpec` (`name='t5'` or `'qwen3'`). `encode(batch: TextEncodeBatch)` returns the same four keys as
+  `get_call_text_encoder_fn` today: `prompt_embeds`, `attn_mask`, `t5_input_ids`, `t5_attn_mask`. Set
+  `cached=self.cache_text_embeddings`. With `cached=False`, v2 delivers raw captions in `batch['caption']`, which
+  `prepare_inputs` already handles.
+- Fingerprints per D4: VAE path, text encoder path and type, dtype, `text_encoder_nf4` / `text_encoder_fp8`, the
+  rounding, `cache_version`.
+
+The spec is pickled into spawned caching processes, so the model object must hold no loaded weights at that point.
+The lazy `vae` / `text_encoder` properties already ensure that. `load_*` runs inside each process. With
+`random_init`, every process rebuilds identical seeded weights.
+
+### 1.3 `prepare_inputs` on the v2 batch
+
+The v2 collated batch (design §12.4, `dataset_v2/training_dataset.py:collate`) has the record keys (the ones above),
+`mask` (float32 `[B, H, W]` or `None`), `caption`, `is_video`, `extra`, `bucket`. That is close to what
+`prepare_inputs` reads now, so expect small changes. In free-AR mode (AR bucketing off) differently shaped items
+come as lists, which Cosmos can't batch. Raise a clear error naming the setting, unless micro-batch size 1 makes it
+moot (a single item stacks fine).
+
+Remove `model_specific_dataset_config_validation` use from the v2 path. If a model needs validation, it belongs in
+the spec or the model, not in the dataset code.
+
+### 1.4 `train.py` v2 path
+
+Branch on `hasattr(model, 'get_dataset_spec')` (D1). In the v2 branch:
+- Don't build `DatasetManager` / `dataset_util.Dataset` and don't cache. Parse dataset configs with
+  `dataset_v2.config.load_dataset_config` and the training-config dataset keys with `load_training_config` /
+  `parse_training_config` (`dataset_v2/config.py`). That also rejects legacy keys like `uncond_fraction` and
+  `map_num_proc` with hints. Don't set `dataset_util.UNCOND_FRACTION` / `NUM_PROC` in this branch.
+- After `deepspeed.initialize` (where `post_init` is called today, about `train.py:832`), build
+  `TrainingDataset(dataset_cfg, spec, BatchConfig.from_training_config(tcfg, dp_world), dp_rank=..., dp_world=...,
+  barrier_fn=dist.barrier)` using `model_engine.grid.get_data_parallel_rank()` / `_world_size()`, and the same for
+  each eval dataset with `is_eval=True`.
+- Wrap in `DataLoaderWrapper(ds, gradient_accumulation_steps, num_workers=config num_dataloader_workers,
+  prepare_fn=..., split_fn=...)`:
+  - `prepare_fn(batch)`: `model.prepare_inputs(batch, timestep_quantile=<current eval quantile or None>)`, then
+    the pipeline-parallel target broadcast. Port `PipelineDataLoader._broadcast_target`
+    (`utils/dataset.py:1387`): with `pipeline_stages > 1` the noise and timesteps are sampled independently on the
+    first and last stage, so the last stage must receive the first stage's target. This needs `model_engine`.
+  - `split_fn`: the legacy `split_batch` semantics on the prepared `(features, label)` tuple (None becomes an empty
+    tensor; DeepSpeed needs tuples of tensors). Move `split_batch` out of `utils/dataset.py` (e.g. into
+    `utils/pipeline.py`) so it survives phase 3, and update `tests/models/training_step.py`, which imports it.
+- Keep `get_data_iterator_for_step` as is: only the first and last pipeline stages pull batches. Every rank must
+  still call `sync_epoch()`. v2's `sync_epoch` all-gathers over the default group, which matches the legacy behaviour.
+  The first and last stage of one pipeline share a DP rank, so they read the same batch for the same step; caption
+  dropout is derived from `(seed, s, slot)`, so it matches too.
+- **Eval.** `train.py:evaluate_single` relies on `set_eval_quantile()`, `epoch == 2` meaning one full pass, and
+  `reset()`. `DataLoaderWrapper` has no `reset()` or quantile support. Add `reset()` (back to
+  `batches_consumed = 0`, fresh iterator, `epoch = 1`) with a unit test in `tests/dataset_v2/test_training.py`, and
+  have the eval `prepare_fn` read the quantile from a mutable holder that `set_eval_quantile` sets. Legacy eval used
+  `num_dataloader_workers=0`; keep that, because a `reset()` that recreates worker processes for every one of the
+  9 quantiles would be slow.
+- **Checkpoints.** `utils/saver.py` stores `train_dataloader.state_dict()`; v2's works unchanged. On resume, call
+  `load_state_dict` before the first iteration (v2 raises otherwise). Reject legacy state per D2. `--reset_dataloader`
+  sets `.epoch` directly today; in v2 the epoch is derived from `batches_consumed`, so set
+  `batches_consumed = (epoch - 1) * n_batches` instead.
+- `steps_per_epoch = len(train_dataloader) // gradient_accumulation_steps` keeps its meaning (v2 `__len__` is
+  `n_batches * grad_accum`, like legacy).
+- When plans are missing or stale, `TrainingDataset` raises `DatasetNotCachedError`. Let it propagate with its
+  message. The e2e harness must run `cache_dataset.py` first.
+- CLI flags per D5.
+- `model.uncond_dict` (legacy, set by `Dataset.cache_text_embeddings`) is only used by MiniMax H3. Not needed for
+  Cosmos; v2 has `TrainingDataset.get_uncond_record(te_index, is_video)` for phase 2.
+
+### 1.5 Tests for phase 1
+
+- **Contract test** (`tests/models/test_cosmos_predict2.py`): replace `encode_like_dataset_manager` with the v2 path.
+  Call `spec.encode_latents(LatentEncodeBatch(uint8 pixels, ...))` and each cached TE's `encode(TextEncodeBatch(...))`,
+  round-trip each record through `dataset_v2.records` encode/decode, collate with `dataset_v2.training_dataset.collate`,
+  then `run_training_step` and the existing assertions. Keep the uncached-TE variant (`cached=False`).
+- **Differential test** (temporary, delete in phase 3): with the same random weights and the same image, compare
+  legacy `PreprocessMediaFile` + `get_call_vae_fn` against v2 media preprocessing (`dataset_v2/media.py`) +
+  `spec.encode_latents`, and the legacy TE fn against the spec's `encode`. Expect exact or near-exact equality
+  (`ToTensor()` of a uint8 image is exactly `x / 255`). Avoid EXIF-rotated images: v2 fixes EXIF handling on
+  purpose (design §8.3).
+- **End-to-end** (`tests/train/`): add a `run_cache(config_path, num_gpus)` helper to `harness.py`
+  (`python cache_dataset.py --config ...` from the repo root). Parametrize `test_train_cosmos_predict2.py` over the
+  dataset implementation while both exist: legacy (as now) and v2 (v2 dataset TOML, caching step first), with the
+  same assertions. Differences to expect in the v2 dataset TOML: no `enable_ar_bucket` (AR bucketing is implied by
+  the AR keys at the top level), and `skip_empty_caption` defaults to true and is applied at plan time. The test
+  data includes an empty caption and depends on 2 images per bucket, so either set `skip_empty_caption = false` or
+  change that caption. Keep the 2-GPU variants for v2: DP and PP are where dataloader and DeepSpeed interact.
+- Run everything: `python -m pytest` (about 5 min with the e2e tests; `-m "not e2e"` for the quick loop).
+
+Done when: Cosmos-Predict2 and Anima train, evaluate, save and resume on v2 on 1 and 2 GPUs, the legacy path
+still passes its tests, and the user has reviewed.
+
+## Phase 2: port the remaining models
+
+Per model: implement the spec (per D3), adapt `prepare_inputs`, add `init_random_*` hooks and `random_init`
+support, add a `tests/models/test_<model>.py` (training step, stage boundaries, spec contract, differential), and
+add the model to the e2e tests (at least one LoRA run per family; full fine-tune where the save path differs).
+Follow the Cosmos-Predict2 implementation; `tests/models/training_step.py` and `tests/train/harness.py` are
+model-agnostic.
+
+Legacy hooks per model, from a survey of the code at the commit above. "inherits" means the model relies on the
+base-class implementation in `models/base.py`:
+
+| Group | Models | What needs care |
+|---|---|---|
+| ComfyPipeline image models | `z_image`, `ernie_image`, `ideogram4`, `qwen_image21`, `moss_image`, `krea2` | Inherit VAE and TE fns from `ComfyPipeline`/`CommonPipeline`; one shared implementation should cover most. `krea2` overrides preprocessing and supports video. |
+| BasePipeline image models | `auraflow`, `chroma`, `hunyuan_image`, `lumina_2`, `sd3` | Own VAE and TE fns, no special dataset features. |
+| Video models | `hunyuan_video`, `hunyuan_video_15`, `wan` | `framerate`, `round_frames` (legacy `PreprocessMediaFile(round_frames=...)`), `video_clip_mode` (now per directory in the dataset config). `wan` has `cache_text_embeddings` (uncached TE). |
+| Edit / reference-image models | `flux` (Kontext), `qwen_image` (edit), `flux2` | Legacy passes `control_file` to the TE fn and a control tensor to the VAE fn. Map to `LatentEncodeBatch.refs`, `TextEncoderSpec(uses_refs=True, ref_sizing=...)` (design §10 has a Qwen-Image-Edit example). |
+| Audio models | `ltx2`, `minimax_h3` | `audio_sample_rate`, `LatentEncodeBatch.audio`. `minimax_h3` also reads `model.uncond_dict`: switch to `TrainingDataset.get_uncond_record`. |
+| SDXL | `sdxl` | Trains its text encoders (`text_encoder_1_lr` etc.), so its TEs are `cached=False` when trained. Legacy `DatasetManager` keeps the SDXL VAE on CPU after caching because full fine-tune saving needs it (`utils/dataset.py:1209`); keep that behaviour. |
+
+Order: Cosmos-Predict2 (phase 1), then one model per group, starting with the simplest groups, then the rest. After each
+model, run the full suite.
+
+## Phase 3: remove the legacy path
+
+Only after every model implements `get_dataset_spec()` and the user agrees:
+- Delete `utils/dataset.py`, `utils/cache.py`, `utils/reduction.py` (check nothing else imports it), and
+  `PreprocessMediaFile` and `convert_crop_and_resize` from `models/base.py` (v2 has its own in `dataset_v2/media.py`).
+- Delete the legacy model hooks: `get_call_vae_fn`, `get_call_text_encoder_fn`, `get_preprocess_media_file_fn`,
+  `model_specific_dataset_config_validation`, `uncond_dict`, and the `framerate` / `pixels_round_to_multiple` class
+  attributes once nothing reads them.
+- `train.py`: remove the legacy branch, the `multiprocess` import and authkey line, the `UNCOND_FRACTION` /
+  `NUM_PROC` globals, the legacy flags (D5), and the commented-out dataset debugging blocks.
+- `utils/patches.py`: remove `reduction.init_reductions()`.
+- `requirements.txt`: remove `datasets` and `multiprocess` if nothing else needs them (check `pip show` reverse
+  deps). Add `pyarrow` explicitly: v2 uses it, and today it only arrives as a dependency of `datasets`.
+- Tests: delete the differential tests and the legacy e2e variants.
+- Docs:
+  - Rewrite `examples/dataset.toml` for v2 keys and update `examples/main_example.toml` (`caching_num_workers`,
+    `num_dataloader_workers`, no `uncond_fraction` / `map_num_proc` / `video_clip_mode` in the training config).
+  - README: the training workflow now has a caching step; add a dated "Recent changes" entry (caches must be
+    regenerated, dataset configs changed, runs started before the switch can't be resumed, per D2).
+  - `docs/dataset_v2.md`: drop the "not yet wired into train.py" status line.
+  - AGENTS.md: architecture section (`utils/dataset.py`, `utils/cache.py`), the `UNCOND_FRACTION` / `NUM_PROC`
+    gotcha, and the cache-affecting-changes gotcha (now: bump the model's `cache_version`).
+  - Design doc §15: remove the TODO about Wan / Cosmos-Predict2 latent sharing.
+
+## Risks and things to watch
+
+- **Pipeline parallelism.** The first and last stage must see identical batches (same DP rank, same `s`) and the
+  target broadcast must stay. The 2-GPU PP e2e test covers this; run it after any change to dataloader wiring.
+- **Resume.** v2's resume is exact in fixed mode (unit-tested in `tests/dataset_v2/test_training.py`). The e2e
+  test checks the trainer side: the resume message must say `epoch: 2, step: 4` for its dataset.
+- **Cache format vs `prepare_inputs`.** Records go through serialization in v2. The contract test catches key,
+  shape and dtype mismatches; the differential test catches encoding changes.
+- **Eval.** The legacy eval loop depends on dataloader details (quantile, `epoch == 2`, `reset`). The e2e test
+  checks eval loss is logged at steps 0, 2, 4.
+- **Import order.** Model modules capture `AUTOCAST_DTYPE` at import. Any new entry point that imports models
+  (`cache_dataset.py`, a registry) must set it first, or import lazily.
+- **Known legacy quirk, unchanged:** `train/epoch_loss` for the epoch a run resumes in only averages steps after the
+  resume (TODO in `train.py`). The e2e test only checks it is finite.

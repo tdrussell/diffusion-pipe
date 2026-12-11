@@ -5,53 +5,28 @@
 See design_docs/dataset_v2_design_doc.md.
 """
 import argparse
-import importlib
 import sys
 
 import torch
 
 from dataset_v2.caching import CacheOptions, run_caching, run_gc
 from dataset_v2.config import BatchConfig, load_dataset_config, load_training_config, with_eval_overrides
-
-# model.type → (module, class). Mirrors the dispatch in train.py.
-MODEL_CLASSES = {
-    'flux': ('models.flux', 'FluxPipeline'),
-    'hunyuan-video': ('models.hunyuan_video', 'HunyuanVideoPipeline'),
-    'sdxl': ('models.sdxl', 'SDXLPipeline'),
-    'lumina_2': ('models.lumina_2', 'Lumina2Pipeline'),
-    'wan': ('models.wan.wan', 'WanPipeline'),
-    'chroma': ('models.chroma', 'ChromaPipeline'),
-    'sd3': ('models.sd3', 'SD3Pipeline'),
-    'cosmos_predict2': ('models.cosmos_predict2', 'CosmosPredict2Pipeline'),
-    'anima': ('models.cosmos_predict2', 'CosmosPredict2Pipeline'),
-    'qwen_image': ('models.qwen_image', 'QwenImagePipeline'),
-    'hunyuan_image': ('models.hunyuan_image', 'HunyuanImagePipeline'),
-    'auraflow': ('models.auraflow', 'AuraFlowPipeline'),
-    'z_image': ('models.z_image', 'ZImagePipeline'),
-    'hunyuan_video_15': ('models.hunyuan_video_15', 'HunyuanVideo15Pipeline'),
-    'flux2': ('models.flux2', 'Flux2Pipeline'),
-    'ernie_image': ('models.ernie_image', 'ErnieImagePipeline'),
-    'ltx2': ('models.ltx2', 'LTX2Pipeline'),
-    'ideogram4': ('models.ideogram4', 'Ideogram4Pipeline'),
-    'krea2': ('models.krea2', 'Krea2Pipeline'),
-    'minimax_h3': ('models.minimax_h3', 'MinimaxH3Pipeline'),
-    'minimax_h3_image': ('models.minimax_h3', 'MinimaxH3Pipeline'),
-    'qwen_image21': ('models.qwen_image21', 'QwenImage21Pipeline'),
-    'moss_image': ('models.moss_image', 'MossImagePipeline'),
-}
-
+from models.registry import check_model_type, get_model_class
+from utils import common
+from utils.config import normalize_config
 
 def spec_from_training_config(config: dict):
-    """Construct the model (no diffusion-model weights) and get its DatasetSpec."""
+    """Construct the model (no diffusion-model weights) and get its DatasetSpec. `config` is the raw TOML dict."""
     model_type = config.get('model', {}).get('type')
-    if model_type not in MODEL_CLASSES:
-        raise NotImplementedError(f'Model type {model_type!r} is not implemented')
-    module, cls_name = MODEL_CLASSES[model_type]
-    cls = getattr(importlib.import_module(module), cls_name)
+    check_model_type(model_type)
+    # Normalize the way train.py does, and set AUTOCAST_DTYPE before the model module is imported.
+    config = normalize_config(config)
+    common.AUTOCAST_DTYPE = config['model']['dtype']
+    cls = get_model_class(model_type)
     if not hasattr(cls, 'get_dataset_spec'):
         raise NotImplementedError(
-            f'Model type {model_type!r} ({cls_name}) does not implement get_dataset_spec() yet, so it cannot be used '
-            'with cache_dataset.py. (Dataset v2 trainer integration is a separate phase.)')
+            f'Model type {model_type!r} ({cls.__name__}) does not implement get_dataset_spec() yet, so it cannot be '
+            'used with cache_dataset.py. train.py caches the dataset itself for this model.')
     return cls(config).get_dataset_spec()
 
 

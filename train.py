@@ -6,7 +6,6 @@ import shutil
 import glob
 import time
 import random
-import json
 import inspect
 from pathlib import Path
 from collections import defaultdict
@@ -24,7 +23,9 @@ import numpy as np
 
 from utils import dataset as dataset_util
 from utils import common
-from utils.common import is_main_process, get_rank, DTYPE_MAP, empty_cuda_cache
+from utils.common import is_main_process, get_rank, empty_cuda_cache
+from utils.config import load_config
+from models.registry import get_model_class
 import utils.saver
 from utils.isolate_rng import isolate_rng
 from utils.patches import apply_patches
@@ -88,59 +89,6 @@ def _count_all_layer_params(self):
             param_counts[idx] = sum(p.numel() for p in layer.parameters())
     return param_counts
 ds_pipe_module.PipelineModule._count_layer_params = _count_all_layer_params
-
-
-def set_config_defaults(config):
-    # Force the user to set this. If we made it a default of 1, it might use a lot of disk space.
-    assert 'save_every_n_epochs' in config or 'save_every_n_steps' in config or 'save_every_n_examples' in config
-
-    config.setdefault('pipeline_stages', 1)
-    config.setdefault('activation_checkpointing', False)
-    config.setdefault('reentrant_activation_checkpointing', False)
-    if config['activation_checkpointing'] == 'unsloth':
-        config['reentrant_activation_checkpointing'] = True
-    config.setdefault('warmup_steps', 0)
-    if 'save_dtype' in config:
-        config['save_dtype'] = DTYPE_MAP[config['save_dtype']]
-
-    model_config = config['model']
-    model_dtype_str = model_config['dtype']
-    model_config['dtype'] = DTYPE_MAP[model_dtype_str]
-    if transformer_dtype := model_config.get('transformer_dtype', None):
-        model_config['transformer_dtype'] = DTYPE_MAP[transformer_dtype]
-    if diffusion_model_dtype := model_config.get('diffusion_model_dtype', None):
-        model_config['diffusion_model_dtype'] = DTYPE_MAP[diffusion_model_dtype]
-    model_config.setdefault('guidance', 1.0)
-
-    if 'adapter' in config:
-        adapter_config = config['adapter']
-        adapter_type = adapter_config['type']
-        if 'alpha' in adapter_config:
-            raise NotImplementedError(
-                'This script forces alpha=rank to make the saved adapter format simpler and more predictable with downstream inference programs. Please remove alpha from the config.'
-            )
-        adapter_config['alpha'] = adapter_config['rank']
-        adapter_config.setdefault('dtype', model_dtype_str)
-        adapter_config['dtype'] = DTYPE_MAP[adapter_config['dtype']]
-
-        # per-adapter defaults
-        if adapter_config['type'] == 'lora':
-            adapter_config.setdefault('dropout', 0.0)
-        elif adapter_config['type'] == 'lokr':
-            adapter_config.setdefault('decompose_factor', -1)
-            adapter_config.setdefault('rank_dropout', 0.0)
-        else:
-            raise NotImplementedError(f'Adapter type {adapter_type} is not implemented')
-
-    config.setdefault('logging_steps', 1)
-    config.setdefault('eval_datasets', [])
-    config.setdefault('eval_gradient_accumulation_steps', 1)
-    config.setdefault('eval_every_n_steps', None)
-    config.setdefault('eval_every_n_epochs', None)
-    config.setdefault('eval_every_n_examples', None)
-    config.setdefault('eval_before_first_step', True)
-    config.setdefault('compile', False)
-    config.setdefault('x_axis_examples', False)
 
 
 def get_most_recent_run_dir(output_dir):
@@ -280,11 +228,7 @@ if __name__ == '__main__':
     deepspeed.utils.set_log_level_from_string('info')
     apply_patches()
 
-    with open(args.config) as f:
-        # Inline TOML tables are not pickleable, which messes up the multiprocessing dataset stuff. This is a workaround.
-        config = json.loads(json.dumps(toml.load(f)))
-
-    set_config_defaults(config)
+    config = load_config(args.config)
     common.AUTOCAST_DTYPE = config['model']['dtype']
     dataset_util.UNCOND_FRACTION = config.get('uncond_fraction', 0.0)
     if map_num_proc := config.get('map_num_proc', None):
@@ -310,71 +254,7 @@ if __name__ == '__main__':
 
     model_type = config['model']['type']
 
-    if model_type == 'flux':
-        from models import flux
-        model = flux.FluxPipeline(config)
-    elif model_type == 'hunyuan-video':
-        from models import hunyuan_video
-        model = hunyuan_video.HunyuanVideoPipeline(config)
-    elif model_type == 'sdxl':
-        from models import sdxl
-        model = sdxl.SDXLPipeline(config)
-    elif model_type == 'lumina_2':
-        from models import lumina_2
-        model = lumina_2.Lumina2Pipeline(config)
-    elif model_type == 'wan':
-        from models.wan import wan
-        model = wan.WanPipeline(config)
-    elif model_type == 'chroma':
-        from models import chroma
-        model = chroma.ChromaPipeline(config)
-    elif model_type == 'sd3':
-        from models import sd3
-        model = sd3.SD3Pipeline(config)
-    elif model_type == 'cosmos_predict2' or model_type == 'anima':
-        from models import cosmos_predict2
-        model = cosmos_predict2.CosmosPredict2Pipeline(config)
-    elif model_type == 'qwen_image':
-        from models import qwen_image
-        model = qwen_image.QwenImagePipeline(config)
-    elif model_type == 'hunyuan_image':
-        from models import hunyuan_image
-        model = hunyuan_image.HunyuanImagePipeline(config)
-    elif model_type == 'auraflow':
-        from models import auraflow
-        model = auraflow.AuraFlowPipeline(config)
-    elif model_type == 'z_image':
-        from models import z_image
-        model = z_image.ZImagePipeline(config)
-    elif model_type == 'hunyuan_video_15':
-        from models import hunyuan_video_15
-        model = hunyuan_video_15.HunyuanVideo15Pipeline(config)
-    elif model_type == 'flux2':
-        from models import flux2
-        model = flux2.Flux2Pipeline(config)
-    elif model_type == 'ernie_image':
-        from models import ernie_image
-        model = ernie_image.ErnieImagePipeline(config)
-    elif model_type == 'ltx2':
-        from models import ltx2
-        model = ltx2.LTX2Pipeline(config)
-    elif model_type == 'ideogram4':
-        from models import ideogram4
-        model = ideogram4.Ideogram4Pipeline(config)
-    elif model_type == 'krea2':
-        from models import krea2
-        model = krea2.Krea2Pipeline(config)
-    elif model_type == 'minimax_h3' or model_type == 'minimax_h3_image':
-        from models import minimax_h3
-        model = minimax_h3.MinimaxH3Pipeline(config)
-    elif model_type == 'qwen_image21':
-        from models import qwen_image21
-        model = qwen_image21.QwenImage21Pipeline(config)
-    elif model_type == 'moss_image':
-        from models import moss_image
-        model = moss_image.MossImagePipeline(config)
-    else:
-        raise NotImplementedError(f'Model type {model_type} is not implemented')
+    model = get_model_class(model_type)(config)
 
     # import sys, PIL
     # test_image = sys.argv[1]

@@ -23,7 +23,7 @@ Notes for AI agents working in diffusion-pipe: a DeepSpeed pipeline-parallel tra
 
 ## Architecture
 
-- `train.py` loads the TOML config, fills defaults in `set_config_defaults()`, picks the model class from an `if/elif` chain on `config['model']['type']`, builds and caches datasets, then wraps `model.to_layers()` in a DeepSpeed `PipelineModule` (`utils/pipeline.py`) and runs the training loop.
+- `train.py` loads the TOML config and fills defaults (`utils/config.py`, shared with `cache_dataset.py`), picks the model class from `models/registry.py` by `config['model']['type']`, builds and caches datasets, then wraps `model.to_layers()` in a DeepSpeed `PipelineModule` (`utils/pipeline.py`) and runs the training loop.
 - `utils/dataset.py`: dataset loading, aspect-ratio/size bucketing, multi-process caching of latents and text embeddings, and the pipeline-aware dataloader. `utils/cache.py` is the on-disk cache (sqlite metadata + sharded `.bin` files, keyed by a fingerprint).
 - `utils/saver.py`: model/adapter saving and DeepSpeed checkpointing. `utils/offloading.py`: block swapping (`ModelOffloader`). `optimizers/`: custom optimizers.
 - `models/`: one file per model family. Two base classes in `models/base.py`:
@@ -44,7 +44,7 @@ Notes for AI agents working in diffusion-pipe: a DeepSpeed pipeline-parallel tra
 
 ## Gotchas
 
-- **Keep model imports lazy in `train.py`.** Modules do `from utils.common import AUTOCAST_DTYPE`, which captures the value at import time, and `train.py` sets `common.AUTOCAST_DTYPE` only after reading the config. `dataset_util.UNCOND_FRACTION` and `NUM_PROC` are module globals set the same way. Moving model imports to the top of `train.py` breaks this.
+- **Keep model imports lazy in `train.py` and `cache_dataset.py`.** Modules do `from utils.common import AUTOCAST_DTYPE`, which captures the value at import time, and both entry points set `common.AUTOCAST_DTYPE` only after reading the config. Import models through `models.registry.get_model_class`, which refuses to import one before `AUTOCAST_DTYPE` is set. `dataset_util.UNCOND_FRACTION` and `NUM_PROC` are module globals set the same way. Moving model imports to the top of `train.py` breaks this.
 - **Heavy monkeypatching** of DeepSpeed, PEFT, and ComfyUI lives in `utils/patches.py`, `models/base.py`, and `train.py`. Check these before assuming library code behaves as documented.
 - **ComfyUI submodule bumps frequently break models** (see the many "fix X for newest ComfyUI" commits). After bumping, review the models that reach into `comfy.*` internals.
 - **Cache-affecting changes**: if you change what gets cached (latent scaling, text embedding format, preprocessing), users must re-run with `--regenerate_cache`. Add a note to the README "Recent changes" section.
@@ -56,7 +56,7 @@ Notes for AI agents working in diffusion-pipe: a DeepSpeed pipeline-parallel tra
 Recent model commits (e.g. MOSS-Image, Qwen-Image-2.1) touch:
 
 1. `models/<name>.py`: the pipeline class.
-2. `train.py`: a new `elif model_type == ...` branch.
+2. `models/registry.py`: a new `MODEL_CLASSES` entry.
 3. `docs/supported_models.md`: a section with example config and saved LoRA format.
 4. `README.md`: the supported models list and a dated "Recent changes" entry.
 5. `submodules/ComfyUI`: bumped if the model needs newer ComfyUI code.
