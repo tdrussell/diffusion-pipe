@@ -116,7 +116,7 @@ Build a `dataset_v2.spec.DatasetSpec` (definition in `dataset_v2/spec.py`, worke
   and back to CPU/meta. Keep `vae.mean` / `vae.std` on the device the VAE runs on.
 - `round_w = round_h = 16` (legacy `pixels_round_to_multiple`), `supports_video=False` (image-only, see Decisions),
   no framerate or audio.
-- One `TextEncoderSpec` (`name='t5'` or `'qwen3'`). `encode(batch: TextEncodeBatch)` returns the same four keys as
+- One `TextEncoderSpec` (`name='t5'` or `'llm'`; `llm_path` can also be a generic Transformers LLM). `encode(batch: TextEncodeBatch)` returns the same four keys as
   `get_call_text_encoder_fn` today: `prompt_embeds`, `attn_mask`, `t5_input_ids`, `t5_attn_mask`. Set
   `cached=self.cache_text_embeddings`. With `cached=False`, v2 delivers raw captions in `batch['caption']`, which
   `prepare_inputs` already handles.
@@ -126,6 +126,16 @@ Build a `dataset_v2.spec.DatasetSpec` (definition in `dataset_v2/spec.py`, worke
 The spec is pickled into spawned caching processes, so the model object must hold no loaded weights at that point.
 The lazy `vae` / `text_encoder` properties already ensure that. `load_*` runs inside each process. With
 `random_init`, every process rebuilds identical seeded weights.
+
+Done. What came up, relevant to every model in phase 2:
+- The pipeline must pickle: `CosmosPredict2Pipeline.__getstate__` leaves out the dummy `ModelOffloader` (it holds a
+  queue). Most models create one in `__init__`, so this may move to `CommonPipeline` with D3.
+- Spawned processes hit the ComfyUI `utils` name clash (AGENTS.md gotchas). `cache_dataset.py` imports our `utils`
+  first; dataset workers get `dataset_v2.spec.without_callables(spec)`, so they don't import the model module (that
+  had cost a CUDA context, 386 MiB, per media worker).
+- Checked by hand on random weights: cached records from `cache_dataset.py` on 1 and 2 GPUs match the legacy
+  encoding fns (text embeddings exactly, latents within GPU noise). The automated version is the 1.5 differential
+  test.
 
 ### 1.3 `prepare_inputs` on the v2 batch
 

@@ -5,7 +5,17 @@
 See design_docs/dataset_v2_design_doc.md.
 """
 import argparse
+import os
 import sys
+
+# Spawned processes (caching ranks and their dataloader workers) inherit sys.path, where model modules have put
+# submodules/ComfyUI first, and run this file before anything else. ComfyUI's `utils` package would then shadow ours
+# (a namespace package, which loses to a regular package anywhere on the path). Import ours with ComfyUI hidden.
+_comfy_dir = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'submodules', 'ComfyUI'))
+_sys_path = sys.path[:]
+sys.path[:] = [p for p in sys.path if os.path.realpath(p or '.') != _comfy_dir]
+import utils.common  # noqa: E402
+sys.path[:] = _sys_path
 
 import torch
 

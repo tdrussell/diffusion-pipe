@@ -10,6 +10,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import math
 import os.path
 import re
@@ -23,6 +24,7 @@ from transformers import T5TokenizerFast, T5EncoderModel, AutoTokenizer, AutoMod
 from accelerate import init_empty_weights
 from accelerate.utils import set_module_tensor_to_device
 
+from dataset_v2.spec import DatasetSpec, LatentEncodeBatch, TextEncodeBatch, TextEncoderSpec
 from models.base import BasePipeline, PreprocessMediaFile, make_contiguous
 from models.cosmos_predict2_modeling import MiniTrainDIT
 from utils.common import load_state_dict, AUTOCAST_DTYPE, is_main_process, iterate_safetensors, seeded_cpu_rng
@@ -217,6 +219,9 @@ def _compute_text_embeddings(text_encoder, input_ids, attn_mask, is_generic_llm=
 class CosmosPredict2Pipeline(BasePipeline):
     name = 'cosmos_predict2'
     framerate = 16
+    # Part of the dataset_v2 cache fingerprints. Bump it when a code change alters what gets cached (latents or text
+    # embeddings), so existing caches are recomputed.
+    cache_version = 1
     checkpointable_layers = ['TransformerLayer']
     adapter_target_modules = [
         'Block',
@@ -480,20 +485,108 @@ class CosmosPredict2Pipeline(BasePipeline):
 
     def get_call_vae_fn(self, vae):
         def fn(tensor):
-            p = next(vae.parameters())
-            tensor = tensor.to(p.device, p.dtype)
-            latents = vae_encode(tensor, self.vae)
-            return {'latents': latents}
+            return self._vae_encode(tensor)
         return fn
 
     def get_call_text_encoder_fn(self, text_encoder):
         def fn(captions, is_video):
-            # args are lists
-            batch_encoding = _tokenize(self.tokenizer, captions)
-            t5_batch_encoding = _tokenize(self.t5_tokenizer, captions)
-            encoded_text = _compute_text_embeddings(self.text_encoder, batch_encoding.input_ids, batch_encoding.attention_mask)
-            return {'prompt_embeds': encoded_text, 'attn_mask': batch_encoding.attention_mask, 't5_input_ids': t5_batch_encoding.input_ids, 't5_attn_mask': t5_batch_encoding.attention_mask}
+            return self._encode_text(captions)
         return fn
+
+    def _vae_encode(self, tensor):
+        """tensor: float [B, 3, F, H, W] in [0, 1]."""
+        p = next(self.vae.model.parameters())
+        tensor = tensor.to(p.device, p.dtype)
+        latents = vae_encode(tensor, self.vae)
+        return {'latents': latents}
+
+    def _encode_text(self, captions):
+        batch_encoding = _tokenize(self.tokenizer, captions)
+        t5_batch_encoding = _tokenize(self.t5_tokenizer, captions)
+        encoded_text = _compute_text_embeddings(self.text_encoder, batch_encoding.input_ids, batch_encoding.attention_mask)
+        return {'prompt_embeds': encoded_text, 'attn_mask': batch_encoding.attention_mask, 't5_input_ids': t5_batch_encoding.input_ids, 't5_attn_mask': t5_batch_encoding.attention_mask}
+
+    # dataset_v2 (design_docs/dataset_v2_design_doc.md §10). The spec's callables are methods of this object, which
+    # is pickled into the caching processes; the VAE and text encoder load lazily, so it holds no weights then.
+
+    def get_dataset_spec(self):
+        if 't5_path' in self.model_config:
+            te_name, te_path_key = 't5', 't5_path'
+        else:
+            te_name, te_path_key = 'llm', 'llm_path'
+        latent_fp = self._cache_fingerprint(
+            'vae', self.model_config['vae_path'] if self.random_init is None else None,
+            round=self.pixels_round_to_multiple,
+        )
+        te_fp = self._cache_fingerprint(
+            'text_encoder', self.model_config[te_path_key] if self.random_init is None else None,
+            text_encoder=te_name,
+            text_encoder_nf4=self.model_config.get('text_encoder_nf4', False),
+            text_encoder_fp8=self.model_config.get('text_encoder_fp8', False),
+        )
+        text_encoder = TextEncoderSpec(
+            name=te_name,
+            fingerprint=te_fp,
+            load=self._load_text_encoder_to,
+            unload=self._unload_text_encoder,
+            encode=self._encode_text_batch,
+            cached=self.cache_text_embeddings,
+        )
+        # Image-only: latents always have 1 frame, even though the VAE is Wan's video VAE.
+        return DatasetSpec(
+            model_name=self.name,
+            latent_fingerprint=latent_fp,
+            encode_latents=self._encode_latents,
+            load_vae=self._load_vae_to,
+            unload_vae=self._unload_vae,
+            round_w=self.pixels_round_to_multiple,
+            round_h=self.pixels_round_to_multiple,
+            supports_video=False,
+            text_encoders=[text_encoder],
+        )
+
+    def __getstate__(self):
+        # Only pickled for the caching processes, which never train: leave out the offloader (holds a queue).
+        state = self.__dict__.copy()
+        state.pop('offloader', None)
+        return state
+
+    def _cache_fingerprint(self, component, weights_path, **options):
+        """Everything that determines a component's cached outputs. Not the transformer, adapter or training settings."""
+        fp = {
+            'model': self.name,
+            'component': component,
+            'cache_version': self.cache_version,
+            'dtype': str(self.model_config['dtype']),
+            'weights': weights_path,
+            **options,
+        }
+        if self.random_init is not None:
+            fp['random_init'] = {'seed': self.random_init.get('seed', 0), 'config': self.random_init.get(component, {})}
+        return json.dumps(fp, sort_keys=True)
+
+    def _load_vae_to(self, device):
+        vae = self.vae
+        vae.model.to(device)
+        vae.mean = vae.mean.to(device)
+        vae.std = vae.std.to(device)
+        vae.scale = [vae.mean, 1.0 / vae.std]
+
+    def _unload_vae(self):
+        self._vae = None
+
+    def _encode_latents(self, batch: LatentEncodeBatch):
+        # uint8 [B, 3, 1, H, W] -> [0, 1], as ToTensor() did for the legacy cache.
+        return self._vae_encode(batch.pixels.float() / 255)
+
+    def _load_text_encoder_to(self, device):
+        self.text_encoder.to(device)
+
+    def _unload_text_encoder(self):
+        self._text_encoder = None
+
+    def _encode_text_batch(self, batch: TextEncodeBatch):
+        return self._encode_text(batch.captions)
 
     # Note to myself / future readers:
     # The timestep sampling, input construction, and loss function have a different formulation here than how Nvidia does it
