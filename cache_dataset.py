@@ -24,7 +24,6 @@ MODEL_CLASSES = {
     'sd3': ('models.sd3', 'SD3Pipeline'),
     'cosmos_predict2': ('models.cosmos_predict2', 'CosmosPredict2Pipeline'),
     'anima': ('models.cosmos_predict2', 'CosmosPredict2Pipeline'),
-    'omnigen2': ('models.omnigen2', 'OmniGen2Pipeline'),
     'qwen_image': ('models.qwen_image', 'QwenImagePipeline'),
     'hunyuan_image': ('models.hunyuan_image', 'HunyuanImagePipeline'),
     'auraflow': ('models.auraflow', 'AuraFlowPipeline'),

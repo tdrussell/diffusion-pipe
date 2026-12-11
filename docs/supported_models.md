@@ -10,7 +10,6 @@
 |Chroma          |✅    |✅              |✅                |
 |SD3             |✅    |❌              |✅                |
 |Cosmos-Predict2 |✅    |✅              |✅                |
-|OmniGen2        |✅    |❌              |❌                |
 |Flux Kontext    |✅    |✅              |✅                |
 |Wan2.2          |✅    |✅              |✅                |
 |Qwen-Image      |✅    |✅              |✅                |
@@ -208,19 +207,6 @@ This model appears more sensitive to fp8 / quantization than most models. float8
 float8_e5m2 is also the only fp8 datatype that works for inference (as of this writing). But beware, in ComfyUI, **LoRAs don't work well when applied on a float8_e5m2 model**. The generated images are very noisy. I guess the stochastic rounding when merging the LoRA weights with this datatype just introduces too much noise. This issue doesn't affect training because the LoRA weights are separate and not merged during training. TLDR: you can use ```transformer_dtype = 'float8_e5m2'``` for training LoRAs for the 14B, but don't use fp8 on this model when applying LoRAs in ComfyUI. UPDATE: LoRAs will work fine for inference using GGUF model weights, because in that case the LoRAs aren't merged into the quantized weights.
 
 Cosmos-Predict2 LoRAs are saved in ComfyUI format.
-
-## OmniGen2
-```
-[model]
-type = 'omnigen2'
-diffusers_path = '/data2/imagegen_models/OmniGen2'
-dtype = 'bfloat16'
-#flux_shift = true
-```
-
-OmniGen2 LoRA training is supported. Set ```diffusers_path``` to the original model checkpoint directory. Only t2i training (i.e. single image and caption) is supported.
-
-OmniGen2 LoRAs are saved in ComfyUI format.
 
 ## Flux Kontext
 ```
