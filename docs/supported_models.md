@@ -5,7 +5,6 @@
 |SDXL            |✅    |✅              |❌                |
 |Flux            |✅    |✅              |✅                |
 |HunyuanVideo    |✅    |❌              |✅                |
-|Cosmos          |✅    |❌              |❌                |
 |Lumina Image 2.0|✅    |✅              |❌                |
 |Wan2.1          |✅    |✅              |✅                |
 |Chroma          |✅    |✅              |✅                |
@@ -94,26 +93,6 @@ transformer_dtype = 'float8'
 timestep_sample_method = 'logit_normal'
 ```
 HunyuanVideo LoRAs are saved in a Diffusers-style format. The keys are named according to the original model, and prefixed with "transformer.". This format will directly work with ComfyUI.
-
-## Cosmos
-```
-[model]
-type = 'cosmos'
-# Point these paths at the ComfyUI files.
-transformer_path = '/data2/imagegen_models/cosmos/cosmos-1.0-diffusion-7b-text2world.pt'
-vae_path = '/data2/imagegen_models/cosmos/cosmos_cv8x8x8_1.0.safetensors'
-text_encoder_path = '/data2/imagegen_models/cosmos/oldt5_xxl_fp16.safetensors'
-dtype = 'bfloat16'
-```
-Tentative support is added for Cosmos (text2world diffusion variants). Compared to HunyuanVideo, Cosmos is not good for fine-tuning on commodity hardware.
-
-1. Cosmos supports a fixed, limited set of resolutions and frame lengths. Because of this, the 7b model is actually slower to train than HunyuanVideo (12b parameters), because you can't get away with training on lower-resolution images like you can with Hunyuan. And video training is nearly impossible unless you have enormous amounts of VRAM, because for videos you must use the full 121 frame length.
-2. Cosmos seems much worse at generalizing from image-only training to video.
-3. The Cosmos base model is much more limited in the types of content that it knows, which makes fine tuning for most concepts more difficult.
-
-I will likely not be actively supporting Cosmos going forward. All the pieces are there, and if you really want to try training it you can. But don't expect me to spend time trying to fix things if something doesn't work right.
-
-Cosmos LoRAs are saved in ComfyUI format.
 
 ## Lumina Image 2.0
 ```

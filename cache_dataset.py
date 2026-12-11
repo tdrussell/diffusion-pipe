@@ -18,7 +18,6 @@ MODEL_CLASSES = {
     'flux': ('models.flux', 'FluxPipeline'),
     'hunyuan-video': ('models.hunyuan_video', 'HunyuanVideoPipeline'),
     'sdxl': ('models.sdxl', 'SDXLPipeline'),
-    'cosmos': ('models.cosmos', 'CosmosPipeline'),
     'lumina_2': ('models.lumina_2', 'Lumina2Pipeline'),
     'wan': ('models.wan.wan', 'WanPipeline'),
     'chroma': ('models.chroma', 'ChromaPipeline'),

@@ -17,10 +17,6 @@ av
 einops
 accelerate
 loguru
-omegaconf
-iopath
-termcolor
-hydra-core
 easydict
 ftfy
 pytorch-optimizer

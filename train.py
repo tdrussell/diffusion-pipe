@@ -319,9 +319,6 @@ if __name__ == '__main__':
     elif model_type == 'sdxl':
         from models import sdxl
         model = sdxl.SDXLPipeline(config)
-    elif model_type == 'cosmos':
-        from models import cosmos
-        model = cosmos.CosmosPipeline(config)
     elif model_type == 'lumina_2':
         from models import lumina_2
         model = lumina_2.Lumina2Pipeline(config)

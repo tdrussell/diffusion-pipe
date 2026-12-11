@@ -3,8 +3,14 @@
 # buckets, then each image is resized to ALL of the areas specified by the resolutions list. This is a way to do
 # multi-resolution training, i.e. training on multiple total pixel areas at once. Your dataset is effectively duplicated
 # as many times as the length of this list.
-# If you just want to use predetermined (width, height, frames) size buckets, see the example cosmos_dataset.toml
-# file for how you can do that.
+# If you just want to use predetermined (width, height, frames) size buckets, set size_buckets instead of
+# resolutions and the aspect ratio bucket settings. Each image or video goes to the bucket with the closest aspect
+# ratio (and, for videos, the longest frame length that fits). For example:
+# size_buckets = [
+#     [960, 960, 1],
+#     [1280, 704, 1],
+#     [704, 1280, 1],
+# ]
 resolutions = [512]
 
 # You can give resolutions as (width, height) pairs also. This doesn't do anything different, it's just
