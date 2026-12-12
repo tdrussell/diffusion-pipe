@@ -271,15 +271,14 @@ class InitialLayer(nn.Module):
             txt_byt5_ids = torch.zeros((txt_ids.shape[0], txt_byt5.shape[1], txt_ids.shape[-1]), device=txt_ids.device, dtype=txt_ids.dtype)
             txt_ids = torch.cat((txt_ids, txt_byt5_ids), dim=1)
 
-        ids = torch.cat((img_ids, txt_ids), dim=1)
+        # Text tokens come first in the joint sequence, as ComfyUI's DoubleStreamBlock concatenates them.
+        ids = torch.cat((txt_ids, img_ids), dim=1)
         pe = self.pe_embedder(ids)
         pe.requires_grad_(True)
 
-        img_len = img.shape[1]
-
-        attn_mask_len = img_len + txt.shape[1]
+        attn_mask_len = txt.shape[1] + img.shape[1]
         attn_mask = torch.ones((bs, 1, 1, attn_mask_len), dtype=torch.bool, device=img.device)
-        attn_mask[:, 0, 0, img_len:] = txt_mask
+        attn_mask[:, 0, 0, :txt.shape[1]] = txt_mask
 
         return make_contiguous(img, txt, vec, pe, attn_mask, initial_shape)
 
