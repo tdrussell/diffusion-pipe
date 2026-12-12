@@ -563,8 +563,9 @@ SDPA attention, and quantized-weight training (`diffusion_model_dtype`). The `Lu
   in float32, as ComfyUI and the previous Lumina code have them. Z-Image's `InitialLayer` casts them to bfloat16
   (0.4% output differences vs ComfyUI); that cast came with "Fix pipeline parallelism for real this time" (82a4688)
   for a hang with `pipeline_stages >= 3`, most likely the DeepSpeed recv-buffer dtype bug fixed later in
-  `utils/patches.py` (27eab43). Now a class attribute, `rope_in_activation_dtype`: True for Z-Image (unchanged), False
-  for Lumina 2. Z-Image also differs from ComfyUI's forward by ~0.016 without the cast: not investigated.
+  `utils/patches.py` (27eab43). Lumina 2 kept float32. (Later the same day the cast was removed for Z-Image too, after
+  training it with 3 and 4 pipeline stages on 4 GPUs: see `docs/future_work.md`.) Z-Image also differs from
+  ComfyUI's forward by ~0.016 without the cast: not investigated.
 - Tests on `ComfyImageModelTests`. The tiny Gemma's tokenizer is AuraFlow's SentencePiece model (ComfyUI takes Gemma's
   from the weight file; T5's has no BOS, which Gemma's tokenizer adds).
 

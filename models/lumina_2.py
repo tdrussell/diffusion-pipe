@@ -40,8 +40,6 @@ class Lumina2Pipeline(ZImagePipeline):
     name = 'lumina_2'
     keep_in_high_precision = ['x_embedder', 't_embedder', 'cap_embedder', 'final_layer']
     resolution_shift_option = 'lumina_shift'
-    # float32, as ComfyUI (and the previous Lumina 2 code): then the training forward matches ComfyUI's exactly.
-    rope_in_activation_dtype = False
 
     def __init__(self, config):
         removed = [k for k in REMOVED_CONFIG_KEYS if k in config['model']]

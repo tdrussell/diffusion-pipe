@@ -46,10 +46,6 @@ class ZImagePipeline(ComfyPipeline):
     keep_in_high_precision = ['x_pad_token', 'cap_pad_token', 'x_embedder', 't_embedder', 'cap_embedder', 'final_layer']
     # The config option for the resolution-dependent timestep shift.
     resolution_shift_option = 'flux_shift'
-    # Cast the RoPE frequencies to the activations' dtype (bfloat16). ComfyUI keeps them in float32. Added to fix a
-    # hang with pipeline_stages >= 3, whose cause (DeepSpeed's recv buffers ignoring dtype) utils/patches.py has fixed
-    # since (27eab43); not verified that the cast can go.
-    rope_in_activation_dtype = True
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -81,7 +77,7 @@ class ZImagePipeline(ComfyPipeline):
 
     def to_layers(self):
         diffusion_model = self.diffusion_model
-        layers = [InitialLayer(diffusion_model, self.rope_in_activation_dtype)]
+        layers = [InitialLayer(diffusion_model)]
         num_blocks = len(diffusion_model.layers)
         for i, block in enumerate(diffusion_model.layers):
             layers.append(TransformerLayer(block, i, self.offloader, is_last=(i == num_blocks - 1)))
@@ -175,9 +171,8 @@ class ZImagePipeline(ComfyPipeline):
 
 
 class InitialLayer(nn.Module):
-    def __init__(self, model, rope_in_activation_dtype):
+    def __init__(self, model):
         super().__init__()
-        self.rope_in_activation_dtype = rope_in_activation_dtype
         self.t_embedder = model.t_embedder
         self.cap_embedder = model.cap_embedder
         self.rope_embedder = model.rope_embedder
@@ -207,7 +202,8 @@ class InitialLayer(nn.Module):
         x, mask, img_size, cap_size, freqs_cis = self.patchify_and_embed(x, cap_feats, cap_mask, t)
         img_size = torch.tensor(img_size).to(x.device)
         cap_size = torch.tensor(cap_size).to(x.device)
-        freqs_cis = freqs_cis.to(x.device, x.dtype if self.rope_in_activation_dtype else None)
+        # float32, as ComfyUI keeps it.
+        freqs_cis = freqs_cis.to(x.device)
         freqs_cis.requires_grad_(True)
         return make_contiguous(x, mask, freqs_cis, adaln_input, img_size, cap_size)
 
