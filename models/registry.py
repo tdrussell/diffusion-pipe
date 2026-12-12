@@ -19,7 +19,6 @@ MODEL_CLASSES = {
     'cosmos_predict2': ('models.cosmos_predict2', 'CosmosPredict2Pipeline'),
     'anima': ('models.cosmos_predict2', 'CosmosPredict2Pipeline'),
     'qwen_image': ('models.qwen_image', 'QwenImagePipeline'),
-    'hunyuan_image': ('models.hunyuan_image', 'HunyuanImagePipeline'),
     'auraflow': ('models.auraflow', 'AuraFlowPipeline'),
     'z_image': ('models.z_image', 'ZImagePipeline'),
     'hunyuan_video_15': ('models.hunyuan_video_15', 'HunyuanVideo15Pipeline'),
