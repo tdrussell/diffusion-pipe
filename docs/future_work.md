@@ -16,3 +16,47 @@ with ComfyUI's `embed_cap` / `embed_all` / `patchify_and_embed`. Not investigate
 
 (A second difference found at the same time, the RoPE frequencies cast to bfloat16, was removed on 2026-12-12; see
 the commit "Z-Image: keep RoPE frequencies in float32, as ComfyUI".)
+
+## Restore the epoch loss when resuming from a checkpoint
+
+`train.py` accumulates `epoch_loss` and `num_steps` for the `train/epoch_loss` log (TensorBoard, wandb), with a TODO:
+they aren't saved in checkpoints, so after `--resume_from_checkpoint` the first epoch's logged loss averages only the
+steps after the resume. Logging only; training is unaffected. They could go into the `client_state` that
+`utils/saver.py:save_checkpoint` already writes (`step`, `examples`, `custom_loader`) and be read back where
+`train.py` loads it. `tests/train/` (resume tests) could check the logged value.
+
+## Audit utils/patches.py: which patches are still needed
+
+`apply_patches()` (called at the start of `train.py`) patches PEFT, HunyuanVideo, DeepSpeed, torch inductor and
+Chroma's training code. For each, check whether the library versions we use now still need it, and drop or upstream
+what doesn't. Known so far:
+- DeepSpeed `PipelineEngine._allocate_or_extend_buffers` (recv buffers ignoring dtype): still needed. Without it,
+  pipeline parallelism with 3+ stages hangs before the first step (checked on Z-Image, 2026-12-12).
+- Others to check: PEFT `_move_adapter_to_device_of_base_layer` (its comment suggests a PEFT PR),
+  `hyvideo.text_encoder.load_text_encoder`, DeepSpeed `TrainSchedule.steps`, `DeepSpeedEngine._broadcast_model` and
+  `clip_fp32_gradients`, the `multiprocess` reductions (legacy dataset code only: goes with it in
+  `DATASET_V2_MIGRATION.md` phase 3), inductor `copy_args_to_cpu_if_needed`, and the Chroma
+  `DoubleStreamBlock` / `SingleStreamBlock` forwards.
+
+## Audit monkeypatching across the codebase
+
+Beyond `utils/patches.py`, library code is replaced at import or at run time in several places, e.g.:
+- `train.py`: DeepSpeed `PipelineModule._count_layer_params`, `PipelineModule.to`, `DeepSpeedEngine._report_progress`.
+- `models/base.py`: ComfyUI's `ClipTokenWeightEncoder.encode_token_weights`, comfy-kitchen's RoPE kernels
+  (`_differentiable_comfy_kitchen_rope`).
+- Model files: ComfyUI internals in `ltx2.py`, `minimax_h3.py`, `moss_image.py`, `qwen_image21.py`; Flux's guidance
+  bypass replaces a module's `forward`.
+Patches apply process-wide, break silently when the patched library changes (see the ComfyUI-bump gotcha in
+AGENTS.md), and are hard to find. For each: is it still needed, can it be avoided (a subclass, a wrapper layer of our
+own, a parameter the library already has, an upstream fix), and if it stays, is it in one findable place with a
+comment saying why, and does a test fail when it stops working.
+
+## Replace DeepSpeed with native PyTorch; FSDP as an alternative to pipeline parallelism
+
+Drop DeepSpeed entirely: pipeline parallelism with `torch.distributed.pipelining`, and FSDP (FSDP2, `fully_shard`) as
+an option instead of pipeline parallelism. DeepSpeed is used for the pipeline engine and schedules, data parallelism,
+checkpointing, and the launcher (`deepspeed train.py`); much of the patching above exists to work around its pipeline
+engine (e.g. the recv-buffer dtype bug, the training schedule order, broadcasting, the `buffer.grad is not None` rule
+that forces every model's `to_layers()` to pass only float tensors that get a gradient). Affects `train.py`,
+`utils/pipeline.py`, `utils/saver.py` (checkpoint format: resuming DeepSpeed checkpoints), `utils/dataloader.py`,
+the launch command and docs, and `tests/train/`. Every model's `to_layers()` contract may change.
