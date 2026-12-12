@@ -425,7 +425,7 @@ what they cover.
 | `moss_image` | ComfyPipeline image | done |
 | `krea2` | ComfyPipeline image | done |
 | `auraflow` | BasePipeline image | done |
-| `chroma` | BasePipeline image | not started |
+| `chroma` | BasePipeline image | done |
 | `hunyuan_image` | BasePipeline image | not started |
 | `lumina_2` | BasePipeline image | done |
 | `sd3` | BasePipeline image | done |
@@ -596,6 +596,38 @@ Done, on the generic spec; `test_sd3.py`. Three text encoders (CLIP-L, CLIP-G, T
 - Test harness: a model can override `make_text` (SD3 builds all five text fields); `text_padding_zeroed` for
   maskless text whose padding is zero (AuraFlow) vs not (SD3's CLIP); the legacy differential test checks every
   text encoder.
+
+### Chroma (2026-12-12)
+
+Done, on the generic spec; `test_chroma.py`. What came up:
+- **Lazy components**, as for SD3: the constructor loaded the Flux pipeline from `diffusers_path` (VAE, CLIP-L, T5);
+  now the VAE and T5 (with its tokenizer) load on first access. CLIP-L, which Chroma never uses, isn't loaded at all.
+  The same `__getattr__` unpickling fix, and `__getstate__` drops both offloaders (`offloader_double`,
+  `offloader_single`; the base class only drops `offloader`). `test_spec_pickles` fails without either.
+- **Bug fixed: the text mask was shared across the micro-batch.** The mask was built as
+  `mask.float().T @ mask.float()` on the `(B, L)` mask, one `(L, L)` mask for the batch (the union): with a
+  micro-batch size above 1, a short caption attended to positions that are text in another sample. It is now per
+  sample, `(B, 1, L, L)`, broadcast over heads instead of repeated. `test_text_padding_of_other_samples_is_invisible`
+  (Chroma-only) fails with the old mask. The code came from Chroma's training code (`submodules/flow`, unchanged
+  upstream), whose T5 has the same construction; its example config trains one sample per micro-batch
+  (`train_minibatch: 1`), where it is correct.
+- **Bug fixed: pipeline parallelism would crash.** After the double blocks, `txt` was passed along only for its
+  length, and `FinalLayer` ignored `pe`: both got no gradient. A length tensor replaces `txt`, and the last single
+  block sends only what `FinalLayer` uses.
+- **Text padding (decided by the user, 2026-12-12): kept as Chroma was trained.** T5 runs with the attention mask,
+  and the DiT attends to the caption, EOS and one padding token (`modify_mask_to_attend_padding(..., 1)`), as in
+  Chroma's training code (`attn_padding=1`) and Diffusers since PR #12508. ComfyUI native can't reproduce training
+  exactly: its Chroma T5 has no mask and the DiT gets none, so with `T5TokenizerOptions` `min_padding=0` (the
+  default, and the official workflow's setting) the DiT lacks the padding token, and with `min_padding=1` (which the
+  workflow's note calls "the official way") real tokens attend to the unmasked padding token inside T5. One more
+  small difference from training: flow's T5 fully masks the padding token's row, which in effect makes it attend
+  uniformly to all 512 positions; HF T5 (ours, Diffusers) attends to the real tokens. The generic diffusion padding
+  test is a strict xfail for this (`padding_atol = 0.2`: rounding ~0.06, the padding token ~1, the old mask ~3).
+- Full fine-tuning never trains `distilled_guidance_layer`: it runs under `no_grad` on purpose, as in the training
+  code. Listed as unused in the test.
+- Random init: the modulation layout is fixed (344 rows for 19 double and 38 single blocks), so a tiny model works
+  with at most that many blocks.
+- Test harness: `test_dataset_path` checks only the batch size of the first model input (Chroma packs latents).
 
 ## Phase 3: remove the legacy path
 

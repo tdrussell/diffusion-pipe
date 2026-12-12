@@ -1,3 +1,4 @@
+import dataclasses
 import math
 from dataclasses import dataclass
 from utils.submodules import add_submodule_path
@@ -5,6 +6,7 @@ add_submodule_path('flow')
 
 import diffusers
 import torch
+import transformers
 from torch import nn
 import torch.nn.functional as F
 from einops import rearrange
@@ -12,7 +14,7 @@ from safetensors.torch import save_file
 from accelerate import init_empty_weights
 import peft
 
-from models.base import BasePipeline, make_contiguous
+from models.base import BasePipeline, make_contiguous, randomize_parameters
 from utils.common import AUTOCAST_DTYPE, load_state_dict
 from utils.offloading import ModelOffloader
 from src.models.chroma.model import Chroma, chroma_params, modify_mask_to_attend_padding
@@ -138,11 +140,97 @@ class ChromaPipeline(BasePipeline):
         self.offloader_double = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
         self.offloader_single = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
 
-        dtype = self.model_config['dtype']
-        self.diffusers_pipeline = diffusers.FluxPipeline.from_pretrained(self.model_config['diffusers_path'], torch_dtype=dtype, transformer=None)
+        # The VAE and T5 (with its tokenizer) load lazily from diffusers_path, on first access of self.vae /
+        # self.text_encoder_2: cache_dataset.py builds this object only for its dataset spec, and pickles it into one
+        # process per GPU. Training from cache never loads them. Chroma doesn't use the Flux pipeline's CLIP.
+        self.diffusers_pipeline = diffusers.FluxPipeline(
+            scheduler=None, vae=None, text_encoder=None, tokenizer=None, text_encoder_2=None, tokenizer_2=None,
+            transformer=None,
+        )
 
     def __getattr__(self, name):
+        # Only for attributes this object lacks. Not dunders, and not before __init__ / unpickling has set
+        # diffusers_pipeline (pickle looks up __setstate__ on an empty instance).
+        if name.startswith('__') or 'diffusers_pipeline' not in self.__dict__:
+            raise AttributeError(name)
         return getattr(self.diffusers_pipeline, name)
+
+    def __getstate__(self):
+        # Only pickled for the caching processes, which never train: leave out the offloaders (hold queues).
+        state = super().__getstate__()
+        state.pop('offloader_double', None)
+        state.pop('offloader_single', None)
+        return state
+
+    @property
+    def vae(self):
+        if self.diffusers_pipeline.vae is None:
+            vae = diffusers.AutoencoderKL.from_pretrained(
+                self.model_config['diffusers_path'], subfolder='vae', torch_dtype=self.model_config['dtype'])
+            self.diffusers_pipeline.register_modules(vae=vae.requires_grad_(False))
+        return self.diffusers_pipeline.vae
+
+    @property
+    def text_encoder_2(self):
+        if self.diffusers_pipeline.text_encoder_2 is None:
+            path = self.model_config['diffusers_path']
+            text_encoder = transformers.T5EncoderModel.from_pretrained(
+                path, subfolder='text_encoder_2', torch_dtype=self.model_config['dtype'])
+            tokenizer = transformers.T5TokenizerFast.from_pretrained(path, subfolder='tokenizer_2')
+            self.diffusers_pipeline.register_modules(text_encoder_2=text_encoder.requires_grad_(False), tokenizer_2=tokenizer)
+        return self.diffusers_pipeline.text_encoder_2
+
+    def free_vae_and_te(self):
+        self.diffusers_pipeline.register_modules(vae=None, text_encoder_2=None)
+
+    # Randomly initialized components for tests, in place of loading weight files. Weights come from torch's global
+    # RNG.
+
+    def init_random_diffusion_model(self, **overrides):
+        """overrides change ChromaParams (the defaults are the real sizes); sum(axes_dim) = hidden_size / num_heads,
+        context_in_dim = T5's d_model. At most 19 double and 38 single blocks: the modulation layout is fixed
+        (distribute_modulations)."""
+        params = dataclasses.replace(chroma_params, **overrides)
+        assert params.depth <= 19 and params.depth_single_blocks <= 38
+        transformer = Chroma(params)
+        randomize_parameters(transformer)
+        self.diffusers_pipeline.transformer = transformer.to(self.model_config['dtype'])
+        self._setup_transformer()
+
+    def init_random_vae(self, **overrides):
+        """overrides change the Flux VAE's config (configs/flux_vae), e.g. block_out_channels."""
+        config = {**diffusers.AutoencoderKL.load_config('configs/flux_vae'), **overrides}
+        vae = diffusers.AutoencoderKL.from_config(config).to(self.model_config['dtype'])
+        self.diffusers_pipeline.register_modules(vae=vae.eval().requires_grad_(False))
+
+    def init_random_text_encoder(self, **config):
+        """T5 from a T5Config; the tokenizer is the T5 tokenizer ComfyUI bundles (Flux's)."""
+        text_encoder = transformers.T5EncoderModel(transformers.T5Config(**config)).to(self.model_config['dtype'])
+        tokenizer = transformers.T5TokenizerFast.from_pretrained('submodules/ComfyUI/comfy/text_encoders/t5_tokenizer')
+        self.diffusers_pipeline.register_modules(text_encoder_2=text_encoder.eval().requires_grad_(False), tokenizer_2=tokenizer)
+
+    # dataset_v2.
+
+    def get_dataset_spec(self):
+        return self.default_dataset_spec()
+
+    def num_text_encoders(self):
+        return 1
+
+    def cache_fingerprint_options(self, component):
+        return {'weights': self.model_config['diffusers_path']}
+
+    def _spec_load_vae(self, device):
+        self.vae.to(device)
+
+    def _spec_unload_vae(self):
+        self.diffusers_pipeline.register_modules(vae=None)
+
+    def _spec_load_text_encoder(self, i, device):
+        self.text_encoder_2.to(device)
+
+    def _spec_unload_text_encoder(self, i):
+        self.diffusers_pipeline.register_modules(text_encoder_2=None)
 
     def load_diffusion_model(self):
         dtype = self.model_config['dtype']
@@ -161,7 +249,9 @@ class ChromaPipeline(BasePipeline):
         for name, p in transformer.named_parameters():
             if not any(x in name for x in KEEP_IN_HIGH_PRECISION):
                 p.data = p.data.to(transformer_dtype)
+        self._setup_transformer()
 
+    def _setup_transformer(self):
         self.transformer.train()
         for name, p in self.transformer.named_parameters():
             p.original_name = name
@@ -220,6 +310,7 @@ class ChromaPipeline(BasePipeline):
         return fn
 
     def prepare_inputs(self, inputs, timestep_quantile=None):
+        self.check_same_size_latents(inputs)
         latents = inputs['latents'].float()
         t5_embed = inputs['t5_embed']
         t5_attention_mask = inputs['t5_attention_mask']
@@ -282,7 +373,8 @@ class ChromaPipeline(BasePipeline):
             layers.append(TransformerWrapper(block, i, self.offloader_double))
         layers.append(concatenate_hidden_states)
         for i, block in enumerate(transformer.single_blocks):
-            layers.append(SingleTransformerWrapper(block, i, self.offloader_single))
+            is_last = i == len(transformer.single_blocks) - 1
+            layers.append(SingleTransformerWrapper(block, i, self.offloader_single, is_last=is_last))
         layers.append(FinalLayer(transformer))
         return layers
 
@@ -396,14 +488,11 @@ class InitialLayer(nn.Module):
                     torch.ones([img.shape[0], img.shape[1]], device=txt_mask.device),
                 ],
                 dim=1,
-            )
-            txt_img_mask = txt_img_mask.float().T @ txt_img_mask.float()
-            txt_img_mask = (
-                txt_img_mask[None, None, ...]
-                .repeat(txt.shape[0], self.num_heads, 1, 1)
-                .int()
-                .bool()
-            )
+            ).bool()
+            # Per sample, (B, 1, L, L), broadcast over heads. The original training code's
+            # `mask.float().T @ mask.float()` on the (B, L) mask gave one (L, L) mask for the whole batch: the union,
+            # so with more than one sample, a short caption attended to positions that are text in another sample.
+            txt_img_mask = txt_img_mask[:, None, :, None] & txt_img_mask[:, None, None, :]
 
         return make_contiguous(img, txt, pe, mod_vectors, txt_img_mask)
 
@@ -456,19 +545,23 @@ class TransformerWrapper(nn.Module):
 def concatenate_hidden_states(inputs):
     img, txt, pe, mod_vectors, txt_img_mask = inputs
     img = torch.cat((txt, img), 1)
-    return img, txt, pe, mod_vectors, txt_img_mask
+    # From here on only the text length is needed. With pipeline parallelism, a float tensor that later layers only
+    # pass along gets no gradient, which crashes DeepSpeed.
+    txt_len = torch.tensor(txt.shape[1], device=img.device)
+    return make_contiguous(img, txt_len, pe, mod_vectors, txt_img_mask)
 
 
 class SingleTransformerWrapper(nn.Module):
-    def __init__(self, block, idx, offloader):
+    def __init__(self, block, idx, offloader, is_last=False):
         super().__init__()
         self.block = block
         self.idx = idx
         self.offloader = offloader
+        self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        img, txt, pe, mod_vectors, txt_img_mask = inputs
+        img, txt_len, pe, mod_vectors, txt_img_mask = inputs
 
         self.offloader.wait_for_block(self.idx)
 
@@ -477,7 +570,10 @@ class SingleTransformerWrapper(nn.Module):
 
         self.offloader.submit_move_blocks_forward(self.idx)
 
-        return make_contiguous(img, txt, pe, mod_vectors, txt_img_mask)
+        if self.is_last:
+            # Only what FinalLayer uses (it ignores pe, which would get no gradient).
+            return make_contiguous(img, txt_len, mod_vectors)
+        return make_contiguous(img, txt_len, pe, mod_vectors, txt_img_mask)
 
     @torch.compiler.disable
     def _get_mods(self, mod_vectors):
@@ -501,8 +597,8 @@ class FinalLayer(nn.Module):
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        img, txt, pe, mod_vectors, txt_img_mask = inputs
-        img = img[:, txt.shape[1] :, ...]
+        img, txt_len, mod_vectors = inputs
+        img = img[:, txt_len.item() :, ...]
         final_mod_spec = modulation_distribute_dict["final_layer.adaLN_modulation.1"]
         final_mod = [mod_vectors[:, s, :] for s in final_mod_spec]
         img = self.final_layer(

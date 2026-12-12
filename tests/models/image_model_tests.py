@@ -326,7 +326,8 @@ class ImageModelTests:
         for _ in range(2):
             micro_batch = next(loader)
             (latents, *_), (_, mask) = micro_batch
-            assert latents.shape[:2] == (1, self.latent_channels) and torch.isfinite(latents).all()
+            # The first model input; some models pack latents into patches, so only the batch size is known.
+            assert latents.shape[0] == 1 and torch.isfinite(latents).all()
             # The step is collated before it is split into micro-batches, so the image without a mask gets all ones.
             masked.append(bool((mask < 1).any()))
             loss = run_micro_batch(model, micro_batch)

@@ -1,0 +1,81 @@
+"""Chroma: the shared image model tests (image_model_tests.py), with tiny random models."""
+
+import pytest
+import torch
+
+from tests.models.training_step import run_forward
+
+if not torch.cuda.is_available():
+    pytest.skip('needs an NVIDIA GPU', allow_module_level=True)
+
+from models import chroma  # noqa: E402
+from tests.models.image_model_tests import NOT_LOADED, ImageModelTests  # noqa: E402
+from src.models.chroma.module.layers import Approximator  # noqa: E402  (on the path once models.chroma is imported)
+
+pytestmark = pytest.mark.gpu
+
+TEXT_DIM = 64
+
+
+class TestChroma(ImageModelTests):
+    pipeline_class = chroma.ChromaPipeline
+    model_type = 'chroma'
+    latent_channels = 16
+    spatial_compression = 8
+    text_dim = TEXT_DIM
+    text_embeds_key, text_mask_key = 't5_embed', 't5_attention_mask'
+    text_seq_len = 512   # the text encoder pads every caption to 512 tokens
+    # Its tiny random model has large activations (outputs ~7): bfloat16 rounding with a different text length gives
+    # differences up to ~0.06; the extra padding token ~1, a batch-wide mask ~3.
+    padding_atol = 0.2
+    APPROXIMATOR = dict(approximator_in_dim=64, approximator_hidden_size=64, approximator_depth=2)
+
+    @property
+    def unused_params(self):
+        # Computed under no_grad on purpose (as in the original Chroma training code), so full fine-tuning never
+        # trains it.
+        a = self.APPROXIMATOR
+        approximator = Approximator(a['approximator_in_dim'], 128, a['approximator_hidden_size'], a['approximator_depth'])
+        return {f'distilled_guidance_layer.{name}' for name, _ in approximator.named_parameters()}
+
+    def model_config(self):
+        return {'diffusers_path': NOT_LOADED, 'transformer_path': NOT_LOADED}
+
+    def init_random_diffusion_model(self, model):
+        # Head size hidden_size / num_heads = sum(axes_dim).
+        model.init_random_diffusion_model(context_in_dim=TEXT_DIM, hidden_size=128, num_heads=2, depth=2,
+                                          depth_single_blocks=2, axes_dim=[16, 24, 24], **self.APPROXIMATOR)
+
+    def init_random_encoders(self, model):
+        model.init_random_vae(block_out_channels=[32, 32, 32, 32])
+        model.init_random_text_encoder(d_model=TEXT_DIM, d_ff=128, d_kv=32, num_heads=2, num_layers=2,
+                                       feed_forward_proj='gated-gelu')
+
+    def encoders_loaded(self, model):
+        return model.diffusers_pipeline.vae is not None or model.diffusers_pipeline.text_encoder_2 is not None
+
+    def encoder_modules(self, model):
+        return [model.vae, model.text_encoder_2]
+
+    # Kept on purpose (decided 2026-12-12, DATASET_V2_MIGRATION.md): the DiT attends to one padding token after the
+    # caption, as Chroma's training code and Diffusers do. ComfyUI inference without padding lacks it.
+    @pytest.mark.xfail(strict=True, reason='Chroma attends to one padding token after the caption (as its training '
+                       'code does), which a caption without padding lacks')
+    def test_text_padding_is_invisible_to_diffusion_model(self):
+        super().test_text_padding_is_invisible_to_diffusion_model()
+
+    @torch.no_grad()
+    def test_text_padding_of_other_samples_is_invisible(self):
+        # Item 0's prediction must not depend on item 1's caption length (40 tokens, or its first 5). Both padded to
+        # 512, as cached.
+        torch.manual_seed(0)
+        model = self.make_model('lora')
+        long = self.make_batch(with_mask=False, lengths=(5, 40))
+        short_mask = long[self.text_mask_key].clone()
+        short_mask[1, 5:] = 0
+        short = {**long, self.text_mask_key: short_mask}
+        outputs = []
+        for batch in (long, short):
+            torch.manual_seed(1)
+            outputs.append(run_forward(model, batch)[0][0].float())
+        torch.testing.assert_close(outputs[0], outputs[1], atol=self.padding_atol, rtol=2e-2)
