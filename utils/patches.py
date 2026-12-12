@@ -2,7 +2,6 @@ from typing import Optional
 from functools import reduce
 from operator import mul
 from utils.submodules import add_submodule_path
-add_submodule_path('HunyuanVideo')
 add_submodule_path('ComfyUI')
 
 import torch
@@ -10,7 +9,6 @@ from torch import nn, Tensor
 import torch._inductor.runtime.triton_heuristics
 import peft
 from peft.tuners._buffer_dict import BufferDict
-from transformers import CLIPTextModel, AutoModel
 import deepspeed
 from deepspeed.runtime.pipe.engine import PipelineEngine
 from deepspeed.runtime.pipe.schedule import (
@@ -26,8 +24,6 @@ except ModuleNotFoundError:
 from deepspeed.accelerator import get_accelerator
 
 from . import reduction
-import hyvideo.text_encoder
-from hyvideo.constants import PRECISION_TO_TYPE, TEXT_ENCODER_PATH
 
 from comfy.ldm.flux.layers import DoubleStreamBlock, SingleStreamBlock, apply_mod
 from comfy.ldm.flux.math import attention
@@ -69,47 +65,6 @@ def _move_adapter_to_device_of_base_layer(self, adapter_name: str, device: Optio
             adapter_layer[adapter_name] = adapter_layer[adapter_name].to(device, dtype=dtype)
         else:
             adapter_layer[adapter_name] = adapter_layer[adapter_name].to(device)
-
-
-def load_text_encoder(
-    text_encoder_type,
-    text_encoder_precision=None,
-    text_encoder_path=None,
-    logger=None,
-    device=None,
-):
-    if text_encoder_path is None:
-        text_encoder_path = TEXT_ENCODER_PATH[text_encoder_type]
-    if logger is not None:
-        logger.info(
-            f"Loading text encoder model ({text_encoder_type}) from: {text_encoder_path}"
-        )
-
-    torch_dtype = 'auto'
-    if text_encoder_precision is not None:
-        torch_dtype = PRECISION_TO_TYPE[text_encoder_precision]
-
-    if text_encoder_type == "clipL":
-        text_encoder = CLIPTextModel.from_pretrained(text_encoder_path, torch_dtype=torch_dtype)
-        text_encoder.final_layer_norm = text_encoder.text_model.final_layer_norm
-    elif text_encoder_type == "llm":
-        text_encoder = AutoModel.from_pretrained(
-            text_encoder_path, low_cpu_mem_usage=True, torch_dtype=torch_dtype
-        )
-        text_encoder.final_layer_norm = text_encoder.norm
-    else:
-        raise ValueError(f"Unsupported text encoder type: {text_encoder_type}")
-    # from_pretrained will ensure that the model is in eval mode.
-
-    text_encoder.requires_grad_(False)
-
-    if logger is not None:
-        logger.info(f"Text encoder to dtype: {text_encoder.dtype}")
-
-    if device is not None:
-        text_encoder = text_encoder.to(device)
-
-    return text_encoder, text_encoder_path
 
 
 def train_schedule_steps(self):
@@ -434,9 +389,6 @@ def apply_patches():
     # Prevent PEFT from downcasting LoRA weights to fp8 only for this script to upcast them again.
     # TODO: probably should send a PR to PEFT. Default behavior looks like a mistake to me.
     peft.tuners.tuners_utils.BaseTunerLayer._move_adapter_to_device_of_base_layer = _move_adapter_to_device_of_base_layer
-
-    # Use torch_dtype to avoid needlessly loading the text encoder in float32, only to cast it right after.
-    hyvideo.text_encoder.load_text_encoder = load_text_encoder
 
     # LoadMicroBatch before sending / receiving activations so we can avoid a deadlock and broadcast the target
     # from the first stage to the last stage. InferenceSchedule already has the commands in the right order

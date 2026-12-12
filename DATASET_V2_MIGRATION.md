@@ -399,7 +399,7 @@ base-class implementation in `models/base.py`:
 |---|---|---|
 | ComfyPipeline image models | `z_image`, `ernie_image`, `ideogram4`, `qwen_image21`, `moss_image`, `krea2` | Inherit VAE and TE fns from `ComfyPipeline`/`CommonPipeline`; one shared implementation should cover most. `krea2` overrides preprocessing and supports video. |
 | BasePipeline image models | `auraflow`, `chroma`, `sd3` (`lumina_2` moved to ComfyPipeline, `hunyuan_image` removed; both 2026-12-12) | Own VAE and TE fns, no special dataset features. |
-| Video models | `hunyuan_video`, `hunyuan_video_15`, `wan` (moved to ComfyPipeline, 2026-12-12) | `framerate`, `round_frames` (legacy `PreprocessMediaFile(round_frames=...)`), `video_clip_mode` (now per directory in the dataset config). `wan` has `cache_text_embeddings` (uncached TE). |
+| Video models | `hunyuan_video`, `hunyuan_video_15`, `wan` (`wan` and `hunyuan_video` moved to ComfyPipeline, 2026-12-12) | `framerate`, `round_frames` (legacy `PreprocessMediaFile(round_frames=...)`), `video_clip_mode` (now per directory in the dataset config). `wan` has `cache_text_embeddings` (uncached TE). |
 | Edit / reference-image models | `flux` (Kontext), `qwen_image` (edit), `flux2` | Legacy passes `control_file` to the TE fn and a control tensor to the VAE fn. Map to `LatentEncodeBatch.refs`, `TextEncoderSpec(uses_refs=True, ref_sizing=...)` (design §10 has a Qwen-Image-Edit example). |
 | Audio/video models | `ltx2`, `minimax_h3` | `audio_sample_rate`, `LatentEncodeBatch.audio`. `minimax_h3` also reads `model.uncond_dict`: switch to `TrainingDataset.get_uncond_record`. |
 | SDXL | `sdxl` | Trains its text encoders (`text_encoder_1_lr` etc.), so its TEs are `cached=False` when trained. Legacy `DatasetManager` keeps the SDXL VAE on CPU after caching because full fine-tune saving needs it (`utils/dataset.py:1209`); keep that behaviour. |
@@ -429,7 +429,7 @@ what they cover.
 | `hunyuan_image` | BasePipeline image | removed (2026-12-12, by the user: unused) |
 | `lumina_2` | ComfyPipeline image (was BasePipeline) | done |
 | `sd3` | BasePipeline image | done |
-| `hunyuan-video` | Video | not started |
+| `hunyuan-video` | Video (ComfyPipeline, was BasePipeline) | done |
 | `hunyuan_video_15` | Video | not started |
 | `wan` | Video (ComfyPipeline, was BasePipeline) | done |
 | `flux` | Edit / reference images | done |
@@ -714,8 +714,46 @@ Cosmos-Predict2 / Anima use and which stays Apache 2.0 (AGENTS.md).
 - **vs ComfyUI's forward** (throwaway check, tiny random models, t2v / i2v / flf2v / Wan 2.2 i2v): the first layer
   matches exactly; outputs differ by one bfloat16 step at most (0.03 on ~4, mean 0.004), because our layers run under
   autocast: ComfyUI's own forward under autocast differs from itself without by the same amount.
+- **`deepspeed train.py`** on tiny random models and videos (throwaway harness): t2v on 1 GPU and on 4 pipeline
+  stages (same loss), i2v on 2 stages and on 2 stages x 2 data parallel.
 - Not tested: real weight files, the 5B with its VAE (ComfyUI builds the Wan 2.2 VAE at full width, too big for the
-  tests; its diffusion model is tested), DeepSpeed pipeline parallelism (the stage boundary test passes).
+  tests; its diffusion model is tested).
+
+### HunyuanVideo (2026-12-12)
+
+Done, on the generic spec (`framerate` 24); `test_hunyuan_video.py`. HunyuanVideo 1.5 is a separate model type, not
+started.
+
+**Moved to ComfyPipeline, decided by the user** (kept for its historical value), to drop flash-attn (the original
+model code, `submodules/HunyuanVideo`, called flash-attn's varlen attention). The submodule, its text encoder patch
+in `utils/patches.py`, `loguru` (only it used it) and `tools/hunyuan_video_vae_test.py` are gone.
+- **Config break (old configs error):** `ckpt_path`, `transformer_path`, `vae_path`, `llm_path`, `clip_path` and
+  `transformer_dtype` raise an error naming the replacement: `diffusion_model`, `vae`,
+  `text_encoders = [{paths = [clip_l, llava_llama3], type = 'hunyuan_video'}]`, `diffusion_model_dtype`. Only the
+  t2v model; I2V / SkyReels I2V files error at load.
+- **Saving in ComfyUI's format (the user).** ComfyUI renames some of the original parameters (`img_attn_qkv` ->
+  `img_attn.qkv`, `mlp.fc1` -> `mlp.0`, `_mod.linear` -> `_mod.lin`, ...). LoRAs are now `diffusion_model.` + ComfyUI's
+  names (were `transformer.` + the original names); full fine-tuning, not supported before, saves a ComfyUI file
+  (checked: loads strictly into ComfyUI's model). LoRAs of earlier versions still load with `init_from_existing`:
+  `ComfyPipeline.convert_adapter_state_dict` (new hook) applies ComfyUI's own renaming
+  (`supported_models.HunyuanVideo.process_unet_state_dict`).
+- **Text as ComfyUI:** CLIP-L pooled plus LLaVA-LLaMA-3's third-to-last hidden state, with ComfyUI's prompt template
+  cropped off. Captions are encoded one at a time: ComfyUI finds the crop positions in the batch's first caption only.
+  Images now get the video template too (ComfyUI has only that one; the original code had an image template).
+  `models/base.py`'s patched `encode_token_weights` (one prompt per section) asserted there was no pooled output; it
+  now returns one per prompt.
+- **Text refiner mean:** ComfyUI's `TokenRefiner` averages over all text tokens, which is the caption's tokens when
+  it encodes one prompt unpadded. Training batches pad captions, so the layer averages over the caption's tokens only
+  (as the original model did with its mask). Without that, padding changed the output by ~0.26.
+- **Guidance:** `guidance` (default 1.0, as before) goes to the guidance embedder on ComfyUI's scale (ComfyUI's default
+  is 6.0); the original code's `guidance * 1000` was the same value on the original's scale.
+- **vs ComfyUI's forward** (throwaway check, tiny random model, 3 latent frames): one bfloat16 step at most (0.03 on
+  ~4.8, mean 0.006), as Wan, autocast. The same with ComfyUI's own (unpatched) `DoubleStreamBlock` /
+  `SingleStreamBlock` forwards, which `utils/patches.py` replaces for Chroma (in-place additions break autograd).
+- **`deepspeed train.py`** on tiny random models, videos and one image (throwaway harness): LoRA on 1 GPU and on 4
+  pipeline stages (same loss), full fine-tuning on 2 stages x 2 data parallel.
+- Not tested: real weight files. The tests' VAE is full width (ComfyUI builds the HunyuanVideo VAE at its real size),
+  built once per module.
 
 ## Phase 3: remove the legacy path
 

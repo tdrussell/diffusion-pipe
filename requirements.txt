@@ -16,7 +16,6 @@ imageio[ffmpeg]
 av
 einops
 accelerate
-loguru
 easydict
 ftfy
 pytorch-optimizer

@@ -27,16 +27,18 @@ steps after the resume. Logging only; training is unaffected. They could go into
 
 ## Audit utils/patches.py: which patches are still needed
 
-`apply_patches()` (called at the start of `train.py`) patches PEFT, HunyuanVideo, DeepSpeed, torch inductor and
+`apply_patches()` (called at the start of `train.py`) patches PEFT, DeepSpeed, torch inductor and
 Chroma's training code. For each, check whether the library versions we use now still need it, and drop or upstream
 what doesn't. Known so far:
 - DeepSpeed `PipelineEngine._allocate_or_extend_buffers` (recv buffers ignoring dtype): still needed. Without it,
   pipeline parallelism with 3+ stages hangs before the first step (checked on Z-Image, 2026-12-12).
 - Others to check: PEFT `_move_adapter_to_device_of_base_layer` (its comment suggests a PEFT PR),
-  `hyvideo.text_encoder.load_text_encoder`, DeepSpeed `TrainSchedule.steps`, `DeepSpeedEngine._broadcast_model` and
+  DeepSpeed `TrainSchedule.steps`, `DeepSpeedEngine._broadcast_model` and
   `clip_fp32_gradients`, the `multiprocess` reductions (legacy dataset code only: goes with it in
   `DATASET_V2_MIGRATION.md` phase 3), inductor `copy_args_to_cpu_if_needed`, and the Chroma
-  `DoubleStreamBlock` / `SingleStreamBlock` forwards.
+  `DoubleStreamBlock` / `SingleStreamBlock` forwards (older copies of ComfyUI's, without in-place additions; they
+  replace ComfyUI's for every model on its flux layers, HunyuanVideo and 1.5 included: for HunyuanVideo the output is
+  the same, checked 2026-12-12).
 
 ## Audit monkeypatching across the codebase
 
@@ -72,4 +74,6 @@ module with submodules doesn't protect their weights. Found 2026-12-12 with Wan 
 code (substring of the full name) kept them in bfloat16. Every ComfyPipeline model's list is affected the same way
 (e.g. HunyuanVideo 1.5's `txt_in`, Krea 2's `txtfusion`). Fixing it (match the full name) changes which weights stay
 high precision for every ComfyPipeline model under `diffusion_model_dtype`, so more VRAM for some (HunyuanVideo
-1.5's `txt_in` is a whole refiner): decide per model whether the lists are what was meant.
+1.5's `txt_in` is a whole refiner): decide per model whether the lists are what was meant. HunyuanVideo (on
+ComfyPipeline since 2026-12-12) is affected too: its earlier code kept `time_in`, `vector_in`, `guidance_in`, `txt_in`
+and `img_in` in bfloat16 by substring of the full name.

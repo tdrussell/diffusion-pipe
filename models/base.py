@@ -607,12 +607,9 @@ def encode_token_weights(self, token_weight_pairs):
     o = self.encode(to_encode)
     out, pooled = o[:2]
 
-    # if pooled is not None:
-    #     first_pooled = pooled[0:1].to(model_management.intermediate_device())
-    # else:
-    #     first_pooled = pooled
-    assert pooled is None
-    first_pooled = None
+    # ComfyUI returns the first section's pooled output. Here each section is a prompt: one pooled output per prompt.
+    # (For a single prompt longer than one CLIP section, the first is ComfyUI's.)
+    first_pooled = None if pooled is None else pooled[:sections].to(model_management.intermediate_device())
 
     output = []
     for k in range(0, sections):
@@ -986,7 +983,7 @@ class ComfyPipeline(CommonPipeline):
             raise RuntimeError(f'No safetensors file found in {adapter_path}')
         if len(safetensors_files) > 1:
             raise RuntimeError(f'Multiple safetensors files found in {adapter_path}')
-        adapter_state_dict = safetensors.torch.load_file(safetensors_files[0])
+        adapter_state_dict = self.convert_adapter_state_dict(safetensors.torch.load_file(safetensors_files[0]))
         modified_state_dict = {}
         model_parameters = set(name for name, p in self.diffusion_model.named_parameters())
         for k, v in adapter_state_dict.items():
@@ -998,6 +995,10 @@ class ComfyPipeline(CommonPipeline):
                 raise RuntimeError(f'modified_state_dict key {k} is not in the model parameters')
             modified_state_dict[k] = v
         self.diffusion_model.load_state_dict(modified_state_dict, strict=False)
+
+    def convert_adapter_state_dict(self, state_dict):
+        """Hook for models whose earlier versions saved LoRAs in another format."""
+        return state_dict
 
     def load_and_fuse_adapter(self, path):
         raise NotImplementedError()

@@ -4,7 +4,7 @@
 |----------------|------|----------------|------------------|
 |SDXL            |✅    |✅              |❌                |
 |Flux            |✅    |✅              |✅                |
-|HunyuanVideo    |✅    |❌              |✅                |
+|HunyuanVideo    |✅    |✅              |✅                |
 |Lumina Image 2.0|✅    |✅              |✅                |
 |Wan2.1          |✅    |✅              |✅                |
 |Chroma          |✅    |✅              |✅                |
@@ -75,21 +75,25 @@ Flux LoRAs are saved in Diffusers format.
 ```
 [model]
 type = 'hunyuan-video'
-# Can load Hunyuan Video entirely from the ckpt path set up for the official inference scripts.
-#ckpt_path = '/home/anon/HunyuanVideo/ckpts'
-# Or you can load it by pointing to all the ComfyUI files.
-transformer_path = '/data2/imagegen_models/hunyuan_video_comfyui/hunyuan_video_720_cfgdistill_fp8_e4m3fn.safetensors'
-vae_path = '/data2/imagegen_models/hunyuan_video_comfyui/hunyuan_video_vae_bf16.safetensors'
-llm_path = '/data2/imagegen_models/hunyuan_video_comfyui/llava-llama-3-8b-text-encoder-tokenizer'
-clip_path = '/data2/imagegen_models/hunyuan_video_comfyui/clip-vit-large-patch14'
-# Base dtype used for all models.
+diffusion_model = '/data2/imagegen_models/comfyui-models/hunyuan_video_t2v_720p_bf16.safetensors'
+vae = '/data2/imagegen_models/comfyui-models/hunyuan_video_vae_bf16.safetensors'
+text_encoders = [
+    {paths = [
+        '/data2/imagegen_models/comfyui-models/clip_l.safetensors',
+        '/data2/imagegen_models/comfyui-models/llava_llama3_fp16.safetensors',
+    ], type = 'hunyuan_video'},
+]
 dtype = 'bfloat16'
-# Hunyuan Video supports fp8 for the transformer when training LoRA.
-transformer_dtype = 'float8'
-# How to sample timesteps to train on. Can be logit_normal or uniform.
+# You can use fp8 for the diffusion model when training LoRA.
+diffusion_model_dtype = 'float8'
 timestep_sample_method = 'logit_normal'
+# The embedded guidance strength the model is trained with (default 1.0). ComfyUI's default is 6.0.
+#guidance = 1.0
 ```
-HunyuanVideo LoRAs are saved in a Diffusers-style format. The keys are named according to the original model, and prefixed with "transformer.". This format will directly work with ComfyUI.
+
+All model files are the [ComfyUI versions](https://huggingface.co/Comfy-Org/HunyuanVideo_repackaged): HunyuanVideo runs on ComfyUI's model code, and doesn't need flash-attn or the original checkpoint folder. Only the text-to-video model is supported. Earlier versions loaded the original model's files; their `ckpt_path`, `transformer_path`, `vae_path`, `llm_path`, `clip_path` and `transformer_dtype` keys are gone (the error message names the replacement). Captions are encoded with ComfyUI's prompt template, for images as for videos.
+
+HunyuanVideo LoRAs are saved in ComfyUI format. LoRAs saved by earlier versions (original parameter names, prefixed with "transformer.") still load with `init_from_existing`. Full fine-tuning saves the diffusion model as a ComfyUI file.
 
 ## Lumina Image 2.0
 ```

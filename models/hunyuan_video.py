@@ -1,421 +1,143 @@
-from pathlib import Path
-import argparse
-import json
-import os.path
-from utils.submodules import add_submodule_path
-add_submodule_path('HunyuanVideo')
+"""HunyuanVideo (the original, text-to-video) on ComfyUI's model code: diffusion model, VAE and text encoders
+(LLaVA-LLaMA-3 and CLIP-L) are the ComfyUI ones, loaded from ComfyUI's single-file weights. HunyuanVideo 1.5 is
+models/hunyuan_video_15.py; ComfyUI runs both with the same model class."""
 
-import safetensors
+import re
+
+from utils.submodules import add_submodule_path
+add_submodule_path('ComfyUI')
+
 import torch
 from torch import nn
 import torch.nn.functional as F
-from accelerate import init_empty_weights
-from accelerate.utils import set_module_tensor_to_device
-from loguru import logger
 
-from models.base import BasePipeline, PreprocessMediaFile, make_contiguous
-from utils.common import AUTOCAST_DTYPE, load_safetensors
+from models.base import ComfyPipeline, PreprocessMediaFile, make_contiguous, randomize_parameters
+from utils.common import AUTOCAST_DTYPE
 from utils.offloading import ModelOffloader
-from hyvideo.config import add_network_args, add_extra_models_args, add_denoise_schedule_args, add_inference_args, sanity_check_args
-from hyvideo.modules import load_model
-from hyvideo.vae import load_vae
-from hyvideo.constants import PRECISION_TO_TYPE, PROMPT_TEMPLATE
-from hyvideo.text_encoder import TextEncoder
-from hyvideo.modules.attenion import get_cu_seqlens
-from hyvideo.modules.posemb_layers import get_nd_rotary_pos_embed
-from hyvideo.diffusion.schedulers import FlowMatchDiscreteScheduler
-from hyvideo.diffusion.pipelines import HunyuanVideoPipeline as OriginalHunyuanVideoPipeline
-from hyvideo.vae.autoencoder_kl_causal_3d import AutoencoderKLCausal3D
+import comfy.latent_formats
+import comfy.supported_models
+import comfy.text_encoders.hunyuan_video
+from comfy.ldm.flux.layers import timestep_embedding
 
 
-# In diffusion-pipe, we already converted the dtype to an object. But Hunyuan scripts want the string version in a lot of places.
-TYPE_TO_PRECISION = {v: k for k, v in PRECISION_TO_TYPE.items()}
+# Config keys of the earlier HunyuanVideo code (the original repository's code, as a submodule).
+REMOVED_CONFIG_KEYS = {
+    'ckpt_path': 'diffusion_model, vae and text_encoders (ComfyUI files)',
+    'transformer_path': 'diffusion_model (a ComfyUI file)',
+    'vae_path': 'vae',
+    'llm_path': "text_encoders = [{paths = ['<clip_l file>', '<llava_llama3 file>'], type = 'hunyuan_video'}]",
+    'clip_path': "text_encoders = [{paths = ['<clip_l file>', '<llava_llama3 file>'], type = 'hunyuan_video'}]",
+    'transformer_dtype': 'diffusion_model_dtype',
+}
 
 
-def get_rotary_pos_embed(transformer, video_length, height, width):
-    target_ndim = 3
-    ndim = 5 - 2
-    rope_theta = 256
-    patch_size = transformer.patch_size
-    rope_dim_list = transformer.rope_dim_list
-    hidden_size = transformer.hidden_size
-    heads_num = transformer.heads_num
-    head_dim = hidden_size // heads_num
-
-    # 884
-    latents_size = [(video_length - 1) // 4 + 1, height // 8, width // 8]
-
-    if isinstance(patch_size, int):
-        assert all(s % patch_size == 0 for s in latents_size), (
-            f"Latent size(last {ndim} dimensions) should be divisible by patch size({patch_size}), "
-            f"but got {latents_size}."
-        )
-        rope_sizes = [s // patch_size for s in latents_size]
-    elif isinstance(patch_size, list):
-        assert all(
-            s % patch_size[idx] == 0
-            for idx, s in enumerate(latents_size)
-        ), (
-            f"Latent size(last {ndim} dimensions) should be divisible by patch size({patch_size}), "
-            f"but got {latents_size}."
-        )
-        rope_sizes = [
-            s // patch_size[idx] for idx, s in enumerate(latents_size)
-        ]
-
-    if len(rope_sizes) != target_ndim:
-        rope_sizes = [1] * (target_ndim - len(rope_sizes)) + rope_sizes  # time axis
-
-    if rope_dim_list is None:
-        rope_dim_list = [head_dim // target_ndim for _ in range(target_ndim)]
-    assert (
-        sum(rope_dim_list) == head_dim
-    ), "sum(rope_dim_list) should equal to head_dim of attention layer"
-    freqs_cos, freqs_sin = get_nd_rotary_pos_embed(
-        rope_dim_list,
-        rope_sizes,
-        theta=rope_theta,
-        use_real=True,
-        theta_rescale_factor=1,
-    )
-    return freqs_cos, freqs_sin
+def convert_original_adapter_keys(state_dict):
+    """LoRA keys of the original model's parameter names (with a transformer. prefix, as earlier versions saved
+    them) -> ComfyUI's names, with ComfyUI's own renaming. Keys already in ComfyUI's names are unchanged."""
+    state_dict = {re.sub(r'^transformer\.', '', k): v for k, v in state_dict.items()}
+    return comfy.supported_models.HunyuanVideo.process_unet_state_dict(None, state_dict)
 
 
-def load_state_dict(args, pretrained_model_path):
-    load_key = args.load_key
-    dit_weight = Path(args.dit_weight)
-
-    if dit_weight is None:
-        model_dir = pretrained_model_path / f"t2v_{args.model_resolution}"
-        files = list(model_dir.glob("*.pt"))
-        if len(files) == 0:
-            raise ValueError(f"No model weights found in {model_dir}")
-        if str(files[0]).startswith("pytorch_model_"):
-            model_path = dit_weight / f"pytorch_model_{load_key}.pt"
-            bare_model = True
-        elif any(str(f).endswith("_model_states.pt") for f in files):
-            files = [f for f in files if str(f).endswith("_model_states.pt")]
-            model_path = files[0]
-            if len(files) > 1:
-                logger.warning(
-                    f"Multiple model weights found in {dit_weight}, using {model_path}"
-                )
-            bare_model = False
-        else:
-            raise ValueError(
-                f"Invalid model path: {dit_weight} with unrecognized weight format: "
-                f"{list(map(str, files))}. When given a directory as --dit-weight, only "
-                f"`pytorch_model_*.pt`(provided by HunyuanDiT official) and "
-                f"`*_model_states.pt`(saved by deepspeed) can be parsed. If you want to load a "
-                f"specific weight file, please provide the full path to the file."
-            )
-    else:
-        if dit_weight.is_dir():
-            files = list(dit_weight.glob("*.pt"))
-            if len(files) == 0:
-                raise ValueError(f"No model weights found in {dit_weight}")
-            if str(files[0]).startswith("pytorch_model_"):
-                model_path = dit_weight / f"pytorch_model_{load_key}.pt"
-                bare_model = True
-            elif any(str(f).endswith("_model_states.pt") for f in files):
-                files = [f for f in files if str(f).endswith("_model_states.pt")]
-                model_path = files[0]
-                if len(files) > 1:
-                    logger.warning(
-                        f"Multiple model weights found in {dit_weight}, using {model_path}"
-                    )
-                bare_model = False
-            else:
-                raise ValueError(
-                    f"Invalid model path: {dit_weight} with unrecognized weight format: "
-                    f"{list(map(str, files))}. When given a directory as --dit-weight, only "
-                    f"`pytorch_model_*.pt`(provided by HunyuanDiT official) and "
-                    f"`*_model_states.pt`(saved by deepspeed) can be parsed. If you want to load a "
-                    f"specific weight file, please provide the full path to the file."
-                )
-        elif dit_weight.is_file():
-            model_path = dit_weight
-            bare_model = "unknown"
-        else:
-            raise ValueError(f"Invalid model path: {dit_weight}")
-
-    if not model_path.exists():
-        raise ValueError(f"model_path not exists: {model_path}")
-    logger.info(f"Loading torch model {model_path}...")
-    state_dict = torch.load(model_path, map_location=lambda storage, loc: storage, weights_only=True, mmap=True)
-
-    if bare_model == "unknown" and ("ema" in state_dict or "module" in state_dict):
-        bare_model = False
-    if bare_model is False:
-        if load_key in state_dict:
-            state_dict = state_dict[load_key]
-        else:
-            raise KeyError(
-                f"Missing key: `{load_key}` in the checkpoint: {model_path}. The keys in the checkpoint "
-                f"are: {list(state_dict.keys())}."
-            )
-
-    return state_dict
-
-
-def _convert_state_dict_keys(model_state_dict, loaded_state_dict):
-    if next(iter(loaded_state_dict.keys())).startswith('model.model.'):
-        # ComfyUI state_dict format.
-        # Construct the key mapping the same way ComfyUI does, then invert it at the very end.
-        sd = {}
-        for k in list(model_state_dict.keys()):
-            key_out = k
-            key_out = key_out.replace("txt_in.t_embedder.mlp.0.", "txt_in.t_embedder.in_layer.").replace("txt_in.t_embedder.mlp.2.", "txt_in.t_embedder.out_layer.")
-            key_out = key_out.replace("txt_in.c_embedder.linear_1.", "txt_in.c_embedder.in_layer.").replace("txt_in.c_embedder.linear_2.", "txt_in.c_embedder.out_layer.")
-            key_out = key_out.replace("_mod.linear.", "_mod.lin.").replace("_attn_qkv.", "_attn.qkv.")
-            key_out = key_out.replace("mlp.fc1.", "mlp.0.").replace("mlp.fc2.", "mlp.2.")
-            key_out = key_out.replace("_attn_q_norm.weight", "_attn.norm.query_norm.scale").replace("_attn_k_norm.weight", "_attn.norm.key_norm.scale")
-            key_out = key_out.replace(".q_norm.weight", ".norm.query_norm.scale").replace(".k_norm.weight", ".norm.key_norm.scale")
-            key_out = key_out.replace("_attn_proj.", "_attn.proj.")
-            key_out = key_out.replace(".modulation.linear.", ".modulation.lin.")
-            key_out = key_out.replace("_in.mlp.2.", "_in.out_layer.").replace("_in.mlp.0.", "_in.in_layer.")
-            key_out = 'model.model.' + key_out
-            sd[k] = loaded_state_dict[key_out]
-        return sd
-    else:
-        return loaded_state_dict
-
-
-def vae_encode(tensor, vae):
-    # tensor values already in range [-1, 1] here
-    latents = vae.encode(tensor).latent_dist.sample()
-    return latents * vae.config.scaling_factor
-
-
-class HunyuanVideoPipeline(BasePipeline):
+class HunyuanVideoPipeline(ComfyPipeline):
     name = 'hunyuan-video'
     framerate = 24
     checkpointable_layers = ['DoubleBlock', 'SingleBlock']
-    adapter_target_modules = ['MMDoubleStreamBlock', 'MMSingleStreamBlock']
+    adapter_target_modules = ['DoubleStreamBlock', 'SingleStreamBlock']
+    keep_in_high_precision = ['img_in', 'time_in', 'vector_in', 'guidance_in', 'txt_in']
+    is_video_vae = True
 
     def __init__(self, config):
-        self.config = config
-        self.model_config = self.config['model']
+        for key, replacement in REMOVED_CONFIG_KEYS.items():
+            if key in config['model']:
+                raise ValueError(
+                    f'HunyuanVideo: the {key} config key was removed. HunyuanVideo now loads the ComfyUI model files; '
+                    f'use {replacement}. See docs/supported_models.md.'
+                )
+        super().__init__(config)
+        self.latent_format = comfy.latent_formats.HunyuanVideo()
         self.offloader_double = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
         self.offloader_single = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
 
-        dtype = self.model_config['dtype']
-
-        parser = argparse.ArgumentParser()
-        parser = add_network_args(parser)
-        parser = add_extra_models_args(parser)
-        parser = add_denoise_schedule_args(parser)
-        parser = add_inference_args(parser)
-        args = parser.parse_args([])
-        if 'ckpt_path' in self.model_config:
-            args.model_base = self.model_config['ckpt_path']
-            args.dit_weight = os.path.join(args.model_base, 'hunyuan-video-t2v-720p/transformers/mp_rank_00_model_states.pt')
-        self.args = sanity_check_args(args)
-
-        if self.args.prompt_template_video is not None:
-            crop_start = PROMPT_TEMPLATE[self.args.prompt_template_video].get(
-                "crop_start", 0
-            )
-            self.max_text_length_video = self.args.text_len + crop_start
-        if self.args.prompt_template is not None:
-            crop_start = PROMPT_TEMPLATE[self.args.prompt_template].get("crop_start", 0)
-            self.max_text_length_image = self.args.text_len + crop_start
-
-        if vae_path := self.model_config.get('vae_path', None):
-            with open('configs/hy_vae_config.json') as f:
-                vae_config = json.load(f)
-            vae_sd = load_safetensors(vae_path)
-            vae = AutoencoderKLCausal3D.from_config(vae_config)
-            vae.load_state_dict(vae_sd)
-            del vae_sd
-            vae.requires_grad_(False)
-            vae.eval()
-            vae.to(dtype=dtype)
-        else:
-            vae, _, _, _ = load_vae(
-                self.args.vae,
-                TYPE_TO_PRECISION[dtype],
-                vae_path=os.path.join(self.args.model_base, 'hunyuan-video-t2v-720p/vae'),
-                logger=logger,
-                device='cpu',
-            )
-        # Enabled by default in inference scripts, so we should probably train with it.
-        vae.enable_tiling()
-
-        # Text encoder
-        prompt_template = (
-            PROMPT_TEMPLATE[self.args.prompt_template]
-            if self.args.prompt_template is not None
-            else None
-        )
-
-        prompt_template_video = (
-            PROMPT_TEMPLATE[self.args.prompt_template_video]
-            if self.args.prompt_template_video is not None
-            else None
-        )
-
-        llm_path = self.model_config.get('llm_path', os.path.join(self.args.model_base, 'text_encoder'))
-        text_encoder = TextEncoder(
-            text_encoder_type=self.args.text_encoder,
-            max_length=self.max_text_length_video,
-            text_encoder_path=llm_path,
-            text_encoder_precision=TYPE_TO_PRECISION[dtype],
-            tokenizer_type=self.args.tokenizer,
-            prompt_template=prompt_template,
-            prompt_template_video=prompt_template_video,
-            hidden_state_skip_layer=self.args.hidden_state_skip_layer,
-            apply_final_norm=self.args.apply_final_norm,
-            reproduce=self.args.reproduce,
-            logger=logger,
-            device='cpu',
-        )
-
-        clip_path = self.model_config.get('clip_path', os.path.join(self.args.model_base, 'text_encoder_2'))
-        text_encoder_2 = TextEncoder(
-            text_encoder_type=self.args.text_encoder_2,
-            max_length=self.args.text_len_2,
-            text_encoder_path=clip_path,
-            text_encoder_precision=TYPE_TO_PRECISION[dtype],
-            tokenizer_type=self.args.tokenizer_2,
-            reproduce=self.args.reproduce,
-            logger=logger,
-            device='cpu',
-        )
-
-        scheduler = FlowMatchDiscreteScheduler(
-            shift=7.0,
-            reverse=True,
-            solver="euler",
-        )
-
-        self.diffusers_pipeline = OriginalHunyuanVideoPipeline(
-            transformer=None,
-            vae=vae,
-            text_encoder=text_encoder,
-            text_encoder_2=text_encoder_2,
-            scheduler=scheduler,
-            args=args,
-        )
-
-    # delay loading transformer to save RAM
-    def load_diffusion_model(self):
-        transformer_dtype = self.model_config.get('transformer_dtype', self.model_config['dtype'])
-        # Device needs to be cuda here or we get an error. We initialize the model with empty weights so it doesn't matter, and
-        # then directly load the weights onto CPU right after.
-        factor_kwargs = {"device": 'cuda', "dtype": transformer_dtype}
-        in_channels = self.args.latent_channels
-        out_channels = self.args.latent_channels
-        with init_empty_weights():
-            transformer = load_model(
-                self.args,
-                in_channels=in_channels,
-                out_channels=out_channels,
-                factor_kwargs=factor_kwargs,
-            )
-        if transformer_path := self.model_config.get('transformer_path', None):
-            state_dict = load_safetensors(transformer_path)
-            state_dict = _convert_state_dict_keys(transformer.state_dict(), state_dict)
-        else:
-            state_dict = load_state_dict(self.args, self.args.model_base)
-        params_to_keep = {"norm", "bias", "time_in", "vector_in", "guidance_in", "txt_in", "img_in"}
-        base_dtype = self.model_config['dtype']
-        for name, param in transformer.named_parameters():
-            dtype_to_use = base_dtype if any(keyword in name for keyword in params_to_keep) else transformer_dtype
-            set_module_tensor_to_device(transformer, name, device='cpu', dtype=dtype_to_use, value=state_dict[name])
-
-        self.diffusers_pipeline.transformer = transformer
-        self.transformer.train()
-        # We'll need the original parameter name for saving, and the name changes once we wrap modules for pipeline parallelism,
-        # so store it in an attribute here. Same thing below if we're training a lora and creating lora weights.
-        for name, p in self.transformer.named_parameters():
-            p.original_name = name
-
-    def __getattr__(self, name):
-        return getattr(self.diffusers_pipeline, name)
-
-    def get_vae(self):
-        return self.vae
-
-    def get_text_encoders(self):
-        return [self.text_encoder, self.text_encoder_2]
-
-    def save_adapter(self, save_dir, peft_state_dict):
-        self.peft_config.save_pretrained(save_dir)
-        # Diffusers LoRA convention.
-        peft_state_dict = {'transformer.'+k: v for k, v in peft_state_dict.items()}
-        safetensors.torch.save_file(peft_state_dict, save_dir / 'adapter_model.safetensors', metadata={'format': 'pt'})
-
-    def save_model(self, save_dir, diffusers_sd):
-        raise NotImplementedError()
+    def __getstate__(self):
+        state = super().__getstate__()
+        state.pop('offloader_double', None)
+        state.pop('offloader_single', None)
+        return state
 
     def get_preprocess_media_file_fn(self):
-        return PreprocessMediaFile(
-            self.config,
-            support_video=True,
-            framerate=self.framerate,
-        )
+        return PreprocessMediaFile(self.config, support_video=True, framerate=self.framerate)
 
-    def get_call_vae_fn(self, vae):
-        def fn(tensor):
-            tensor = tensor.to(vae.device, vae.dtype)
-            tensor = tensor*2 - 1
-            return {'latents': vae_encode(tensor, vae)}
-        return fn
+    # ---------------------------------------------------------------- caching
+
+    def get_dataset_spec(self):
+        return self.default_dataset_spec()
+
+    def num_text_encoders(self):
+        return 1
 
     def get_call_text_encoder_fn(self, text_encoder):
-        if text_encoder == self.text_encoder:
-            text_encoder_idx = 1
-        elif text_encoder == self.text_encoder_2:
-            text_encoder_idx = 2
-        else:
-            raise RuntimeError()
-        def fn(caption, is_video):
-            # args are lists
-            prompt_embeds, prompt_attention_masks = [], []
-            # need to use a loop because is_video might be different for each one
-            for caption, is_video in zip(caption, is_video):
-                if is_video:
-                    # This is tricky. The text encoder will crop off the prompt correctly based on the data_type, but the offical code only sets the max
-                    # length (which needs to be set accordingly to the prompt) once. So we have to do it here each time.
-                    if text_encoder_idx == 1:
-                        text_encoder.max_length = self.max_text_length_video
-                    data_type = 'video'
-                else:
-                    if text_encoder_idx == 1:
-                        text_encoder.max_length = self.max_text_length_image
-                    data_type = 'image'
-                (
-                    prompt_embed,
-                    negative_prompt_embed,
-                    prompt_mask,
-                    negative_prompt_mask,
-                ) = self.encode_prompt(
-                    caption,
-                    device=next(text_encoder.parameters()).device,
-                    num_videos_per_prompt=1,
-                    do_classifier_free_guidance=False,
-                    text_encoder=text_encoder,
-                    data_type=data_type,
-                )
-                prompt_embeds.append(prompt_embed)
-                prompt_attention_masks.append(prompt_mask)
-            prompt_embeds = torch.cat(prompt_embeds)
-            prompt_attention_masks = torch.cat(prompt_attention_masks)
-            if text_encoder_idx == 1:
-                return {'prompt_embeds_1': prompt_embeds, 'prompt_attention_mask_1': prompt_attention_masks}
-            elif text_encoder_idx == 2:
-                return {'prompt_embeds_2': prompt_embeds}
-            else:
-                raise RuntimeError()
+        @torch.inference_mode()
+        def fn(captions, is_video):
+            # One caption at a time: ComfyUI crops the prompt template off the LLM's output at positions it finds in
+            # the batch's first caption. ComfyUI uses its (video) template for images too.
+            embeds, pooled = [], []
+            for caption in captions:
+                cond, extra = text_encoder.encode_from_tokens_scheduled(text_encoder.tokenize(caption))[0]
+                embeds.append(cond[0])
+                pooled.append(extra['pooled_output'][0])
+            max_length = max(len(e) for e in embeds)
+            text_embeds = torch.stack([F.pad(e, (0, 0, 0, max_length - len(e))) for e in embeds])
+            attention_mask = torch.zeros(text_embeds.shape[:2], dtype=torch.int64)
+            for i, e in enumerate(embeds):
+                attention_mask[i, :len(e)] = 1
+            return {
+                'text_embeds_0': text_embeds.to(self.dtype),
+                'attention_mask_0': attention_mask,
+                'pooled_0': torch.stack(pooled).to(self.dtype),
+            }
+
         return fn
 
+    # ---------------------------------------------------------------- training
+
+    def load_diffusion_model(self):
+        super().load_diffusion_model()
+        self._check_diffusion_model()
+
+    def _check_diffusion_model(self):
+        model = self.diffusion_model
+        if model.in_channels != 16 or model.vector_in is None or model.byt5_in is not None:
+            raise ValueError('Only the HunyuanVideo text-to-video model is supported (not I2V, SkyReels I2V, or 1.5: '
+                             'use hunyuan_video_15 for that)')
+
+    def convert_adapter_state_dict(self, state_dict):
+        # Earlier versions saved LoRAs with the original model's parameter names.
+        return convert_original_adapter_keys(state_dict)
+
+    def to_layers(self):
+        diffusion_model = self.diffusion_model
+        layers = [InitialLayer(diffusion_model)]
+        num_double = len(diffusion_model.double_blocks)
+        for i, block in enumerate(diffusion_model.double_blocks):
+            layers.append(DoubleBlock(block, i, self.offloader_double, is_last=(i == num_double - 1)))
+        num_single = len(diffusion_model.single_blocks)
+        for i, block in enumerate(diffusion_model.single_blocks):
+            layers.append(SingleBlock(block, i, self.offloader_single, is_last=(i == num_single - 1)))
+        layers.append(FinalLayer(diffusion_model))
+        return layers
+
     def prepare_inputs(self, inputs, timestep_quantile=None):
+        self.check_same_size_latents(inputs)
         latents = inputs['latents'].float()
-        prompt_embeds_1 = inputs['prompt_embeds_1']
-        prompt_attention_mask_1 = inputs['prompt_attention_mask_1']
-        prompt_embeds_2 = inputs['prompt_embeds_2']
         mask = inputs['mask']
+        # Text embeddings are padded to the longest caption of the batch they were cached in: pad to this batch's.
+        items = [e[:int(m.sum())] for e, m in zip(inputs['text_embeds_0'], inputs['attention_mask_0'])]
+        max_length = max(len(e) for e in items)
+        text_embeds = torch.stack([F.pad(e, (0, 0, 0, max_length - len(e))) for e in items])
+        text_mask = torch.zeros(text_embeds.shape[:2], dtype=torch.int64)
+        for i, e in enumerate(items):
+            text_mask[i, :len(e)] = 1
+        pooled = inputs['pooled_0']
 
         bs, channels, num_frames, h, w = latents.shape
 
@@ -424,77 +146,38 @@ class HunyuanVideoPipeline(BasePipeline):
             mask = F.interpolate(mask, size=(h, w), mode='nearest-exact')  # resize to latent spatial dimension
             mask = mask.unsqueeze(2)  # make mask same number of dims as target
 
-        guidance_expand = torch.tensor(
-            [self.model_config.get('guidance', 1.0)] * bs,
-            dtype=torch.float32,
-        ) * 1000
+        # The embedded guidance strength, as ComfyUI's FluxGuidance node sets it (ComfyUI scales it by 1000).
+        guidance = torch.full((bs,), float(self.model_config.get('guidance', 1.0)))
 
         timestep_sample_method = self.model_config.get('timestep_sample_method', 'logit_normal')
-
         if timestep_sample_method == 'logit_normal':
             dist = torch.distributions.normal.Normal(0, 1)
         elif timestep_sample_method == 'uniform':
             dist = torch.distributions.uniform.Uniform(0, 1)
         else:
             raise NotImplementedError()
-
         if timestep_quantile is not None:
             t = dist.icdf(torch.full((bs,), timestep_quantile, device=latents.device))
         else:
             t = dist.sample((bs,)).to(latents.device)
-
         if timestep_sample_method == 'logit_normal':
             sigmoid_scale = self.model_config.get('sigmoid_scale', 1.0)
             t = t * sigmoid_scale
             t = torch.sigmoid(t)
-
         if shift := self.model_config.get('shift', None):
             t = (t * shift) / (1 + (shift - 1) * t)
 
-        x_1 = latents
-        x_0 = torch.randn_like(x_1)
+        noise = torch.randn_like(latents)
         t_expanded = t.view(-1, 1, 1, 1, 1)
-        x_t = (1 - t_expanded) * x_1 + t_expanded * x_0
-        target = x_0 - x_1
+        x = (1 - t_expanded) * latents + t_expanded * noise
+        target = noise - latents
 
-        video_length = (num_frames - 1) * 4 + 1
-        video_height = h * 8
-        video_width = w * 8
-        freqs_cos, freqs_sin = get_rotary_pos_embed(
-            self.transformer, video_length, video_height, video_width
-        )
-        freqs_cos = freqs_cos.expand(bs, -1, -1)
-        freqs_sin = freqs_sin.expand(bs, -1, -1)
-
-        # timestep input to model needs to be in range [0, 1000]
-        t = t * 1000
-
-        return (
-            x_t,
-            t,
-            prompt_embeds_1,
-            prompt_attention_mask_1,
-            prompt_embeds_2,
-            freqs_cos,
-            freqs_sin,
-            guidance_expand,
-        ), (target, mask)
-
-    def to_layers(self):
-        transformer = self.transformer
-        layers = [InitialLayer(transformer)]
-        for i, block in enumerate(transformer.double_blocks):
-            layers.append(DoubleBlock(block, i, self.offloader_double))
-        layers.append(concatenate_hidden_states)
-        for i, block in enumerate(transformer.single_blocks):
-            layers.append(SingleBlock(block, i, self.offloader_single))
-        layers.append(OutputLayer(transformer))
-        return layers
+        return (x, t * 1000, text_embeds, text_mask, pooled, guidance), (target, mask)
 
     def enable_block_swap(self, blocks_to_swap):
-        transformer = self.transformer
-        double_blocks = transformer.double_blocks
-        single_blocks = transformer.single_blocks
+        diffusion_model = self.diffusion_model
+        double_blocks = diffusion_model.double_blocks
+        single_blocks = diffusion_model.single_blocks
         num_double_blocks = len(double_blocks)
         num_single_blocks = len(single_blocks)
         double_blocks_to_swap = blocks_to_swap // 2
@@ -513,168 +196,193 @@ class HunyuanVideoPipeline(BasePipeline):
         self.offloader_single = ModelOffloader(
             'SingleBlock', single_blocks, num_single_blocks, single_blocks_to_swap, True, torch.device('cuda'), self.config['reentrant_activation_checkpointing']
         )
-        transformer.double_blocks = None
-        transformer.single_blocks = None
-        transformer.to('cuda')
-        transformer.double_blocks = double_blocks
-        transformer.single_blocks = single_blocks
+        diffusion_model.double_blocks = None
+        diffusion_model.single_blocks = None
+        diffusion_model.to('cuda')
+        diffusion_model.double_blocks = double_blocks
+        diffusion_model.single_blocks = single_blocks
         self.prepare_block_swap_training()
         print(
             f'Block swap enabled. Swapping {blocks_to_swap} blocks, double blocks: {double_blocks_to_swap}, single blocks: {single_blocks_to_swap}.'
         )
 
     def prepare_block_swap_training(self):
-        self.offloader_double.enable_block_swap()
-        self.offloader_double.set_forward_only(False)
-        self.offloader_double.prepare_block_devices_before_forward()
-        self.offloader_single.enable_block_swap()
-        self.offloader_single.set_forward_only(False)
-        self.offloader_single.prepare_block_devices_before_forward()
+        for offloader in (self.offloader_double, self.offloader_single):
+            offloader.enable_block_swap()
+            offloader.set_forward_only(False)
+            offloader.prepare_block_devices_before_forward()
 
     def prepare_block_swap_inference(self, disable_block_swap=False):
-        if disable_block_swap:
-            self.offloader_double.disable_block_swap()
-            self.offloader_single.disable_block_swap()
-        self.offloader_double.set_forward_only(True)
-        self.offloader_double.prepare_block_devices_before_forward()
-        self.offloader_single.set_forward_only(True)
-        self.offloader_single.prepare_block_devices_before_forward()
+        for offloader in (self.offloader_double, self.offloader_single):
+            if disable_block_swap:
+                offloader.disable_block_swap()
+            offloader.set_forward_only(True)
+            offloader.prepare_block_devices_before_forward()
+
+    # ---------------------------------------------------------------- random components for tests
+    # (see ComfyPipeline._init_random_diffusion_model)
+
+    def init_random_diffusion_model(self, **unet_config_overrides):
+        """unet_config_overrides are comfy.ldm.hunyuan_video.model.HunyuanVideoParams fields, e.g. hidden_size,
+        num_heads (head size hidden_size / num_heads = sum(axes_dim)), axes_dim, depth, depth_single_blocks,
+        context_in_dim (= the LLM's hidden size), vec_in_dim (= CLIP-L's). The defaults are the real sizes."""
+        unet_config = {
+            'image_model': 'hunyuan_video', 'in_channels': 16, 'out_channels': 16, 'vec_in_dim': 768,
+            'context_in_dim': 4096, 'hidden_size': 3072, 'mlp_ratio': 4.0, 'num_heads': 24, 'depth': 20,
+            'depth_single_blocks': 40, 'axes_dim': [16, 56, 56], 'theta': 256, 'patch_size': [1, 2, 2], 'qkv_bias': True,
+            'guidance_embed': True, 'meanflow': False, 'byt5': False, 'use_cond_type_embedding': False, 'vision_in_dim': None,
+            'meanflow_sum': False,
+            **unet_config_overrides,
+        }
+        self._init_random_diffusion_model(comfy.supported_models.HunyuanVideo(unet_config))
+        self._check_diffusion_model()
+
+    def init_random_vae(self):
+        """The HunyuanVideo VAE. ComfyUI builds it at its real width from the weight file, so this is full size."""
+        import comfy.ldm.models.autoencoder
+        # As comfy.sd.VAE builds it for a file with decoder.conv_in.conv.weight.
+        ddconfig = {'double_z': True, 'z_channels': 16, 'resolution': 256, 'in_channels': 3, 'out_ch': 3, 'ch': 128,
+                    'ch_mult': [1, 2, 4, 4], 'num_res_blocks': 2, 'attn_resolutions': [], 'dropout': 0.0,
+                    'conv3d': True, 'time_compress': 4}
+        vae = comfy.ldm.models.autoencoder.AutoencoderKL(ddconfig=ddconfig, embed_dim=16)
+        randomize_parameters(vae)
+        self._init_random_vae(vae.state_dict())
+
+    def init_random_text_encoder(self, llama_config, clip_config):
+        """LLaVA-LLaMA-3 and CLIP-L. llama_config overrides comfy.text_encoders.llama.Llama2Config (e.g.
+        hidden_size, intermediate_size, num_hidden_layers >= 3: ComfyUI takes the third-to-last hidden state,
+        num_attention_heads, num_key_value_heads, head_dim); clip_config overrides CLIP-L's config (e.g. hidden_size,
+        intermediate_size, num_hidden_layers, num_attention_heads)."""
+        self._init_random_text_encoder(
+            0, comfy.text_encoders.hunyuan_video.hunyuan_video_clip(dtype_llama=torch.bfloat16),
+            comfy.text_encoders.hunyuan_video.HunyuanVideoTokenizer,
+            {'llama_model_config': llama_config, 'clip_l_model_config': clip_config},
+        )
+
+
+def token_refiner(txt_in, x, timesteps, mask, mask_additive):
+    """ComfyUI's TokenRefiner.forward, with the mean over the caption's tokens only. ComfyUI averages over all tokens,
+    as it encodes one caption at a time, without padding (so its mean is this one); training batches pad captions."""
+    t = txt_in.t_embedder(timestep_embedding(timesteps, 256, time_factor=1.0).to(x.dtype))
+    m = mask.to(x.dtype).unsqueeze(-1)
+    c = (x * m).sum(dim=1) / m.sum(dim=1)
+    c = t + txt_in.c_embedder(c.to(x.dtype))
+    x = txt_in.input_embedder(x)
+    return txt_in.individual_token_refiner(x, c, mask_additive)
 
 
 class InitialLayer(nn.Module):
-    def __init__(self, transformer):
+    def __init__(self, model):
         super().__init__()
-        # Prevent registering the whole Transformer.
-        self.transformer = [transformer]
-        # Explicitly register these modules.
-        self.time_in = self.transformer[0].time_in
-        self.vector_in = self.transformer[0].vector_in
-        self.guidance_embed = self.transformer[0].guidance_embed
-        self.guidance_in = self.transformer[0].guidance_in
-        self.img_in = self.transformer[0].img_in
-        self.text_projection = self.transformer[0].text_projection
-        self.txt_in = self.transformer[0].txt_in
+        if not model.params.guidance_embed:
+            raise NotImplementedError('Only the guidance-distilled HunyuanVideo model is supported')
+        self.img_in = model.img_in
+        self.time_in = model.time_in
+        self.vector_in = model.vector_in
+        self.guidance_in = model.guidance_in
+        self.txt_in = model.txt_in
+        self.pe_embedder = model.pe_embedder
+        self.model = [model]
+
+    def __getattr__(self, name):
+        return getattr(self.model[0], name)
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
         for item in inputs:
             if torch.is_floating_point(item):
                 item.requires_grad_(True)
+        x, timesteps, txt, txt_mask, y, guidance = inputs
 
-        x, t, text_states, text_mask, text_states_2, freqs_cos, freqs_sin, guidance = inputs
+        # As ComfyUI's HunyuanVideo._forward / forward_orig. Text tokens come first in the joint sequence.
+        bs = x.shape[0]
+        img_ids = self.img_ids(x)
+        txt_ids = torch.zeros((bs, txt.shape[1], 3), device=x.device, dtype=x.dtype)
+        initial_shape = torch.tensor(x.shape, device=x.device)
 
-        _, _, ot, oh, ow = x.shape
-        tt, th, tw = (
-            ot // self.transformer[0].patch_size[0],
-            oh // self.transformer[0].patch_size[1],
-            ow // self.transformer[0].patch_size[2],
-        )
-        unpatchify_args = torch.tensor([tt, th, tw], device=x.device)
+        img = self.img_in(x)
+        vec = self.time_in(timestep_embedding(timesteps, 256, time_factor=1.0).to(img.dtype))
+        vec = vec + self.vector_in(y[:, :self.params.vec_in_dim])
+        vec = vec + self.guidance_in(timestep_embedding(guidance, 256).to(img.dtype))
 
-        # diffusion-pipe makes all input tensors have a batch dimension, but Hunyuan code wants these to not have batch dim
-        assert freqs_cos.ndim == 3
-        freqs_cos, freqs_sin = freqs_cos[0], freqs_sin[0]
+        txt_mask_additive = (txt_mask - 1).to(img.dtype) * torch.finfo(img.dtype).max
+        txt = token_refiner(self.txt_in, txt, timesteps, txt_mask, txt_mask_additive)
 
-        img = x
-        txt = text_states
+        pe = self.pe_embedder(torch.cat((txt_ids, img_ids), dim=1))
+        pe.requires_grad_(True)
 
-        # Prepare modulation vectors.
-        vec = self.time_in(t)
+        # Boolean, so that pipeline parallelism doesn't need a gradient for it; the same attention weights as
+        # ComfyUI's additive mask.
+        attn_mask = torch.ones((bs, 1, 1, txt.shape[1] + img.shape[1]), dtype=torch.bool, device=img.device)
+        attn_mask[:, 0, 0, :txt.shape[1]] = txt_mask.bool()
 
-        # text modulation
-        vec = vec + self.vector_in(text_states_2)
-
-        # guidance modulation
-        if self.guidance_embed:
-            if guidance is None:
-                raise ValueError(
-                    "Didn't get guidance strength for guidance distilled model."
-                )
-
-            # our timestep_embedding is merged into guidance_in(TimestepEmbedder)
-            vec = vec + self.guidance_in(guidance)
-
-        # Embed image and text.
-        img = self.img_in(img)
-        if self.text_projection == "linear":
-            txt = self.txt_in(txt)
-        elif self.text_projection == "single_refiner":
-            txt = self.txt_in(txt, t, text_mask if self.transformer[0].use_attention_mask else None)
-        else:
-            raise NotImplementedError(
-                f"Unsupported text_projection: {self.text_projection}"
-            )
-
-        txt_seq_len = txt.shape[1]
-        img_seq_len = img.shape[1]
-
-        # Compute cu_squlens and max_seqlen for flash attention
-        cu_seqlens = get_cu_seqlens(text_mask, img_seq_len)
-
-        # Everything passed between layers needs to be a CUDA tensor for Deepspeed pipeline parallelism.
-        txt_seq_len = torch.tensor(txt_seq_len, device=img.device)
-        img_seq_len = torch.tensor(img_seq_len, device=img.device)
-        max_seqlen = img_seq_len + txt_seq_len
-
-        return make_contiguous(img, txt, vec, cu_seqlens, max_seqlen, freqs_cos, freqs_sin, txt_seq_len, img_seq_len, unpatchify_args)
+        return make_contiguous(img, txt, vec, pe, attn_mask, initial_shape)
 
 
 class DoubleBlock(nn.Module):
-    def __init__(self, block, block_idx, offloader):
+    def __init__(self, block, block_idx, offloader, is_last=False):
         super().__init__()
         self.block = block
         self.block_idx = block_idx
         self.offloader = offloader
+        self.is_last = is_last   # joins text and image into one sequence for the single blocks
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        img, txt, vec, cu_seqlens, max_seqlen, freqs_cos, freqs_sin, txt_seq_len, img_seq_len, unpatchify_args = inputs
+        img, txt, vec, pe, attn_mask, initial_shape = inputs
 
         self.offloader.wait_for_block(self.block_idx)
-        img, txt = self.block(img, txt, vec, cu_seqlens, cu_seqlens, max_seqlen.item(), max_seqlen.item(), (freqs_cos, freqs_sin))
+        img, txt = self.block(img=img, txt=txt, vec=vec, pe=pe, attn_mask=attn_mask)
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
-        return make_contiguous(img, txt, vec, cu_seqlens, max_seqlen, freqs_cos, freqs_sin, txt_seq_len, img_seq_len, unpatchify_args)
-
-
-def concatenate_hidden_states(inputs):
-    img, txt, vec, cu_seqlens, max_seqlen, freqs_cos, freqs_sin, txt_seq_len, img_seq_len, unpatchify_args = inputs
-    x = torch.cat((img, txt), 1)
-    return x, vec, cu_seqlens, max_seqlen, freqs_cos, freqs_sin, txt_seq_len, img_seq_len, unpatchify_args
+        if self.is_last:
+            txt_len = torch.tensor(txt.shape[1], device=img.device)
+            return make_contiguous(torch.cat((txt, img), 1), vec, pe, attn_mask, txt_len, initial_shape)
+        return make_contiguous(img, txt, vec, pe, attn_mask, initial_shape)
 
 
 class SingleBlock(nn.Module):
-    def __init__(self, block, block_idx, offloader):
+    def __init__(self, block, block_idx, offloader, is_last=False):
         super().__init__()
         self.block = block
         self.block_idx = block_idx
         self.offloader = offloader
+        # The last block passes on only what the final layer uses: with pipeline parallelism, every float tensor sent
+        # to the next stage must get a gradient back.
+        self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        x, vec, cu_seqlens, max_seqlen, freqs_cos, freqs_sin, txt_seq_len, img_seq_len, unpatchify_args = inputs
+        x, vec, pe, attn_mask, txt_len, initial_shape = inputs
 
         self.offloader.wait_for_block(self.block_idx)
-        x = self.block(x, vec, txt_seq_len.item(), cu_seqlens, cu_seqlens, max_seqlen.item(), max_seqlen.item(), (freqs_cos, freqs_sin))
+        x = self.block(x, vec=vec, pe=pe, attn_mask=attn_mask)
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
-        return make_contiguous(x, vec, cu_seqlens, max_seqlen, freqs_cos, freqs_sin, txt_seq_len, img_seq_len, unpatchify_args)
+        if self.is_last:
+            return make_contiguous(x, vec, txt_len, initial_shape)
+        return make_contiguous(x, vec, pe, attn_mask, txt_len, initial_shape)
 
-class OutputLayer(nn.Module):
-    def __init__(self, transformer):
+
+class FinalLayer(nn.Module):
+    def __init__(self, model):
         super().__init__()
-        # Prevent registering the whole Transformer.
-        self.transformer = [transformer]
-        # Explicitly register these modules.
-        self.final_layer = self.transformer[0].final_layer
+        self.final_layer = model.final_layer
+        self.model = [model]
+
+    def __getattr__(self, name):
+        return getattr(self.model[0], name)
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        x, vec, cu_seqlens, max_seqlen, freqs_cos, freqs_sin, txt_seq_len, img_seq_len, unpatchify_args = inputs
-        img = x[:, :img_seq_len.item(), ...]
+        x, vec, txt_len, initial_shape = inputs
+        img = x[:, txt_len.item():]
+        initial_shape = initial_shape.tolist()
+        img = self.final_layer(img, vec, modulation_dims=None)  # (N, T, patch_size ** 2 * out_channels)
 
-        # ---------------------------- Final layer ------------------------------
-        img = self.final_layer(img, vec)  # (N, T, patch_size ** 2 * out_channels)
-
-        tt, th, tw = (arg.item() for arg in unpatchify_args)
-        return self.transformer[0].unpatchify(img, tt, th, tw)
+        shape = initial_shape[-len(self.patch_size):]
+        for i in range(len(shape)):
+            shape[i] = shape[i] // self.patch_size[i]
+        img = img.reshape([img.shape[0]] + shape + [self.out_channels] + self.patch_size)
+        img = img.permute(0, 4, 1, 5, 2, 6, 3, 7)
+        return img.reshape(initial_shape[0], self.out_channels, initial_shape[2], initial_shape[3], initial_shape[4])
