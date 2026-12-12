@@ -2,17 +2,39 @@ import os
 from utils.submodules import add_submodule_path
 add_submodule_path('ComfyUI')
 
+import safetensors
 import torch
 from torch import nn
 import torch.nn.functional as F
 from einops import rearrange
-import safetensors
 
-from models.base import ComfyPipeline, make_contiguous
+from models.base import ComfyPipeline, make_contiguous, maybe_pad, random_flux2_vae_state_dict
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, one_at_a_time
 from utils.offloading import ModelOffloader
-import comfy.ldm.common_dit
+import comfy.latent_formats
+import comfy.supported_models
+import comfy.text_encoders.flux
 from comfy.ldm.flux.layers import timestep_embedding, ModulationOut
+
+# ComfyUI's Flux2 (model_base.Flux2.extra_conds) pads shorter text to 512 tokens, with zeros in front.
+TEXT_LEN = 512
+
+# Variants by the diffusion model's hidden size: (name, text encoder). The name is also the cache directory, and each
+# variant has its own text encoder.
+VARIANTS = {
+    6144: ('flux2', 'mistral3_24b'),
+    3072: ('flux2_klein_4b', 'qwen3_4b'),
+    4096: ('flux2_klein_9b', 'qwen3_8b'),
+}
+
+
+def read_model_dim(path):
+    """The diffusion model's hidden size, from the weight file's header."""
+    with safetensors.safe_open(path, framework='pt', device='cpu') as f:
+        for key in f.keys():
+            if key.endswith('img_in.weight'):
+                return f.get_slice(key).get_shape()[0]
+    raise RuntimeError('Could not autodetect Flux2 model version from weights file.')
 
 
 class Flux2Pipeline(ComfyPipeline):
@@ -25,50 +47,22 @@ class Flux2Pipeline(ComfyPipeline):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-
-        model_dim = None
-        with safetensors.safe_open(self.model_config['diffusion_model'], framework='pt', device='cpu') as f:
-            for key in f.keys():
-                if 'img_in.weight' in key:
-                    model_dim = f.get_tensor(key).shape[0]
-                    break
-        if model_dim is None:
-            raise RuntimeError('Could not autodetect Flux2 model version from weights file.')
-
-        self.is_4b = False
-        self.is_9b = False
-        self.is_32b = False
-        if model_dim == 6144:
-            self.is_32b = True
-        elif model_dim == 3072:
-            # The Kleins have different text encoders, so change model name so it gets a different cache dir.
-            self.is_4b = True
-            self.name = 'flux2_klein_4b'
-        elif model_dim == 4096:
-            self.is_9b = True
-            self.name = 'flux2_klein_9b'
-        else:
+        model_dim = read_model_dim(self.model_config['diffusion_model'])
+        if model_dim not in VARIANTS:
             raise RuntimeError(f'Unknown Flux2 model version with model_dim={model_dim}')
+        self.name, self.text_encoder_name = VARIANTS[model_dim]
+        self.is_32b = self.text_encoder_name == 'mistral3_24b'
 
         self.latent_format = comfy.latent_formats.Flux2()
 
         self.offloader_double = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
         self.offloader_single = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
 
-        if self.is_32b:
-            te_wrapper = self.text_encoders[0]
-            old_load_fn = te_wrapper._load_fn
-
-            def new_load_fn():
-                te = old_load_fn()
-                # Get padding to work correctly. We need this because when training, batch_size can be >1.
-                tokenizer = getattr(te.tokenizer, te.tokenizer.clip)
-                tokenizer.pad_left = False  # attention_mask will be all 0s unless we do this
-                clip = getattr(te.cond_stage_model, te.cond_stage_model.clip)
-                clip.special_tokens['pad'] = 11  # to correctly put 0s in attention_mask
-                return te
-
-            te_wrapper._load_fn = new_load_fn
+    def __getstate__(self):
+        state = super().__getstate__()
+        state.pop('offloader_double', None)
+        state.pop('offloader_single', None)
+        return state
 
     def load_diffusion_model(self):
         if self.is_32b:
@@ -80,61 +74,111 @@ class Flux2Pipeline(ComfyPipeline):
         else:
             super().load_diffusion_model()
 
+    # ---------------------------------------------------------------- caching
+
+    def get_dataset_spec(self):
+        # References (control_path) are resized to the target size, as the legacy code did.
+        return self.default_dataset_spec()
+
+    def num_text_encoders(self):
+        return 1
+
+    def _spec_encode_latents(self, batch):
+        # References are encoded like the target, into a list per item ([] without references). Caching batches items
+        # whose references have the same count and sizes.
+        out = super()._spec_encode_latents(batch)
+        ref_latents = [[] for _ in batch.refs]
+        for j in range(len(batch.refs[0])):
+            refs = torch.stack([item_refs[j] for item_refs in batch.refs]).float().squeeze(2) / 255
+            for item_ref_latents, ref_latent in zip(ref_latents, self.get_call_vae_fn(self.get_vae())(refs)['latents']):
+                item_ref_latents.append(ref_latent)
+        out['ref_latents'] = ref_latents
+        return out
+
     def get_call_vae_fn(self, vae):
-        """
-        Returns a function to encode images with the VAE, supporting optional control images.
-        Similar to Qwen Edit implementation for reference/edit image pairs.
-        """
-        # Get parent class's VAE encoding function
+        """Encodes images; with a second argument (legacy dataset code), also a control image per item."""
         parent_vae_fn = super().get_call_vae_fn(vae)
 
         def fn(*args):
             if len(args) == 1:
-                # Standard encoding - use parent implementation
                 return parent_vae_fn(args[0])
             elif len(args) == 2:
-                # Control image provided (for reference conditioning)
                 tensor, control_tensor = args
-                # Encode both using parent's method
                 result = parent_vae_fn(tensor)
-                control_result = parent_vae_fn(control_tensor)
-                result['control_latents'] = control_result['latents']
+                result['control_latents'] = parent_vae_fn(control_tensor)['latents']
                 return result
             else:
                 raise RuntimeError(f'Unexpected number of args: {len(args)}')
         return fn
 
+    def get_call_text_encoder_fn(self, text_encoder):
+        @torch.inference_mode()
+        def fn(captions: list[str], is_video: list[bool]):
+            # Each caption's tokens as ComfyUI makes them for one prompt (Klein: padded to 512 with pad tokens, which the
+            # DiT sees), padded at the end to the batch's longest and masked in the LLM: as the LLM is causal, every
+            # caption gets what it gets alone. attention_mask_0 marks those tokens, which is what ComfyUI gives the DiT.
+            key = text_encoder.tokenizer.clip
+            tokenizer = getattr(text_encoder.tokenizer, key)
+            if self.is_32b:
+                # ComfyUI pads Mistral prompts in front (it never pads one prompt), and its LLM masks token 0 as padding
+                # but the tokenizer pads with 11.
+                tokenizer.pad_left = False
+                clip = getattr(text_encoder.cond_stage_model, text_encoder.cond_stage_model.clip)
+                clip.special_tokens['pad'] = tokenizer.pad_token
+            tokens = [text_encoder.tokenize(caption)[key][0] for caption in captions]
+            lengths = [len(t) for t in tokens]
+            for t in tokens:
+                maybe_pad(t, max(lengths), tokenizer)
+            cond = text_encoder.encode_from_tokens_scheduled({key: tokens})[0][0]
+            attention_mask = torch.zeros(cond.shape[:2], dtype=torch.int64)
+            for i, n in enumerate(lengths):
+                attention_mask[i, :n] = 1
+            return {'text_embeds_0': cond.to(self.dtype), 'attention_mask_0': attention_mask}
+
+        return fn
+
+    # ---------------------------------------------------------------- training
+
     def to_layers(self):
         diffusion_model = self.diffusion_model
         layers = [InitialLayer(diffusion_model)]
+        num_double = len(diffusion_model.double_blocks)
         for i, block in enumerate(diffusion_model.double_blocks):
-            layers.append(DoubleTransformerLayer(block, i, self.offloader_double))
+            layers.append(DoubleTransformerLayer(block, i, self.offloader_double, is_last=(i == num_double - 1)))
         layers.append(ConcatenateTxtImg(diffusion_model))
+        num_single = len(diffusion_model.single_blocks)
         for i, block in enumerate(diffusion_model.single_blocks):
-            layers.append(SingleTransformerLayer(block, i, self.offloader_single))
+            layers.append(SingleTransformerLayer(block, i, self.offloader_single, is_last=(i == num_single - 1)))
         layers.append(FinalLayer(diffusion_model))
         return layers
 
-    def get_conds(self, inputs):
-        text_embeds = inputs['text_embeds_0']
-        # text embeds are variable length (already padded to at least 512), Flux2 model uses fixed 512 length
-        text_embeds = torch.stack(
-            [u[:512, :] for u in text_embeds]
-        )
-        bs = text_embeds.shape[0]
-        device = text_embeds.device
+    def _text(self, inputs):
+        """The text embeddings ComfyUI gives the DiT, padded at the end to the longest of the batch: [B, T, D], and
+        which tokens are not that padding: [B, T] bool."""
+        items = [e[:int(m.sum())] for e, m in zip(inputs['text_embeds_0'], inputs['attention_mask_0'])]
+        items = [F.pad(e, (0, 0, max(0, TEXT_LEN - len(e)), 0)) for e in items]
+        max_length = max(len(e) for e in items)
+        txt = torch.stack([F.pad(e, (0, 0, 0, max_length - len(e))) for e in items])
+        txt_valid = torch.zeros(txt.shape[:2], dtype=torch.bool)
+        for i, e in enumerate(items):
+            txt_valid[i, :len(e)] = True
+        return txt, txt_valid
 
-        guidance = torch.ones((bs,), device=device, dtype=torch.float32)
-        return text_embeds, guidance
+    def get_conds(self, inputs):
+        # For sampling (one prompt: no padding, no references).
+        txt, _ = self._text(inputs)
+        guidance = torch.ones((txt.shape[0],), device=txt.device, dtype=torch.float32)
+        return txt, guidance, torch.ones((txt.shape[0], 0), dtype=torch.bool, device=txt.device)
 
     def prepare_inputs(self, inputs, timestep_quantile=None):
+        self.check_same_size_latents(inputs)
         latents = inputs['latents'].float()
         mask = inputs['mask']
 
-        conds = self.get_conds(inputs)
-
+        txt, txt_valid = self._text(inputs)
         bs, c, h, w = latents.shape
         device = latents.device
+        guidance = torch.ones((bs,), device=device, dtype=torch.float32)
 
         if mask is not None:
             mask = mask.unsqueeze(1)  # make mask (bs, 1, img_h, img_w)
@@ -170,17 +214,29 @@ class Flux2Pipeline(ComfyPipeline):
         noisy_latents = (1 - t_expanded) * latents + t_expanded * noise
         target = noise - latents
 
-        # Handle control latents for reference conditioning (e.g., edit mode)
-        extra_inputs = ()
+        # Reference images (edit training), placed as ComfyUI's Flux2 default ("index") method does: reference j at
+        # position index ref_index_scale * (j + 1), each on its own grid. Items of a micro-batch can have different
+        # numbers of references (dataset directories with and without control_path share buckets): missing ones are
+        # zeros, masked out as attention keys. key_mask covers text, image and reference tokens; empty when nothing is
+        # masked, so attention runs without a mask.
+        ref_latents = inputs.get('ref_latents')
         if 'control_latents' in inputs:
-            control_latents = inputs['control_latents'].float()
-            control_latents = self.model_patcher.model.process_latent_in(control_latents)
-            assert control_latents.shape == latents.shape, (
-                f"Control latents shape {control_latents.shape} doesn't match latents shape {latents.shape}"
-            )
-            extra_inputs = (control_latents,)
+            # The legacy dataset code: one reference per item, stacked.
+            ref_latents = [[control_latents] for control_latents in inputs['control_latents']]
+        num_refs = [len(item_refs) for item_refs in ref_latents] if ref_latents is not None else [0] * bs
+        refs, ref_valid = [], []
+        for j in range(max(num_refs)):
+            template = next(item_refs[j] for item_refs in ref_latents if len(item_refs) > j)
+            ref = torch.stack([item_refs[j] if len(item_refs) > j else torch.zeros_like(template)
+                               for item_refs in ref_latents]).to(device).float()
+            refs.append(ref)   # cached through vae_encode, which applies the latent format already
+            ref_valid.append(torch.tensor([n > j for n in num_refs])[:, None].expand(-1, ref.shape[-2] * ref.shape[-1]))
+        if len(set(num_refs)) > 1 or not txt_valid.all():
+            key_mask = torch.cat([txt_valid, torch.ones((bs, h * w), dtype=torch.bool), *ref_valid], dim=1)
+        else:
+            key_mask = torch.ones((bs, 0), dtype=torch.bool)
 
-        return (noisy_latents, t, *conds) + extra_inputs, (target, mask)
+        return (noisy_latents, t, txt, guidance, key_mask, *refs), (target, mask)
 
     def enable_block_swap(self, blocks_to_swap):
         transformer = self.diffusion_model
@@ -231,6 +287,47 @@ class Flux2Pipeline(ComfyPipeline):
         self.offloader_single.set_forward_only(True)
         self.offloader_single.prepare_block_devices_before_forward()
 
+    # ---------------------------------------------------------------- random components for tests
+    # (see ComfyPipeline._init_random_diffusion_model)
+
+    def init_random_diffusion_model(self, **unet_config):
+        """unet_config: the sizes, comfy.ldm.flux.model.FluxParams fields: hidden_size, num_heads (head size
+        hidden_size / num_heads = sum(axes_dim)), axes_dim (4 axes), depth, depth_single_blocks, context_in_dim (3x the
+        text encoder's hidden size: Flux2 stacks three of its layers). The rest is the Flux2 architecture, as ComfyUI's
+        model detection sets it; the guidance embedding only for the 32B model."""
+        unet_config = {
+            'image_model': 'flux2', 'in_channels': 128, 'out_channels': 128, 'vec_in_dim': None, 'mlp_ratio': 3.0,
+            'theta': 2000, 'patch_size': 1, 'qkv_bias': False, 'guidance_embed': self.is_32b, 'txt_ids_dims': [3],
+            'global_modulation': True, 'mlp_silu_act': True, 'ops_bias': False, 'default_ref_method': 'index',
+            'ref_index_scale': 10.0, 'yak_mlp': False, 'txt_norm': False,
+            **unet_config,
+        }
+        self._init_random_diffusion_model(comfy.supported_models.Flux2(unet_config))
+
+    def init_random_vae(self, decoder_ch=128):
+        """A Flux2 VAE (see random_flux2_vae_state_dict)."""
+        self._init_random_vae(random_flux2_vae_state_dict(decoder_ch))
+
+    def init_random_text_encoder(self, tekken_model=None, **config_overrides):
+        """The variant's text encoder: Mistral-3-Small-24B (32B; tekken_model: the tokenizer vocabulary, which the real
+        weight file contains) or Qwen3 (Klein). config_overrides change its config (comfy.text_encoders.llama), e.g.
+        hidden_size, num_hidden_layers: more than the last of the layers Flux2 stacks (Mistral 30, Qwen3 27)."""
+        name = self.text_encoder_name
+        if self.is_32b:
+            clip_class, tokenizer_class = comfy.text_encoders.flux.flux2_te(dtype_llama=torch.bfloat16), comfy.text_encoders.flux.Flux2Tokenizer
+            tokenizer_data = {'tekken_model': tekken_model}
+        else:
+            clip_class = comfy.text_encoders.flux.klein_te(dtype_llama=torch.bfloat16, model_type=name)
+            tokenizer_class = comfy.text_encoders.flux.KleinTokenizer8B if name == 'qwen3_8b' else comfy.text_encoders.flux.KleinTokenizer
+            tokenizer_data = {}
+        self._init_random_text_encoder(0, clip_class, tokenizer_class, {f'{name}_model_config': config_overrides},
+                                       tokenizer_data=tokenizer_data)
+
+
+def attn_mask(key_mask):
+    # key_mask: [B, text + image + reference tokens], False for padding; empty if nothing is masked.
+    return None if key_mask.shape[1] == 0 else key_mask[:, None, None, :]
+
 
 class InitialLayer(nn.Module):
     def __init__(self, model):
@@ -241,9 +338,10 @@ class InitialLayer(nn.Module):
         self.vector_in = model.vector_in
         self.txt_norm = model.txt_norm
         self.txt_in = model.txt_in
-        if model.params.global_modulation:
-            self.double_stream_modulation_img = model.double_stream_modulation_img
-            self.double_stream_modulation_txt = model.double_stream_modulation_txt
+        # Flux2 modulates all blocks of a kind from one module (ComfyUI's model detection sets it for every Flux2 file).
+        assert model.params.global_modulation
+        self.double_stream_modulation_img = model.double_stream_modulation_img
+        self.double_stream_modulation_txt = model.double_stream_modulation_txt
         self.pe_embedder = model.pe_embedder
         self.model = [model]
 
@@ -256,42 +354,27 @@ class InitialLayer(nn.Module):
             if torch.is_floating_point(item):
                 item.requires_grad_(True)
 
-        # Unpack inputs, handling optional control latents
-        x, timesteps, txt, guidance, *extra = inputs
-        has_control = len(extra) > 0
+        # As ComfyUI's Flux._forward / forward_orig.
+        x, timesteps, txt, guidance, key_mask, *refs = inputs
         y = None
 
         bs, c, h_orig, w_orig = x.shape
         device = x.device
 
         img, img_ids = self.process_img(x)
-
-        # Process control latents if present
-        if has_control:
-            control_latents = extra[0]
-            control_img, control_img_ids = self.process_img(control_latents, index=self.params.ref_index_scale)
-            control_img_len = control_img.shape[1]
-            assert control_img_len == img.shape[1], (
-                f"Control image sequence length {control_img_len} doesn't match noisy image {img.shape[1]}"
-            )
-
         img_len = torch.tensor(img.shape[1], dtype=torch.int64, device=device)
+        # References: the "index" method.
+        for j, ref in enumerate(refs):
+            ref_img, ref_ids = self.process_img(ref, index=self.params.ref_index_scale * (j + 1))
+            img = torch.cat([img, ref_img], dim=1)
+            img_ids = torch.cat([img_ids, ref_ids], dim=1)
 
         txt_ids = torch.zeros((bs, txt.shape[1], len(self.params.axes_dim)), device=device, dtype=torch.float32)
-
         if len(self.params.txt_ids_dims) > 0:
             for i in self.params.txt_ids_dims:
                 txt_ids[:, :, i] = torch.linspace(0, txt.shape[1] - 1, steps=txt.shape[1], device=device, dtype=torch.float32)
 
         img = self.img_in(img)
-
-        # Process control image with same img_in projection if present
-        if has_control:
-            control_img = self.img_in(control_img)
-            # Concatenate noisy image and control image along sequence dimension
-            img = torch.cat([img, control_img], dim=1)
-            # Update img_ids to include control image positions
-            img_ids = torch.cat([img_ids, control_img_ids], dim=1)
         vec = self.time_in(timestep_embedding(timesteps, 256).to(img.dtype))
         if self.params.guidance_embed:
             if guidance is not None:
@@ -307,16 +390,9 @@ class InitialLayer(nn.Module):
         txt = self.txt_in(txt)
 
         vec_orig = vec
-        if self.params.global_modulation:
-            vec_img = self.double_stream_modulation_img(vec_orig)
-            vec_txt = self.double_stream_modulation_txt(vec_orig)
-            vec = []
-            for mod_out in (*vec_img, *vec_txt):
-                vec.append(mod_out.shift)
-                vec.append(mod_out.scale)
-                vec.append(mod_out.gate)
-        else:
-            vec = (vec,)
+        vec = []
+        for mod_out in (*self.double_stream_modulation_img(vec_orig), *self.double_stream_modulation_txt(vec_orig)):
+            vec.extend((mod_out.shift, mod_out.scale, mod_out.gate))
 
         ids = torch.cat((txt_ids, img_ids), dim=1)
         pe = self.pe_embedder(ids)
@@ -324,78 +400,75 @@ class InitialLayer(nn.Module):
         txt_len = torch.tensor(txt.shape[1], dtype=torch.int64, device=device)
         hw = torch.tensor([h_orig, w_orig], dtype=torch.int64, device=device)
 
-        return make_contiguous(img, txt, pe, txt_len, img_len, hw, vec_orig, *vec)
+        return make_contiguous(img, txt, pe, txt_len, img_len, hw, key_mask, vec_orig, *vec)
 
 
 class DoubleTransformerLayer(nn.Module):
-    def __init__(self, layer, block_idx, offloader):
+    def __init__(self, layer, block_idx, offloader, is_last=False):
         super().__init__()
         self.layer = layer
         self.block_idx = block_idx
         self.offloader = offloader
+        # The single blocks have their own modulation: the last double block doesn't pass on its own (with pipeline
+        # parallelism, every float tensor sent to the next stage must get a gradient back).
+        self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        img, txt, pe, txt_len, img_len, hw, vec_orig, *vec = inputs
+        img, txt, pe, txt_len, img_len, hw, key_mask, vec_orig, *vec = inputs
 
-        if len(vec) == 1:
-            tmp_vec = vec[0]
-        else:
-            mod_outs = []
-            for i in range(0, len(vec), 3):
-                mod_outs.append(ModulationOut(*vec[i:i+3]))
-            assert len(mod_outs) == 4
-            tmp_vec = ((mod_outs[0], mod_outs[1]), (mod_outs[2], mod_outs[3]))
+        mod_outs = [ModulationOut(*vec[i:i+3]) for i in range(0, len(vec), 3)]
+        assert len(mod_outs) == 4
+        tmp_vec = ((mod_outs[0], mod_outs[1]), (mod_outs[2], mod_outs[3]))
 
         self.offloader.wait_for_block(self.block_idx)
-        img, txt = self.layer(img=img, txt=txt, vec=tmp_vec, pe=pe, attn_mask=None)
+        img, txt = self.layer(img=img, txt=txt, vec=tmp_vec, pe=pe, attn_mask=attn_mask(key_mask))
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
-        return make_contiguous(img, txt, pe, txt_len, img_len, hw, vec_orig, *vec)
+        if self.is_last:
+            return make_contiguous(img, txt, pe, txt_len, img_len, hw, key_mask, vec_orig)
+        return make_contiguous(img, txt, pe, txt_len, img_len, hw, key_mask, vec_orig, *vec)
 
 
 class ConcatenateTxtImg(nn.Module):
     def __init__(self, model):
         super().__init__()
-        if model.params.global_modulation:
-            self.single_stream_modulation = model.single_stream_modulation
-        else:
-            self.single_stream_modulation = None
+        self.single_stream_modulation = model.single_stream_modulation
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        img, txt, pe, txt_len, img_len, hw, vec_orig, *vec = inputs
+        img, txt, pe, txt_len, img_len, hw, key_mask, vec_orig = inputs
 
         img = torch.cat((txt, img), 1)
-        if self.single_stream_modulation is not None:
-            mod_out, _ = self.single_stream_modulation(vec_orig)
-            vec = [mod_out.shift, mod_out.scale, mod_out.gate]
+        mod_out, _ = self.single_stream_modulation(vec_orig)
+        vec = [mod_out.shift, mod_out.scale, mod_out.gate]
 
-        return make_contiguous(img, pe, txt_len, img_len, hw, vec_orig, *vec)
+        return make_contiguous(img, pe, txt_len, img_len, hw, key_mask, vec_orig, *vec)
 
 
 class SingleTransformerLayer(nn.Module):
-    def __init__(self, layer, block_idx, offloader):
+    def __init__(self, layer, block_idx, offloader, is_last=False):
         super().__init__()
         self.layer = layer
         self.block_idx = block_idx
         self.offloader = offloader
+        # The last block passes on only what the final layer uses: with pipeline parallelism, every float tensor sent
+        # to the next stage must get a gradient back.
+        self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        img, pe, txt_len, img_len, hw, vec_orig, *vec = inputs
+        img, pe, txt_len, img_len, hw, key_mask, vec_orig, *vec = inputs
 
-        if len(vec) == 1:
-            tmp_vec = vec[0]
-        else:
-            assert len(vec) == 3
-            tmp_vec = ModulationOut(*vec)
+        tmp_vec = ModulationOut(*vec)
 
         self.offloader.wait_for_block(self.block_idx)
-        img = self.layer(img, vec=tmp_vec, pe=pe, attn_mask=None)
+        img = self.layer(img, vec=tmp_vec, pe=pe, attn_mask=attn_mask(key_mask))
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
-        return make_contiguous(img, pe, txt_len, img_len, hw, vec_orig, *vec)
+        if self.is_last:
+            return make_contiguous(img, txt_len, img_len, hw, vec_orig)
+        return make_contiguous(img, pe, txt_len, img_len, hw, key_mask, vec_orig, *vec)
 
 
 class FinalLayer(nn.Module):
@@ -409,15 +482,12 @@ class FinalLayer(nn.Module):
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        img, pe, txt_len, img_len, hw, vec_orig, *vec = inputs
+        img, txt_len, img_len, hw, vec_orig = inputs
 
-        # Extract image portion (after text)
-        img = img[:, txt_len.item():, ...]
-        # Only process the noisy image portion (control image was concatenated after if present)
-        img = img[:, :img_len.item(), ...]
+        # The noisy image's tokens: after the text, before the references.
+        img = img[:, txt_len.item():txt_len.item() + img_len.item(), ...]
 
         out = self.final_layer(img, vec_orig)
-        out = out[:, :img_len.item()]
         h_orig = hw[0].item()
         w_orig = hw[1].item()
         patch_size = self.patch_size

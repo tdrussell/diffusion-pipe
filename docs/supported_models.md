@@ -416,6 +416,7 @@ Notes:
 - Without block swapping, Dev needs at least 48GB VRAM for LoRA training and probably a lot of system RAM also.
 - The Flux2 VAE has more channels, so a timestep shift value above 1 is useful. I don't know the best value but 3 seems to work well.
 - Make sure you're using the right text encoder. Each version uses a different TE. If you use the wrong one, the caching will still run but you will get shape mismatch errors when it tries to train.
+- Text and reference images go to the model as in ComfyUI: text shorter than 512 tokens is padded with zeros in front, and reference images use ComfyUI's default ("index") placement. A dataset can mix directories with and without `control_path`.
 
 LoRAs are saved in ComfyUI format.
 

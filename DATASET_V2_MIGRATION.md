@@ -434,7 +434,7 @@ what they cover.
 | `wan` | Video (ComfyPipeline, was BasePipeline) | done |
 | `flux` | Edit / reference images | done |
 | `qwen_image` | Edit / reference images | not started |
-| `flux2` | Edit / reference images | not started |
+| `flux2` | Edit / reference images | done |
 | `ltx2` | Audio/video | not started |
 | `minimax_h3`, `minimax_h3_image` | Audio/video | not started |
 | `sdxl` | SDXL | not started |
@@ -790,6 +790,40 @@ as before (image-to-video files train as text-to-video, with ComfyUI's empty ima
 - **`deepspeed train.py`** on tiny random models, videos (some captions with quoted text) and one image (throwaway
   harness): LoRA on 1 GPU and on 4 pipeline stages (same loss), full fine-tuning on 2 stages x 2 data parallel.
 - Not tested: real weight files.
+
+### Flux 2 (2026-12-12)
+
+Done, on the generic spec plus references, as Flux Kontext (`_spec_encode_latents` adds `ref_latents`, one list per
+item; `RefSizing('match_target')`, as the legacy code resized control images); `test_flux2.py`, Klein 4B and Dev.
+Already on ComfyPipeline.
+- **Bug fixed: the 32B (Dev) model trained on other text than ComfyUI gives it.** ComfyUI's `Flux2.extra_conds` pads
+  text shorter than 512 tokens with zeros in front, and the DiT attends to everything (no text mask). The legacy
+  code gave the DiT each caption's tokens first (text positions from 0), then its caching batch's padding (pad
+  token outputs, not zeros), cut to 512, and no zeros in front. Now `prepare_inputs` builds what ComfyUI builds:
+  each caption cut to its own tokens (`attention_mask_0`), zeros in front up to 512. Klein's tokenizer pads every
+  prompt to 512 pad tokens, whose outputs the DiT sees: the caching function keeps those as caption tokens (the
+  mask covers them), so Klein's input didn't change, except for captions longer than 512 tokens, which were cut and
+  now aren't (as ComfyUI). Longer captions in a micro-batch pad the others at the end, masked as attention keys.
+- **Bug fixed: the pipeline didn't pickle.** The 32B text encoder fix (tokenizer `pad_left`, the LLM's pad token)
+  wrapped the loader in a closure; now set in the caching function.
+- **References:** ComfyUI's default for Flux 2 ("index"): reference j at position index 10 (j + 1), each on its own
+  grid, after the image tokens (the legacy code had the single reference at 10, the same). Items with fewer
+  references (directories with and without `control_path` share buckets) get zero latents, masked as attention keys
+  (one mask over text, image and references, empty when nothing is masked). `control_latents` (legacy caches) still
+  works. Throwaway check, tiny random Klein and Dev models: our layers vs ComfyUI's forward on each item alone, with
+  short and over-512 captions and 0 to 2 references, masked or not: within 0.04 (Klein) and 0.08 (Dev) on outputs of
+  ~4; ComfyUI's own forward with vs without autocast differs by 0.047 on the worst case. Same with patched and
+  unpatched flux blocks.
+- **Pipeline parallelism:** the last double block no longer passes its modulation tensors (the single blocks have
+  their own), the last single block only what the final layer uses. Only global modulation is kept (every Flux 2
+  file has it).
+- **Variant detection** reads only `img_in.weight`'s shape from the file header, so tests use a stub file with that
+  one tensor. Names (cache directories) unchanged: `flux2`, `flux2_klein_4b`, `flux2_klein_9b`.
+- Guidance stays 1.0 in training, as before (ComfyUI's default for Dev is 3.5; Klein has no guidance embedding).
+- **`deepspeed train.py`** on a tiny random Klein 4B, one directory with control images and one without, sharing
+  buckets (throwaway harness): LoRA on 1 GPU and on 4 pipeline stages (same loss), full fine-tuning on 2 stages x 2
+  data parallel. Saved LoRA keys have the `diffusion_model.` prefix; the full model loads strictly into ComfyUI's.
+- Not tested: real weight files, Klein 9B beyond variant detection.
 
 ## Phase 3: remove the legacy path
 
