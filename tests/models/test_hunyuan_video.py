@@ -28,16 +28,10 @@ _vae_state_dict = None
 
 
 def random_vae_state_dict():
+    # Full size (see init_random_vae): built once per module.
     global _vae_state_dict
     if _vae_state_dict is None:
-        import comfy.ldm.models.autoencoder
-        from models.base import randomize_parameters
-        ddconfig = {'double_z': True, 'z_channels': 16, 'resolution': 256, 'in_channels': 3, 'out_ch': 3, 'ch': 128,
-                    'ch_mult': [1, 2, 4, 4], 'num_res_blocks': 2, 'attn_resolutions': [], 'dropout': 0.0,
-                    'conv3d': True, 'time_compress': 4}
-        vae = comfy.ldm.models.autoencoder.AutoencoderKL(ddconfig=ddconfig, embed_dim=16)
-        randomize_parameters(vae)
-        _vae_state_dict = vae.state_dict()
+        _vae_state_dict = hunyuan_video.HunyuanVideoPipeline.random_vae_state_dict()
     return _vae_state_dict
 
 
@@ -56,7 +50,7 @@ class TestHunyuanVideo(ComfyImageModelTests):
         model.init_random_diffusion_model(**TINY_UNET)
 
     def init_random_encoders(self, model):
-        model._init_random_vae(random_vae_state_dict())
+        model.init_random_vae(random_vae_state_dict())
         # LLaVA-LLaMA-3: ComfyUI takes the third-to-last hidden state. head_dim (128) is fixed.
         model.init_random_text_encoder(
             dict(hidden_size=TEXT_DIM, intermediate_size=128, num_hidden_layers=4, num_attention_heads=2,

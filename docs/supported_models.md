@@ -360,7 +360,7 @@ timestep_sample_method = 'logit_normal'
 #shift = 3
 ```
 
-All model files are the ComfyUI versions. LoRAs are saved in ComfyUI format.
+All model files are the ComfyUI versions. Only text-to-video (and text-to-image) training: image-to-video models train as text-to-video. As in ComfyUI, text in double quotes in a caption is also encoded with ByT5. LoRAs are saved in ComfyUI format.
 
 ## Flux 2
 Dev:

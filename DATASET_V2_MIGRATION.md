@@ -430,7 +430,7 @@ what they cover.
 | `lumina_2` | ComfyPipeline image (was BasePipeline) | done |
 | `sd3` | BasePipeline image | done |
 | `hunyuan-video` | Video (ComfyPipeline, was BasePipeline) | done |
-| `hunyuan_video_15` | Video | not started |
+| `hunyuan_video_15` | Video | done |
 | `wan` | Video (ComfyPipeline, was BasePipeline) | done |
 | `flux` | Edit / reference images | done |
 | `qwen_image` | Edit / reference images | not started |
@@ -721,8 +721,7 @@ Cosmos-Predict2 / Anima use and which stays Apache 2.0 (AGENTS.md).
 
 ### HunyuanVideo (2026-12-12)
 
-Done, on the generic spec (`framerate` 24); `test_hunyuan_video.py`. HunyuanVideo 1.5 is a separate model type, not
-started.
+Done, on the generic spec (`framerate` 24); `test_hunyuan_video.py`. HunyuanVideo 1.5 is a separate model type (below).
 
 **Moved to ComfyPipeline, decided by the user** (kept for its historical value), to drop flash-attn (the original
 model code, `submodules/HunyuanVideo`, called flash-attn's varlen attention). The submodule, its text encoder patch
@@ -754,6 +753,35 @@ in `utils/patches.py`, `loguru` (only it used it) and `tools/hunyuan_video_vae_t
   pipeline stages (same loss), full fine-tuning on 2 stages x 2 data parallel.
 - Not tested: real weight files. The tests' VAE is full width (ComfyUI builds the HunyuanVideo VAE at its real size),
   built once per module.
+
+### HunyuanVideo 1.5 (2026-12-12)
+
+Done, on the generic spec (`framerate` 24); `test_hunyuan_video_15.py`. Already on ComfyPipeline. Text-to-video only,
+as before (image-to-video files train as text-to-video, with ComfyUI's empty image conditioning).
+- **Token order bug, fixed before the port** (`cbed878`): positions and text mask were built image-first, ComfyUI's
+  blocks are text-first (since its refactor of 2026-02-13; our submodule has had it since `518ba04`, 2026-04-12).
+- **Text refiner: two bugs with padded batches, fixed** (as in HunyuanVideo's port): it got the boolean text mask,
+  which ComfyUI's `IndividualTokenRefiner` ORs into a pairwise mask, so caption tokens attended to the padding; and
+  ComfyUI's mean over all tokens included the padding. Now `token_refiner` (shared with `hunyuan_video.py`): additive
+  mask, mean over the caption's tokens. Throwaway check, tiny random model: a caption padded in its batch matches
+  ComfyUI's forward on it alone to one bfloat16 step (0.03 on ~4); the old refiner call was 0.09 off. Without padding,
+  no change.
+- **ByT5 (quoted text) bug, fixed:** the caching function took the ByT5 lengths after padding (its tokenizer's
+  `min_length` set to the batch's longest), so the padding counted as caption tokens. It also left the tokenizers'
+  `min_length` at the last batch's longest, so later batches padded at least that much. Now lengths come from the
+  unpadded tokens and `min_length` is restored. Captions without quotes get no ByT5 tokens (as ComfyUI).
+- **Cache keys:** `text_embeds_0`, `attention_mask_0`, `byt5_embeds_0`, `byt5_attention_mask_0` (were without `_0`);
+  `prepare_inputs` cuts each to its caption and pads to the micro-batch's longest (`repad_text`, shared).
+- **VAE:** `is_video_vae` (ComfyUI reads a 4D batch as one video's frames for this VAE). The tests' random VAE is
+  the HunyuanVideo 1.5 one (`decoder.conv_in.conv.weight`, causal, handles videos), full width, built once per module;
+  the Qwen2.5-VL vision tower is full size too (ComfyUI fixes it).
+- **Pipeline parallelism:** the last block now passes on only what the final layer uses. Its text branch
+  (`txt_attn.proj`, `txt_mlp`) never reaches the output (no single blocks follow), so LoRA leaves it out
+  (`get_target_modules`); full fine-tuning has it without gradients, as `vision_in` (kept in the first layer so saved
+  models have it: checked, the saved model loads strictly into ComfyUI's).
+- **`deepspeed train.py`** on tiny random models, videos (some captions with quoted text) and one image (throwaway
+  harness): LoRA on 1 GPU and on 4 pipeline stages (same loss), full fine-tuning on 2 stages x 2 data parallel.
+- Not tested: real weight files.
 
 ## Phase 3: remove the legacy path
 

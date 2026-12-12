@@ -130,13 +130,7 @@ class HunyuanVideoPipeline(ComfyPipeline):
         self.check_same_size_latents(inputs)
         latents = inputs['latents'].float()
         mask = inputs['mask']
-        # Text embeddings are padded to the longest caption of the batch they were cached in: pad to this batch's.
-        items = [e[:int(m.sum())] for e, m in zip(inputs['text_embeds_0'], inputs['attention_mask_0'])]
-        max_length = max(len(e) for e in items)
-        text_embeds = torch.stack([F.pad(e, (0, 0, 0, max_length - len(e))) for e in items])
-        text_mask = torch.zeros(text_embeds.shape[:2], dtype=torch.int64)
-        for i, e in enumerate(items):
-            text_mask[i, :len(e)] = 1
+        text_embeds, text_mask = repad_text(inputs['text_embeds_0'], inputs['attention_mask_0'])
         pooled = inputs['pooled_0']
 
         bs, channels, num_frames, h, w = latents.shape
@@ -237,8 +231,10 @@ class HunyuanVideoPipeline(ComfyPipeline):
         self._init_random_diffusion_model(comfy.supported_models.HunyuanVideo(unet_config))
         self._check_diffusion_model()
 
-    def init_random_vae(self):
-        """The HunyuanVideo VAE. ComfyUI builds it at its real width from the weight file, so this is full size."""
+    @staticmethod
+    def random_vae_state_dict():
+        """The HunyuanVideo VAE. ComfyUI builds it at its real width from the weight file, so this is full size.
+        Random weights in the layout of the VAE file."""
         import comfy.ldm.models.autoencoder
         # As comfy.sd.VAE builds it for a file with decoder.conv_in.conv.weight.
         ddconfig = {'double_z': True, 'z_channels': 16, 'resolution': 256, 'in_channels': 3, 'out_ch': 3, 'ch': 128,
@@ -246,7 +242,11 @@ class HunyuanVideoPipeline(ComfyPipeline):
                     'conv3d': True, 'time_compress': 4}
         vae = comfy.ldm.models.autoencoder.AutoencoderKL(ddconfig=ddconfig, embed_dim=16)
         randomize_parameters(vae)
-        self._init_random_vae(vae.state_dict())
+        return vae.state_dict()
+
+    def init_random_vae(self, state_dict=None):
+        """state_dict: from random_vae_state_dict(), to build it once for several models."""
+        self._init_random_vae(state_dict if state_dict is not None else self.random_vae_state_dict())
 
     def init_random_text_encoder(self, llama_config, clip_config):
         """LLaVA-LLaMA-3 and CLIP-L. llama_config overrides comfy.text_encoders.llama.Llama2Config (e.g.
@@ -258,6 +258,18 @@ class HunyuanVideoPipeline(ComfyPipeline):
             comfy.text_encoders.hunyuan_video.HunyuanVideoTokenizer,
             {'llama_model_config': llama_config, 'clip_l_model_config': clip_config},
         )
+
+
+def repad_text(embeds, masks):
+    """Text embeddings are cached padded (at the end) to the longest caption of the batch they were encoded in: cut
+    each to its caption and pad to the longest of this batch. Returns embeddings [B, L, D] and mask [B, L] (int64)."""
+    items = [e[:int(m.sum())] for e, m in zip(embeds, masks)]
+    max_length = max(len(e) for e in items)
+    padded = torch.stack([F.pad(e, (0, 0, 0, max_length - len(e))) for e in items])
+    mask = torch.zeros(padded.shape[:2], dtype=torch.int64)
+    for i, e in enumerate(items):
+        mask[i, :len(e)] = 1
+    return padded, mask
 
 
 def token_refiner(txt_in, x, timesteps, mask, mask_additive):

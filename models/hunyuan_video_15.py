@@ -1,4 +1,5 @@
 from collections import defaultdict
+
 from utils.submodules import add_submodule_path
 add_submodule_path('ComfyUI')
 
@@ -6,11 +7,17 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from models.base import ComfyPipeline, make_contiguous, PreprocessMediaFile
+from models.base import ComfyPipeline, make_contiguous, maybe_pad, PreprocessMediaFile, randomize_parameters
+from models.hunyuan_video import repad_text, token_refiner
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift
 from utils.offloading import ModelOffloader
-import comfy.ldm.common_dit
+import comfy.latent_formats
+import comfy.supported_models
+import comfy.text_encoders.hunyuan_image
+import comfy.text_encoders.hunyuan_video
 from comfy.ldm.flux.layers import timestep_embedding
+
+BYT5_DIM = 1472
 
 
 class HunyuanVideo15Pipeline(ComfyPipeline):
@@ -19,118 +26,99 @@ class HunyuanVideo15Pipeline(ComfyPipeline):
     checkpointable_layers = ['TransformerLayer']
     adapter_target_modules = ['DoubleStreamBlock']
     keep_in_high_precision = ['img_in', 'time_in', 'txt_in', 'byt5_in', 'final_layer', 'vision_in', 'cond_type_embedding']
+    # The VAE encodes [B, C, F, H, W]; a 4D batch would be read as the frames of one video.
+    is_video_vae = True
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.latent_format = comfy.latent_formats.HunyuanVideo15()
         self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
 
+    def get_target_modules(self, target_model):
+        # The last block's text output is unused (there are no single blocks after it), so the linear layers that only
+        # compute it would never train.
+        last = f'double_blocks.{len(target_model.double_blocks) - 1}.'
+        return [name for name in super().get_target_modules(target_model)
+                if not (last in name and ('.txt_attn.proj' in name or '.txt_mlp.' in name))]
+
     def get_preprocess_media_file_fn(self):
         return PreprocessMediaFile(self.config, support_video=True, framerate=self.framerate)
 
+    # ---------------------------------------------------------------- caching
+
+    def get_dataset_spec(self):
+        return self.default_dataset_spec()
+
+    def num_text_encoders(self):
+        return 1
+
     def get_call_text_encoder_fn(self, text_encoder):
-        te_idx = None
-        for i, te in enumerate(self.text_encoders):
-            if text_encoder == te:
-                te_idx = i
-                break
-        if te_idx is None:
-            raise RuntimeError('Unknown text encoder')
-
+        @torch.inference_mode()
         def fn(captions: list[str], is_video: list[bool]):
+            # Qwen2.5-VL for every caption; ByT5 only for captions with quoted text (ComfyUI's tokenizer adds byt5
+            # tokens only then). Each is padded at the end to the batch's longest, and the padding masked, so every
+            # caption gets the embeddings it gets when ComfyUI encodes it alone.
+            tokenizer = text_encoder.tokenizer
+            llm_key = tokenizer.clip
+            tokenizers = {llm_key: getattr(tokenizer, llm_key), 'byt5': tokenizer.byt5}
+            original_min_length = {k: t.min_length for k, t in tokenizers.items()}
+            try:
+                tokens = [text_encoder.tokenize(c) for c in captions]
+                byt5_lengths = [len(t['byt5'][0]) if 'byt5' in t else 0 for t in tokens]
+                max_length = {k: max((len(t[k][0]) for t in tokens if k in t), default=0) for k in tokenizers}
+                for k, t in tokenizers.items():
+                    t.min_length = max(max_length[k], 1)
+                tokens_dict = defaultdict(list)
+                for c in captions:
+                    t = text_encoder.tokenize(c)
+                    for k in tokenizers:
+                        if k in t:
+                            maybe_pad(t[k][0], max_length[k], tokenizers[k])
+                            tokens_dict[k].append(t[k][0])
+            finally:
+                for k, t in tokenizers.items():
+                    t.min_length = original_min_length[k]
+
+            cond, extra = text_encoder.encode_from_tokens_scheduled(tokens_dict)[0]
             bs = len(captions)
-            tokenizer = getattr(text_encoder.tokenizer, text_encoder.tokenizer.clip)
-            byt5_tokenizer = getattr(text_encoder.tokenizer, 'byt5')
+            # ComfyUI drops the attention mask when it is all ones.
+            attention_mask = extra.get('attention_mask', torch.ones(cond.shape[:2], dtype=torch.int64)).to(torch.int64)
 
-            max_length = defaultdict(int)
-            byt5_lengths = []
-            for text in captions:
-                tokens = text_encoder.tokenize(text)
-                # tokens looks like {'qwen3_4b': [[(0, 1.0), (1, 1.0), (2, 1.0)]]}
-                for k, v in tokens.items():
-                    max_length[k] = max(max_length[k], len(v[0]))
-                if 'byt5' in tokens:
-                    byt5_lengths.append(len(tokens['byt5'][0]))
-                else:
-                    byt5_lengths.append(0)
-
-            # Pad to max length in the batch. We need to do this ourselves or the ComfyUI backend code will fail (it concats tensors assumed to be the same length).
-            tokenizer.min_length = max_length[text_encoder.tokenizer.clip]
-            byt5_tokenizer.min_length = max_length['byt5']
-            tokens_dict = defaultdict(list)
-            for text in captions:
-                tokens = text_encoder.tokenize(text)
-                for k, v in tokens.items():
-                    tokens_dict[k].extend(v)
-
-            o = text_encoder.encode_from_tokens_scheduled(tokens_dict)
-
-            text_embeds = o[0][0]
-            extra = o[0][1]
-            if 'attention_mask' in extra:
-                attention_mask = extra['attention_mask'].to(torch.bool)
-            else:
-                # ComfyUI code removes attention_mask if it's all 1s
-                attention_mask = torch.ones((bs, text_embeds.shape[1]), dtype=torch.bool)
-
-            if 'conditioning_byt5small' in extra:
-                raw_byt5_embeds = extra['conditioning_byt5small']
-                byt5_embeds = torch.zeros((bs, raw_byt5_embeds.shape[1], 1472), dtype=raw_byt5_embeds.dtype)
-            else:
-                byt5_embeds = torch.zeros((bs, 0, 1472), dtype=text_embeds.dtype)
-                assert sum(byt5_lengths) == 0
-
-            byt5_attention_mask = torch.zeros((bs, max(byt5_lengths)), dtype=torch.bool)
-            idx = 0
-            for i, length in enumerate(byt5_lengths):
-                if length > 0:
-                    byt5_embeds[i, :length, :] = raw_byt5_embeds[idx, :length, :]
-                    byt5_attention_mask[i, :length] = True
-                    idx += 1
+            byt5_embeds = torch.zeros((bs, max_length['byt5'], BYT5_DIM), dtype=self.dtype)
+            byt5_attention_mask = torch.zeros((bs, max_length['byt5']), dtype=torch.int64)
+            if 'byt5' in tokens_dict:
+                raw = extra['conditioning_byt5small']
+                for i, j in enumerate(i for i, n in enumerate(byt5_lengths) if n > 0):
+                    n = byt5_lengths[j]
+                    byt5_embeds[j, :n] = raw[i, :n].to(self.dtype)
+                    byt5_attention_mask[j, :n] = 1
 
             return {
-                'text_embeds': text_embeds,
-                'attention_mask': attention_mask,
-                'byt5_embeds': byt5_embeds,
-                'byt5_attention_mask': byt5_attention_mask,
+                'text_embeds_0': cond.to(self.dtype),
+                'attention_mask_0': attention_mask,
+                'byt5_embeds_0': byt5_embeds,
+                'byt5_attention_mask_0': byt5_attention_mask,
             }
 
         return fn
 
+    # ---------------------------------------------------------------- training
+
     def to_layers(self):
         diffusion_model = self.diffusion_model
         layers = [InitialLayer(diffusion_model)]
+        num_blocks = len(diffusion_model.double_blocks)
         for i, block in enumerate(diffusion_model.double_blocks):
-            layers.append(TransformerLayer(block, i, self.offloader))
+            layers.append(TransformerLayer(block, i, self.offloader, is_last=(i == num_blocks - 1)))
         layers.append(FinalLayer(diffusion_model))
         return layers
 
     def prepare_inputs(self, inputs, timestep_quantile=None):
+        self.check_same_size_latents(inputs)
         latents = inputs['latents'].float()
-        text_embeds = inputs['text_embeds']
-        attention_mask = inputs['attention_mask']
-        byt5_embeds = inputs['byt5_embeds']
-        byt5_attention_mask = inputs['byt5_attention_mask']
         mask = inputs['mask']
-
-        # text embeds are variable length
-        max_seq_len = max([e.size(0) for e in text_embeds])
-        text_embeds = torch.stack(
-            [torch.cat([u, u.new_zeros(max_seq_len - u.size(0), u.size(1))]) for u in text_embeds]
-        )
-        attention_mask = torch.stack(
-            [torch.cat([u, u.new_zeros(max_seq_len - u.size(0))]) for u in attention_mask]
-        )
-        assert text_embeds.shape[:2] == attention_mask.shape[:2]
-
-        max_seq_len = max([e.size(0) for e in byt5_embeds])
-        byt5_embeds = torch.stack(
-            [torch.cat([u, u.new_zeros(max_seq_len - u.size(0), u.size(1))]) for u in byt5_embeds]
-        )
-        byt5_attention_mask = torch.stack(
-            [torch.cat([u, u.new_zeros(max_seq_len - u.size(0))]) for u in byt5_attention_mask]
-        )
-        assert byt5_embeds.shape[:2] == byt5_attention_mask.shape[:2]
+        text_embeds, attention_mask = repad_text(inputs['text_embeds_0'], inputs['attention_mask_0'])
+        byt5_embeds, byt5_attention_mask = repad_text(inputs['byt5_embeds_0'], inputs['byt5_attention_mask_0'])
 
         bs, c, f, h, w = latents.shape
         dtype = latents.dtype
@@ -171,6 +159,7 @@ class HunyuanVideo15Pipeline(ComfyPipeline):
         noisy_latents = (1 - t_expanded) * latents + t_expanded * noise
         target = noise - latents
 
+        # Text-to-video: no image conditioning, as ComfyUI's concat_cond without an image (zeros, mask zero).
         cond_latents_concat = torch.zeros(bs, c, f, h, w, dtype=dtype, device=device)
         mask_concat = torch.zeros(bs, 1, f, h, w, dtype=dtype, device=device)
         latent_model_input = torch.cat([noisy_latents, cond_latents_concat, mask_concat], dim=1)
@@ -204,6 +193,56 @@ class HunyuanVideo15Pipeline(ComfyPipeline):
         self.offloader.set_forward_only(True)
         self.offloader.prepare_block_devices_before_forward()
 
+    # ---------------------------------------------------------------- random components for tests
+    # (see ComfyPipeline._init_random_diffusion_model)
+
+    def init_random_diffusion_model(self, **unet_config_overrides):
+        """unet_config_overrides are comfy.ldm.hunyuan_video.model.HunyuanVideoParams fields, e.g. hidden_size,
+        num_heads (head size hidden_size / num_heads = sum(axes_dim)), axes_dim, depth, context_in_dim (= the LLM's
+        hidden size). The defaults are the 480p / 720p text-to-video model's sizes."""
+        unet_config = {
+            'image_model': 'hunyuan_video', 'in_channels': 65, 'out_channels': 32, 'vec_in_dim': None,
+            'context_in_dim': 3584, 'hidden_size': 2048, 'mlp_ratio': 4.0, 'num_heads': 16, 'depth': 54,
+            'depth_single_blocks': 0, 'axes_dim': [16, 56, 56], 'theta': 256, 'patch_size': [1, 1, 1], 'qkv_bias': True,
+            'guidance_embed': False, 'byt5': True, 'meanflow': False, 'use_cond_type_embedding': True,
+            'vision_in_dim': 1152, 'meanflow_sum': True,
+            **unet_config_overrides,
+        }
+        self._init_random_diffusion_model(comfy.supported_models.HunyuanVideo15(unet_config))
+
+    @staticmethod
+    def random_vae_state_dict():
+        """The HunyuanVideo 1.5 VAE. ComfyUI builds it at its real width from the weight file, so this is full size.
+        Random weights in the layout of the VAE file."""
+        import comfy.ldm.models.autoencoder
+        # As comfy.sd.VAE builds it for a file with a 32-channel decoder.conv_in.conv.weight.
+        ddconfig = {'block_out_channels': [128, 256, 512, 1024, 1024], 'in_channels': 3, 'out_channels': 3,
+                    'num_res_blocks': 2, 'ffactor_spatial': 16, 'ffactor_temporal': 4, 'downsample_match_channel': True,
+                    'upsample_match_channel': True, 'z_channels': 32}
+        vae = comfy.ldm.models.autoencoder.AutoencodingEngine(
+            regularizer_config={'target': 'comfy.ldm.models.autoencoder.EmptyRegularizer'},
+            encoder_config={'target': 'comfy.ldm.hunyuan_video.vae_refiner.Encoder', 'params': ddconfig},
+            decoder_config={'target': 'comfy.ldm.hunyuan_video.vae_refiner.Decoder', 'params': ddconfig},
+        )
+        randomize_parameters(vae)
+        return vae.state_dict()
+
+    def init_random_vae(self, state_dict=None):
+        """state_dict: from random_vae_state_dict(), to build it once for several models."""
+        self._init_random_vae(state_dict if state_dict is not None else self.random_vae_state_dict())
+
+    def init_random_text_encoder(self, llm_config, byt5_config):
+        """Qwen2.5-VL (its vision tower stays full size: ComfyUI fixes it) and ByT5. llm_config overrides
+        comfy.text_encoders.llama.Qwen25_7BVLI_Config (e.g. hidden_size, intermediate_size, num_hidden_layers >= 3:
+        ComfyUI takes the third-to-last hidden state, num_attention_heads, num_key_value_heads); byt5_config overrides
+        ByT5's T5 config (e.g. num_layers, num_heads, d_kv, d_ff; d_model stays 1472, the size byt5_in takes)."""
+        self._init_random_text_encoder(
+            0, comfy.text_encoders.hunyuan_image.te(byt5=True, dtype_llama=torch.bfloat16),
+            comfy.text_encoders.hunyuan_video.HunyuanVideo15Tokenizer,
+            # ComfyUI's ByT5 model has no model_name, so it reads its overrides from the key with an empty name.
+            {'qwen25_7b_model_config': llm_config, '_model_config': byt5_config},
+        )
+
 
 class InitialLayer(nn.Module):
     def __init__(self, model):
@@ -216,7 +255,8 @@ class InitialLayer(nn.Module):
         self.txt_in = model.txt_in
         self.cond_type_embedding = model.cond_type_embedding
         self.byt5_in = model.byt5_in
-        self.vision_in = model.vision_in  # not used?
+        # Unused (image-to-video only), but held here so that saving the full model includes it.
+        self.vision_in = model.vision_in
         self.pe_embedder = model.pe_embedder
         self.model = [model]
 
@@ -228,67 +268,56 @@ class InitialLayer(nn.Module):
         for item in inputs:
             if torch.is_floating_point(item):
                 item.requires_grad_(True)
-        x, timesteps, context, attention_mask, context_byt5, attention_mask_byt5 = inputs
+        x, timesteps, txt, txt_mask, txt_byt5, txt_byt5_mask = inputs
 
+        # As ComfyUI's HunyuanVideo.forward_orig, for HunyuanVideo 1.5 text-to-video.
         bs = x.shape[0]
-        if len(self.patch_size) == 3:
-            img_ids = self.img_ids(x)
-            txt_ids = torch.zeros((bs, context.shape[1], 3), device=x.device, dtype=x.dtype)
-        else:
-            img_ids = self.img_ids_2d(x)
-            txt_ids = torch.zeros((bs, context.shape[1], 2), device=x.device, dtype=x.dtype)
+        initial_shape = torch.tensor(x.shape, device=x.device)
+        img = self.img_in(x)
 
-        img = x
-        txt = context
-        txt_mask = attention_mask
-        txt_byt5 = context_byt5
-        txt_byt5_mask = attention_mask_byt5
-
-        initial_shape = torch.tensor(img.shape, device=img.device)
-        img = self.img_in(img)
-        vec = self.time_in(timestep_embedding(timesteps, 256, time_factor=1.0).to(img.dtype))
-
-        assert txt_mask.dtype == torch.bool
-        assert txt_byt5_mask.dtype == torch.bool
-
-        txt = self.txt_in(txt, timesteps, txt_mask)
+        txt_mask_additive = (txt_mask - 1).to(img.dtype) * torch.finfo(img.dtype).max
+        txt = token_refiner(self.txt_in, txt, timesteps, txt_mask, txt_mask_additive)
 
         if self.cond_type_embedding is not None:
-            self.cond_type_embedding.to(txt.device)
-            cond_emb = self.cond_type_embedding(torch.zeros_like(txt[:, :, 0], device=txt.device, dtype=torch.long))
+            cond_emb = self.cond_type_embedding(torch.zeros_like(txt[:, :, 0], dtype=torch.long))
             txt = txt + cond_emb.to(txt.dtype)
 
-        if self.byt5_in is not None and txt_byt5 is not None:
-            txt_byt5 = self.byt5_in(txt_byt5)
-            if self.cond_type_embedding is not None:
-                cond_emb = self.cond_type_embedding(torch.ones_like(txt_byt5[:, :, 0], device=txt_byt5.device, dtype=torch.long))
-                txt_byt5 = txt_byt5 + cond_emb.to(txt_byt5.dtype)
-                txt = torch.cat((txt_byt5, txt), dim=1) # byt5 first for HunyuanVideo1.5
-                txt_mask = torch.cat((txt_byt5_mask, txt_mask), dim=1)
-            else:
-                txt = torch.cat((txt, txt_byt5), dim=1)
-                txt_mask = torch.cat((txt_mask, txt_byt5_mask), dim=1)
-            txt_byt5_ids = torch.zeros((txt_ids.shape[0], txt_byt5.shape[1], txt_ids.shape[-1]), device=txt_ids.device, dtype=txt_ids.dtype)
-            txt_ids = torch.cat((txt_ids, txt_byt5_ids), dim=1)
+        vec = self.time_in(timestep_embedding(timesteps, 256, time_factor=1.0).to(img.dtype))
 
-        # Text tokens come first in the joint sequence, as ComfyUI's DoubleStreamBlock concatenates them.
-        ids = torch.cat((txt_ids, img_ids), dim=1)
-        pe = self.pe_embedder(ids)
+        txt_byt5 = self.byt5_in(txt_byt5)
+        if self.cond_type_embedding is not None:
+            cond_emb = self.cond_type_embedding(torch.ones_like(txt_byt5[:, :, 0], dtype=torch.long))
+            txt_byt5 = txt_byt5 + cond_emb.to(txt_byt5.dtype)
+            txt = torch.cat((txt_byt5, txt), dim=1)  # byt5 first for HunyuanVideo 1.5
+            txt_mask = torch.cat((txt_byt5_mask, txt_mask), dim=1)
+        else:
+            txt = torch.cat((txt, txt_byt5), dim=1)
+            txt_mask = torch.cat((txt_mask, txt_byt5_mask), dim=1)
+
+        # Text tokens come first in the joint sequence, as ComfyUI's DoubleStreamBlock concatenates them. Text positions
+        # are all zero.
+        img_ids = self.img_ids(x)
+        txt_ids = torch.zeros((bs, txt.shape[1], 3), device=x.device, dtype=x.dtype)
+        pe = self.pe_embedder(torch.cat((txt_ids, img_ids), dim=1))
         pe.requires_grad_(True)
 
-        attn_mask_len = txt.shape[1] + img.shape[1]
-        attn_mask = torch.ones((bs, 1, 1, attn_mask_len), dtype=torch.bool, device=img.device)
-        attn_mask[:, 0, 0, :txt.shape[1]] = txt_mask
+        # Boolean, so that pipeline parallelism doesn't need a gradient for it. ComfyUI encodes one prompt, unpadded,
+        # without a mask; masking the padding gives the same attention for the caption's tokens.
+        attn_mask = torch.ones((bs, 1, 1, txt.shape[1] + img.shape[1]), dtype=torch.bool, device=img.device)
+        attn_mask[:, 0, 0, :txt.shape[1]] = txt_mask.bool()
 
         return make_contiguous(img, txt, vec, pe, attn_mask, initial_shape)
 
 
 class TransformerLayer(nn.Module):
-    def __init__(self, layer, block_idx, offloader):
+    def __init__(self, layer, block_idx, offloader, is_last=False):
         super().__init__()
         self.layer = layer
         self.block_idx = block_idx
         self.offloader = offloader
+        # The last block passes on only what the final layer uses: with pipeline parallelism, every float tensor sent
+        # to the next stage must get a gradient back.
+        self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
@@ -298,6 +327,8 @@ class TransformerLayer(nn.Module):
         img, txt = self.layer(img=img, txt=txt, vec=vec, pe=pe, attn_mask=attn_mask, modulation_dims_img=None, modulation_dims_txt=None)
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
+        if self.is_last:
+            return make_contiguous(img, vec, initial_shape)
         return make_contiguous(img, txt, vec, pe, attn_mask, initial_shape)
 
 
@@ -313,7 +344,7 @@ class FinalLayer(nn.Module):
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     @torch.compiler.disable
     def forward(self, inputs):
-        img, txt, vec, pe, attn_mask, initial_shape = inputs
+        img, vec, initial_shape = inputs
         initial_shape = initial_shape.tolist()
         img = self.final_layer(img, vec, modulation_dims=None)  # (N, T, patch_size ** 2 * out_channels)
 
@@ -321,10 +352,5 @@ class FinalLayer(nn.Module):
         for i in range(len(shape)):
             shape[i] = shape[i] // self.patch_size[i]
         img = img.reshape([img.shape[0]] + shape + [self.out_channels] + self.patch_size)
-        if img.ndim == 8:
-            img = img.permute(0, 4, 1, 5, 2, 6, 3, 7)
-            img = img.reshape(initial_shape[0], self.out_channels, initial_shape[2], initial_shape[3], initial_shape[4])
-        else:
-            img = img.permute(0, 3, 1, 4, 2, 5)
-            img = img.reshape(initial_shape[0], self.out_channels, initial_shape[2], initial_shape[3])
-        return img
+        img = img.permute(0, 4, 1, 5, 2, 6, 3, 7)
+        return img.reshape(initial_shape[0], self.out_channels, initial_shape[2], initial_shape[3], initial_shape[4])
