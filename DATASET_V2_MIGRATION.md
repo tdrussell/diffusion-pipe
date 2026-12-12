@@ -422,7 +422,7 @@ what they cover.
 | `ernie_image` | ComfyPipeline image | done |
 | `ideogram4` | ComfyPipeline image | done |
 | `qwen_image21` | ComfyPipeline image | not started |
-| `moss_image` | ComfyPipeline image | not started |
+| `moss_image` | ComfyPipeline image | done |
 | `krea2` | ComfyPipeline image | not started |
 | `auraflow` | BasePipeline image | not started |
 | `chroma` | BasePipeline image | not started |
@@ -457,6 +457,23 @@ Done, on the generic spec; `test_ideogram4.py` is the shared class with sizes. W
 - Tested with the text-only Qwen3-8B text encoder. The full Qwen3-VL-8B variant (`te_qwen3vl`, picked by the weight
   file) isn't covered.
 - `CommonPipeline.check_same_size_latents(inputs)`: the mixed-size error, now shared by Z-Image, Ernie and Ideogram 4.
+
+### MOSS-Image (2026-12-12)
+
+Done, on the generic spec; `test_moss_image.py`. What came up:
+- **Bug fixed: image positions depended on the other captions of the micro-batch** (the Z-Image / Ernie
+  problem). The image sits after the text on RoPE's f axis, at the padded text length; ComfyUI inference, which
+  never pads, puts it at the caption's own length. `InitialLayer` now builds the image part of the RoPE tensor per
+  sample (it was shared across the batch). Caught by the padding test.
+- **Bug fixed: pipeline parallelism would crash** at the boundary before `FinalLayer` (it ignores the RoPE and
+  modulation tensors). The last block sends only what `FinalLayer` uses.
+- Caption padding in the text encoder is right: Qwen3.5's tokenizer and encoder agree on the pad token.
+- Random init: Qwen3.5's vision tower sizes come from a module-level table (`QWEN35_MODELS`), not the config, so
+  `init_random_text_encoder(vision_config, ...)` swaps the table entry while it builds; with the real sizes, every
+  test would build a ~400M-parameter vision tower. Overriding `num_hidden_layers` needs a matching `layer_types`
+  (linear / full attention), and the full-attention `head_dim` (256) stays: its rotary part must match
+  `mrope_section`. Qwen-Image-2.1's text encoder (Qwen3-VL, `QWEN3VL_VISION`) has the same vision table.
+- Timestep and output convention checked against ComfyUI's model (flow, timestep in [0, 1], no sign flip).
 
 ## Phase 3: remove the legacy path
 

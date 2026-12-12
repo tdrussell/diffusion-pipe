@@ -5,12 +5,15 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from models.base import ComfyPipeline, make_contiguous
+from models.base import ComfyPipeline, make_contiguous, random_flux2_vae_state_dict
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift
 from utils.offloading import ModelOffloader
 import comfy.latent_formats
 from comfy.ldm.flux.layers import timestep_embedding
 import comfy.ldm.moss_image.model
+import comfy.supported_models
+import comfy.text_encoders.moss_image
+import comfy.text_encoders.qwen35
 from comfy.ldm.moss_image.model import modulated_rms_norm, rope_split_half, situ, gated_residual
 from comfy.ldm.modules.attention import AttentionTensorContainer, optimized_attention, ComfyAttention
 import comfy.model_prefetch
@@ -125,6 +128,39 @@ class MossImagePipeline(ComfyPipeline):
         self.latent_format = comfy.latent_formats.Flux2()
         self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
 
+    def get_dataset_spec(self):
+        return self.default_dataset_spec()
+
+    # Randomly initialized components for tests (see ComfyPipeline._init_random_diffusion_model).
+
+    def init_random_diffusion_model(self, **unet_config_overrides):
+        """unet_config_overrides are comfy.ldm.moss_image.model.MOSSImage arguments, e.g. dim, ffn_dim, num_heads
+        (head size dim / num_heads, a multiple of 8), num_layers, text_dim (= the text encoder's hidden size)."""
+        unet_config = {'image_model': 'moss_image', 'dim': 3072, 'ffn_dim': 8192, 'num_heads': 24, 'num_layers': 42,
+                       'fused_qkv': False, **unet_config_overrides}
+        self._init_random_diffusion_model(comfy.supported_models.MOSSImage(unet_config))
+
+    def init_random_vae(self, decoder_ch=128):
+        """A Flux2 VAE (see random_flux2_vae_state_dict)."""
+        self._init_random_vae(random_flux2_vae_state_dict(decoder_ch))
+
+    def init_random_text_encoder(self, vision_config, **config_overrides):
+        """Qwen3.5-9B; config_overrides change its config (comfy.text_encoders.qwen35.Qwen35Config), e.g.
+        hidden_size, num_hidden_layers with matching layer_types. vision_config: the vision tower's sizes (hidden_size,
+        num_heads, intermediate_size, depth), which ComfyUI takes from a table rather than the config; the vision tower
+        is built but unused for text."""
+        sizes = comfy.text_encoders.qwen35.QWEN35_MODELS['qwen35_9b']
+        real_vision = sizes['vision']
+        sizes['vision'] = vision_config
+        try:
+            # dtype_llama: what comfy.sd.load_clip detects from the (bf16) weight file.
+            self._init_random_text_encoder(
+                0, comfy.text_encoders.moss_image.te(dtype_llama=torch.bfloat16), comfy.text_encoders.moss_image.MOSSImageTokenizer,
+                {'qwen35_9b_model_config': config_overrides},
+            )
+        finally:
+            sizes['vision'] = real_vision
+
     def to_layers(self):
         diffusion_model = self.diffusion_model
         transformer_options = {
@@ -132,8 +168,9 @@ class MossImagePipeline(ComfyPipeline):
             'block_type': 'single',
         }
         layers = [InitialLayer(diffusion_model)]
+        num_blocks = len(diffusion_model.layers)
         for i, block in enumerate(diffusion_model.layers):
-            layers.append(TransformerLayer(block, i, transformer_options, self.offloader))
+            layers.append(TransformerLayer(block, i, transformer_options, self.offloader, is_last=(i == num_blocks - 1)))
         layers.append(FinalLayer(diffusion_model))
         return layers
 
@@ -153,6 +190,7 @@ class MossImagePipeline(ComfyPipeline):
         return text_embeds, attention_mask
 
     def prepare_inputs(self, inputs, timestep_quantile=None):
+        self.check_same_size_latents(inputs)
         latents = inputs['latents'].float()
         mask = inputs['mask']
 
@@ -243,6 +281,11 @@ class InitialLayer(nn.Module):
         B, _, H, W = x.shape
         dtype, device = x.dtype, x.device
         pe = self.rope(H, W, context.shape[1], device)
+        # The image sits after the text on the f axis. Text embeddings are padded on the right to the longest caption
+        # of the micro-batch; as in ComfyUI inference, which never pads, each image goes after its own caption.
+        text_lens = context_mask.sum(dim=1).tolist()
+        image_pe = {n: self.rope(H, W, n, device)[:, :H * W] for n in set(text_lens)}
+        pe = torch.cat([torch.cat([image_pe[n], pe[:, H * W:]], dim=1) for n in text_lens])
 
         vec = self.time_embedding(timestep_embedding(timestep, 256).to(dtype))
         mod = self.shared_block_modulation(vec).unflatten(-1, (6, -1)).unsqueeze(2).unbind(1)
@@ -270,13 +313,14 @@ class InitialLayer(nn.Module):
 
 
 class TransformerLayer(nn.Module):
-    def __init__(self, layer, block_idx, transformer_options, offloader):
+    def __init__(self, layer, block_idx, transformer_options, offloader, is_last=False):
         super().__init__()
         self.layer = layer
         self.block_idx = block_idx
         transformer_options['block_index'] = block_idx
         self.transformer_options = transformer_options
         self.offloader = offloader
+        self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
@@ -286,6 +330,10 @@ class TransformerLayer(nn.Module):
         x = self.layer(x, mod, pe, sequence_mask, self.transformer_options)
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
+        if self.is_last:
+            # Only what FinalLayer uses. With pipeline parallelism, a float tensor the next stage ignores (pe, mod)
+            # gets no gradient, which crashes DeepSpeed.
+            return make_contiguous(x, head_shift, head_scale, sizes)
         return make_contiguous(x, pe, sequence_mask, head_shift, head_scale, sizes, *mod)
 
 
@@ -302,7 +350,7 @@ class FinalLayer(nn.Module):
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     @torch.compiler.disable
     def forward(self, inputs):
-        x, pe, sequence_mask, head_shift, head_scale, sizes, *mod = inputs
+        x, head_shift, head_scale, sizes = inputs
         B = x.shape[0]
         H, W = sizes.tolist()
         out = self.final_linear_video(modulated_rms_norm(x[:, :H * W], self.final_norm_video, head_scale, head_shift))
