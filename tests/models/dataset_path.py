@@ -4,12 +4,14 @@ import pickle
 from types import SimpleNamespace
 
 import numpy as np
+import torch
 from PIL import Image
 
+from dataset_v2 import records
 from dataset_v2.caching import CacheOptions, run_caching
 from dataset_v2.config import BatchConfig, parse_dataset_config
-from dataset_v2.spec import without_callables
-from dataset_v2.training_dataset import TrainingDataset
+from dataset_v2.spec import LatentEncodeBatch, TextEncodeBatch, without_callables
+from dataset_v2.training_dataset import TrainingDataset, collate
 from utils.dataloader import TrainerDataLoader
 
 # What TrainerDataLoader needs of the DeepSpeed engine: without pipeline parallelism, no target broadcast.
@@ -25,6 +27,33 @@ def check_spec_pickles(model):
     assert restored.latent_fingerprint == spec.latent_fingerprint
     assert [(te.name, te.fingerprint, te.cached) for te in restored.text_encoders] == \
         [(te.name, te.fingerprint, te.cached) for te in spec.text_encoders]
+
+
+@torch.no_grad()
+def encode_like_dataset_v2(model, pixels, captions, masks):
+    """Build a training batch the way dataset_v2 does: encode with the spec's encoders (as caching does), store and
+    load each record (records.encode / decode), and collate. pixels: uint8 (B, 3, 1, H, W), as media preprocessing
+    produces them; masks: per item uint8 (H, W) or None.
+    """
+    spec = model.get_dataset_spec()
+    batch_size = len(captions)
+    is_video = [False] * batch_size
+    spec.load_vae('cuda')
+    out = spec.encode_latents(LatentEncodeBatch(pixels.to('cuda'), [None] * batch_size, [[] for _ in captions], is_video))
+    latent_records = records.unbatch(out, batch_size)
+    for rec, mask in zip(latent_records, masks):
+        if mask is not None:
+            rec['mask'] = mask  # caching stores the mask in the latent record
+    examples = [records.decode(records.encode(rec)) for rec in latent_records]
+    for _, te in spec.cached_text_encoders():
+        te.load('cuda')
+        out = te.encode(TextEncodeBatch(captions, is_video))
+        for example, rec in zip(examples, records.unbatch(out, batch_size)):
+            example.update(records.decode(records.encode(rec)))
+    # The fields TrainingDataset.load_example adds.
+    for example, caption in zip(examples, captions):
+        example.update(_hw=tuple(pixels.shape[-2:]), caption=caption, is_video=False, extra={})
+    return collate(examples)
 
 
 def write_image_dataset(root, sizes, captions, with_mask_on_first=True):

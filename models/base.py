@@ -1,3 +1,5 @@
+from functools import partial
+import json
 from pathlib import Path
 import re
 import tarfile
@@ -19,8 +21,10 @@ import accelerate
 from diffusers import FlowMatchEulerDiscreteScheduler
 from tqdm import tqdm
 
+from dataset_v2.spec import DatasetSpec, LatentEncodeBatch, TextEncodeBatch, TextEncoderSpec
 from utils.common import is_main_process, VIDEO_EXTENSIONS, round_to_nearest_multiple, round_down_to_multiple, AUTOCAST_DTYPE, empty_cuda_cache
 import comfy.utils
+import comfy.model_patcher
 import comfy.sd
 import comfy.sd1_clip
 from comfy.sd1_clip import SD1Tokenizer
@@ -343,6 +347,101 @@ class CommonPipeline:
     def free_vae_and_te(self):
         pass
 
+    # dataset_v2 (design_docs/dataset_v2_design_doc.md §10). default_dataset_spec() builds the spec from the legacy
+    # hooks get_call_vae_fn / get_call_text_encoder_fn, for image models; a model opts in with
+    # `def get_dataset_spec(self): return self.default_dataset_spec()` (train.py and cache_dataset.py use dataset_v2
+    # for models that have get_dataset_spec). The spec's callables are methods of this object, which is pickled into
+    # the caching processes (one per GPU), so it must pickle without its weights: VAE and text encoders load lazily.
+
+    # Part of the cache fingerprints. Bump it in a model when a code change alters what gets cached (latents or text
+    # embeddings), so existing caches are recomputed.
+    cache_version = 1
+
+    def default_dataset_spec(self):
+        if self.framerate is not None:
+            raise NotImplementedError(f'{type(self).__name__}: default_dataset_spec() is for image models')
+        text_encoders = [
+            TextEncoderSpec(
+                name='text_encoder',   # store folder te_<i>_text_encoder
+                fingerprint=self.dataset_cache_fingerprint(f'text_encoder_{i}'),
+                load=partial(self._spec_load_text_encoder, i),
+                unload=partial(self._spec_unload_text_encoder, i),
+                encode=partial(self._spec_encode_text, i),
+            )
+            for i in range(len(self.get_text_encoders()))
+        ]
+        return DatasetSpec(
+            model_name=self.name,
+            latent_fingerprint=self.dataset_cache_fingerprint('vae', round=self.pixels_round_to_multiple),
+            encode_latents=self._spec_encode_latents,
+            load_vae=self._spec_load_vae,
+            unload_vae=self._spec_unload_vae,
+            round_w=self.pixels_round_to_multiple,
+            round_h=self.pixels_round_to_multiple,
+            supports_video=False,
+            text_encoders=text_encoders,
+        )
+
+    def dataset_cache_fingerprint(self, component, **options):
+        """Everything that determines a component's cached outputs (D4 in DATASET_V2_MIGRATION.md): the model,
+        cache_version, dtype, and the config values cache_fingerprint_options() lists. Not the diffusion model,
+        adapter or training settings."""
+        fp = {
+            'model': self.name,
+            'component': component,
+            'cache_version': self.cache_version,
+            'dtype': str(self.model_config['dtype']),
+            **self.cache_fingerprint_options(component),
+            **options,
+        }
+        return json.dumps(fp, sort_keys=True)
+
+    def cache_fingerprint_options(self, component):
+        """The config values that affect what `component` ('vae' or 'text_encoder_<i>') encodes, as a dict."""
+        raise NotImplementedError()
+
+    def _spec_load_vae(self, device):
+        _load_component(self.get_vae(), device)
+
+    def _spec_unload_vae(self):
+        _unload_component(self.get_vae())
+
+    def _spec_encode_latents(self, batch: LatentEncodeBatch):
+        # uint8 [B, 3, 1, H, W] -> float [B, 3, H, W] in [0, 1], as the legacy preprocessing (ToTensor()) made them.
+        pixels = batch.pixels.float().squeeze(2) / 255
+        return self.get_call_vae_fn(self.get_vae())(pixels)
+
+    def _spec_load_text_encoder(self, i, device):
+        _load_component(self.get_text_encoders()[i], device)
+
+    def _spec_unload_text_encoder(self, i):
+        _unload_component(self.get_text_encoders()[i])
+
+    def _spec_encode_text(self, i, batch: TextEncodeBatch):
+        return self.get_call_text_encoder_fn(self.get_text_encoders()[i])(batch.captions, batch.is_video)
+
+    def __getstate__(self):
+        # Only pickled for the caching processes, which never train: leave out the offloader (holds a queue).
+        state = self.__dict__.copy()
+        state.pop('offloader', None)
+        return state
+
+
+def _load_component(component, device):
+    if isinstance(component, ModelWrapper):
+        component.load_model_if_needed()   # ComfyUI moves it to the current CUDA device when it runs
+    else:
+        component.to(device)
+
+
+def _unload_component(component):
+    if isinstance(component, ModelWrapper):
+        component.unload()
+        model_management.unload_all_models()
+        model_management.soft_empty_cache()
+    else:
+        component.to('cpu')
+
 
 class BasePipeline(CommonPipeline):
     def __init__(self, *args, **kwargs):
@@ -502,12 +601,19 @@ comfy.sd1_clip.ClipTokenWeightEncoder.encode_token_weights = encode_token_weight
 
 
 class ModelWrapper:
-    '''Simple wrapper that delays loading the model, since the model isn't needed if the training data is already cached.'''
+    '''Simple wrapper that delays loading the model, since the model isn't needed if the training data is already cached.
+
+    load_fn must pickle (a module-level function or a functools.partial of one): the pipeline, wrappers included, is
+    pickled into the dataset_v2 caching processes.'''
     def __init__(self, load_fn):
         self._load_fn = load_fn
         self._model = None
 
     def __getattr__(self, name):
+        # Only called for attributes the wrapper doesn't have. Private names are never forwarded: pickle looks some
+        # up before __dict__ is restored, and forwarding them would recurse.
+        if name.startswith('_'):
+            raise AttributeError(name)
         if self._model is None:
             raise RuntimeError("Model wasn't loaded, this shouldn't ever happen.")
         return getattr(self._model, name)
@@ -515,6 +621,70 @@ class ModelWrapper:
     def load_model_if_needed(self):
         if self._model is None:
             self._model = self._load_fn()
+
+    def set_model(self, model):
+        """Use an already built model (random weights in tests) instead of load_fn."""
+        self._model = model
+
+    def unload(self):
+        self._model = None
+
+
+def _vae_encode_crop_pixels(self, pixels):
+    if self.crop_input:
+        downscale_ratio = self.spacial_compression_encode()
+
+        dims = pixels.shape[-3:-1]  # only change from source
+        for d in range(len(dims)):
+            x = (dims[d] // downscale_ratio) * downscale_ratio
+            x_offset = (dims[d] % downscale_ratio) // 2
+            if x != dims[d]:
+                pixels = pixels.narrow(d + 1, x_offset, x)
+
+    if pixels.shape[-1] > self.output_channels:
+        pixels = pixels[..., :self.output_channels]
+    elif pixels.shape[-1] < self.output_channels:
+        if self.pad_channel_value is not None:
+            if isinstance(self.pad_channel_value, str):
+                mode = self.pad_channel_value
+                value = None
+            else:
+                mode = "constant"
+                value = self.pad_channel_value
+
+            pixels = torch.nn.functional.pad(pixels, (0, self.output_channels - pixels.shape[-1]), mode=mode, value=value)
+    return pixels
+
+
+@torch.no_grad()
+def randomize_parameters(module):
+    """Random weights for a module built without initialization (ComfyUI's ops skip it). Small enough that a few
+    random layers keep activations finite: matrices ~ N(0, 1/fan_in), norm weights 1, other vectors 0."""
+    for name, p in module.named_parameters():
+        if p.ndim >= 2:
+            fan_in = p[0].numel()
+            p.copy_(torch.randn(p.shape) * fan_in ** -0.5)
+        elif name.endswith('weight') or 'norm' in name:
+            p.fill_(1)
+        else:
+            p.zero_()
+
+
+def patch_comfy_vae(vae):
+    # patch this to handle 5D video tensor (original code expects 4D even for video)
+    vae.vae_encode_crop_pixels = types.MethodType(_vae_encode_crop_pixels, vae)
+
+
+def _load_comfy_vae(path):
+    sd = comfy.utils.load_torch_file(path)
+    vae = comfy.sd.VAE(sd=sd)
+    vae.throw_exception_if_invalid()
+    patch_comfy_vae(vae)
+    return vae
+
+
+def _load_comfy_text_encoder(paths, clip_type):
+    return comfy.sd.load_clip(ckpt_paths=paths, clip_type=clip_type, disable_dynamic=True)
 
 
 def tokenize_with_weights(self, text:str, return_word_ids=False, **kwargs):
@@ -546,41 +716,7 @@ class ComfyPipeline(CommonPipeline):
         self.latent_format = None
 
         # VAE
-        def load_fn():
-            sd = comfy.utils.load_torch_file(self.model_config['vae'])
-            vae = comfy.sd.VAE(sd=sd)
-            vae.throw_exception_if_invalid()
-
-            def vae_encode_crop_pixels(self, pixels):
-                if self.crop_input:
-                    downscale_ratio = self.spacial_compression_encode()
-
-                    dims = pixels.shape[-3:-1]  # only change from source
-                    for d in range(len(dims)):
-                        x = (dims[d] // downscale_ratio) * downscale_ratio
-                        x_offset = (dims[d] % downscale_ratio) // 2
-                        if x != dims[d]:
-                            pixels = pixels.narrow(d + 1, x_offset, x)
-
-                if pixels.shape[-1] > self.output_channels:
-                    pixels = pixels[..., :self.output_channels]
-                elif pixels.shape[-1] < self.output_channels:
-                    if self.pad_channel_value is not None:
-                        if isinstance(self.pad_channel_value, str):
-                            mode = self.pad_channel_value
-                            value = None
-                        else:
-                            mode = "constant"
-                            value = self.pad_channel_value
-
-                        pixels = torch.nn.functional.pad(pixels, (0, self.output_channels - pixels.shape[-1]), mode=mode, value=value)
-                return pixels
-
-            # patch this to handle 5D video tensor (original code expects 4D even for video)
-            vae.vae_encode_crop_pixels = types.MethodType(vae_encode_crop_pixels, self.vae)
-            return vae
-
-        self.vae = ModelWrapper(load_fn)
+        self.vae = ModelWrapper(partial(_load_comfy_vae, self.model_config['vae']))
 
         # Text encoders
         self.text_encoders = []
@@ -594,11 +730,7 @@ class ComfyPipeline(CommonPipeline):
             if isinstance(paths, str):
                 paths = [paths]
             clip_type = getattr(comfy.sd.CLIPType, te_config['type'].upper(), comfy.sd.CLIPType.STABLE_DIFFUSION)
-
-            def load_fn():
-                return comfy.sd.load_clip(ckpt_paths=paths, clip_type=clip_type, disable_dynamic=True)
-
-            self.text_encoders.append(ModelWrapper(load_fn))
+            self.text_encoders.append(ModelWrapper(partial(_load_comfy_text_encoder, paths, clip_type)))
 
     def dequantize(self, model, diffusion_model_dtype):
         operations = comfy.ops.disable_weight_init
@@ -649,7 +781,10 @@ class ComfyPipeline(CommonPipeline):
         model_options = {}
         model_options['dtype'] = dtype
         model_patcher = comfy.sd.load_diffusion_model(self.model_config['diffusion_model'], model_options=model_options, disable_dynamic=True)
+        self._setup_diffusion_model(model_patcher)
 
+    def _setup_diffusion_model(self, model_patcher):
+        dtype = self.model_config['dtype']
         merging_adapter = False
         for adapter_path in self.model_config.get('merge_adapters', []):
             merging_adapter = True
@@ -688,6 +823,43 @@ class ComfyPipeline(CommonPipeline):
 
     def get_text_encoders(self):
         return self.text_encoders
+
+    def cache_fingerprint_options(self, component):
+        if component == 'vae':
+            return {'weights': self.model_config['vae']}
+        i = int(component.removeprefix('text_encoder_'))
+        te_config = self.model_config['text_encoders'][i]
+        return {'weights': te_config.get('paths', te_config.get('path')), 'type': te_config['type']}
+
+    # Randomly initialized components for tests, in place of loading weight files. ComfyUI detects a model's
+    # architecture from the sizes in its weight file, so these build the ComfyUI objects directly from a (tiny) config;
+    # the model's init_random_* methods supply it. Weights come from torch's global RNG.
+
+    def _init_random_diffusion_model(self, model_config):
+        """model_config: a comfy.supported_models class instance, as model detection would return it."""
+        dtype = self.model_config['dtype']
+        load_device = model_management.get_torch_device()
+        manual_cast_dtype = model_management.unet_manual_cast(dtype, load_device, model_config.supported_inference_dtypes)
+        model_config.set_inference_dtype(dtype, manual_cast_dtype, device=load_device)
+        model = model_config.get_model({}, '')
+        randomize_parameters(model.diffusion_model)
+        model_patcher = comfy.model_patcher.ModelPatcher(model, load_device=load_device, offload_device=model_management.unet_offload_device())
+        self._setup_diffusion_model(model_patcher)
+
+    def _init_random_vae(self, state_dict):
+        """state_dict: random weights in the layout of the model's VAE file."""
+        vae = comfy.sd.VAE(sd=state_dict)
+        vae.throw_exception_if_invalid()
+        patch_comfy_vae(vae)
+        self.vae.set_model(vae)
+
+    def _init_random_text_encoder(self, i, clip_class, tokenizer_class, model_options):
+        """clip_class / tokenizer_class: what comfy.sd.load_clip would pick for the model's text encoder;
+        model_options: e.g. {'<name>_model_config': {...}} to override the architecture config."""
+        target = types.SimpleNamespace(params={}, clip=clip_class, tokenizer=tokenizer_class)
+        clip = comfy.sd.CLIP(target, model_options=model_options, disable_dynamic=True)
+        randomize_parameters(clip.cond_stage_model)
+        self.text_encoders[i].set_model(clip)
 
     def free_vae_and_te(self):
         del self.vae

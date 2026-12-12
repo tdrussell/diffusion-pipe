@@ -4,6 +4,14 @@ import torch
 
 from utils.pipeline import split_pipeline_batch
 
+# The activation checkpointing modes train.py offers: activation_checkpointing = true (optionally with
+# reentrant_activation_checkpointing = true) and 'unsloth'. For utils.pipeline.get_activation_checkpoint_func.
+CHECKPOINT_CONFIGS = {
+    'non_reentrant': {'activation_checkpointing': True, 'reentrant_activation_checkpointing': False},
+    'reentrant': {'activation_checkpointing': True, 'reentrant_activation_checkpointing': True},
+    'unsloth': {'activation_checkpointing': 'unsloth', 'reentrant_activation_checkpointing': True},
+}
+
 
 def _check_layer_output(i, layer, output):
     # Pipeline parallelism sends these tuples between GPUs, so they may only contain tensors.
@@ -18,10 +26,12 @@ def _prepare_micro_batch(model, batch):
     return split_pipeline_batch(model.prepare_inputs(batch), 1)[0]
 
 
-def _load_micro_batch(micro_batch, device):
-    # The clone/detach/move PipelineEngine._exec_load_micro_batch does.
+def _load_micro_batch(micro_batch, device, checkpointing=False):
+    # The clone/detach/move PipelineEngine._exec_load_micro_batch does. With activation checkpointing (any function
+    # but DeepSpeed's own non-reentrant one, which train.py never uses), it also makes the first stage's floating-point
+    # inputs require grad.
     features, label = micro_batch
-    x = tuple(t.clone().detach().to(device) for t in features)
+    x = tuple(t.clone().detach().to(device).requires_grad_(checkpointing and t.is_floating_point()) for t in features)
     label = tuple(t.to(device).detach() for t in label)
     return x, label
 
@@ -58,7 +68,7 @@ def run_micro_batch(model, micro_batch, device='cuda', checkpoint_func=None):
     checkpoint_func, the others directly. At least one layer must be checkpointed; otherwise checkpointable_layers
     names no layer class and checkpointing silently does nothing.
     """
-    x, label = _load_micro_batch(micro_batch, device)
+    x, label = _load_micro_batch(micro_batch, device, checkpointing=checkpoint_func is not None)
 
     layers = model.to_layers()
     num_checkpointed = 0
@@ -129,15 +139,19 @@ def check_pipeline_stage_boundaries(model, batch, device='cuda'):
     assert not problems, 'pipeline parallelism would fail:\n' + '\n'.join(problems)
 
 
-def check_gradients(params):
+def check_gradients(params, unused=()):
     """Check that a backward pass reached every trainable parameter.
 
     A missing grad means part of the graph was detached, or the parameter isn't actually used. Individual grads
     may legitimately be all zero on the first step (zero-initialized adaLN gates, LoRA B matrices), so only
-    require that some grad is nonzero.
+    require that some grad is nonzero. unused: names of parameters the model knowingly never uses in training;
+    these must get no grad.
     """
     trainable = [(name, p) for name, p in params if p.requires_grad]
     assert len(trainable) > 0, 'no trainable parameters'
+    used_now = [name for name, p in trainable if name in unused and p.grad is not None]
+    assert not used_now, f'parameters listed as unused got a grad: {used_now}'
+    trainable = [(name, p) for name, p in trainable if name not in unused]
     missing = [name for name, p in trainable if p.grad is None]
     assert not missing, f'{len(missing)}/{len(trainable)} trainable params got no grad, e.g. {missing[:5]}'
     nonfinite = [name for name, p in trainable if not torch.isfinite(p.grad).all()]

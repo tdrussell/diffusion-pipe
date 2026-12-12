@@ -68,10 +68,13 @@ working. Legacy code is deleted only in phase 3.
 saying a run started on the legacy dataset code can't be resumed on v2 and must be restarted. This applies with
 `--reset_dataloader` too. No compatibility mapping.
 
-**D3. How models provide a spec: decide after phase 1.** Cosmos-Predict2 implements `get_dataset_spec()` natively in
-phase 1. Before phase 2, choose between native specs per model and a generic `get_dataset_spec()` in
-`CommonPipeline` that wraps the existing `get_call_vae_fn` / `get_call_text_encoder_fn` (uint8 pixels converted to
-float in [0, 1]), overridden only where a model needs more (edit/refs, audio, uncached TEs).
+**D3. How models provide a spec: a generic one, overridden where needed** (user, 2026-12-12). Cosmos-Predict2 keeps
+its native `get_dataset_spec()` from phase 1. Every other model uses `CommonPipeline.default_dataset_spec()`, which
+wraps the existing `get_call_vae_fn` / `get_call_text_encoder_fn` (uint8 pixels converted to float in [0, 1]), and
+overrides only what it needs more of (edit/refs, audio, uncached TEs, video). A model opts in with
+`def get_dataset_spec(self): return self.default_dataset_spec()`: train.py and cache_dataset.py switch a model to v2
+when it has `get_dataset_spec`, so the generic code can't be named that until phase 3. Fingerprint config values come
+from `cache_fingerprint_options(component)` per family (D4); `ComfyPipeline` implements it.
 
 **D4. Fingerprints.** `latent_fingerprint` and each `TextEncoderSpec.fingerprint` list the relevant config keys
 explicitly per model (or per family), plus a `cache_version` constant per model to bump on code changes. They change
@@ -309,6 +312,37 @@ Done (2026-12-12): `test_spec_pickles`, `test_dataset_path`, `test_adapter_savin
 
 Not covered by any test: loading real weight files (paths, key names in real checkpoints), and block swapping. Real
 weights need a real training run.
+
+### Z-Image (2026-12-12)
+
+Done, as the first `ComfyPipeline` model: `get_dataset_spec()` returns `default_dataset_spec()`, and
+`tests/models/test_z_image.py` has the full set of tests above. What it took, and what came up:
+- `ComfyPipeline` (`models/base.py`):
+  - The VAE and text encoder loaders were closures, which don't pickle; now `functools.partial`s of module-level
+    functions. `ModelWrapper.__getattr__` no longer forwards private names: unpickling looked one up before
+    `__dict__` was restored and recursed forever. Pickling now works for every `ComfyPipeline` model. The old
+    text encoder closures also all loaded the last text encoder in the list (late binding); no model in the docs has
+    more than one.
+  - Random components for tests: ComfyUI detects the architecture from the sizes in a weight file and only knows the
+    real sizes, so `_init_random_diffusion_model(model_config)`, `_init_random_vae(state_dict)` and
+    `_init_random_text_encoder(i, clip_class, tokenizer_class, model_options)` build the ComfyUI objects directly
+    (the same classes and code paths after detection) and `randomize_parameters` fills them (ComfyUI's layers skip
+    initialization). Each model supplies its ComfyUI classes and a tiny config. `load_diffusion_model` was split so
+    the random diffusion model goes through the same setup (`_setup_diffusion_model`).
+  - Size limits of the ComfyUI code: Z-Image needs `dim >= 256`, Qwen3's `head_dim` is fixed at 128, the text
+    encoder needs at least 3 layers (it uses the second-to-last), and the Flux VAE encoder width is fixed (the decoder
+    can be narrow).
+- `tests/models/training_step.py` didn't do what DeepSpeed does with activation checkpointing on: make the first
+  stage's float inputs require grad. Cosmos never noticed (its first layer isn't checkpointable); Z-Image's is.
+- Bug fixed: with pipeline parallelism, a stage boundary right before `FinalLayer` would crash DeepSpeed:
+  `freqs_cis` requires grad and `FinalLayer` ignores it. The last `TransformerLayer` now passes only what
+  `FinalLayer` uses.
+- `cap_pad_token` never gets a gradient in a full fine-tune (Z-Image's caption padding is disabled for pipeline
+  parallelism). Left trainable: freezing it would change the optimizer's parameter groups of existing checkpoints.
+  `check_gradients(params, unused=...)` lists it.
+- Latents match the legacy code exactly (the VAE function casts pixels to bfloat16 first).
+- A saved full Z-Image model can't be loaded back in the test (ComfyUI recognizes Z-Image by its real width).
+- Not verified with real weights: needs a real caching and training run.
 
 Legacy hooks per model, from a survey of the code at the commit above. "inherits" means the model relies on the
 base-class implementation in `models/base.py`:

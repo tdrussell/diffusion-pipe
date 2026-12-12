@@ -7,10 +7,41 @@ from torch import nn
 import torch.nn.functional as F
 from torch.nn.utils.rnn import pad_sequence
 
-from models.base import ComfyPipeline, make_contiguous
+from models.base import ComfyPipeline, make_contiguous, randomize_parameters
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift
 from utils.offloading import ModelOffloader
 import comfy.ldm.common_dit
+import comfy.ldm.models.autoencoder
+import comfy.supported_models
+import comfy.text_encoders.z_image
+
+
+# The diffusion model config ComfyUI's model detection returns for Z-Image(-Turbo) (comfy/model_detection.py).
+# init_random_diffusion_model overrides the sizes.
+UNET_CONFIG = {
+    'image_model': 'lumina2',
+    'patch_size': 2,
+    'in_channels': 16,
+    'dim': 3840,
+    'cap_feat_dim': 2560,
+    'n_layers': 30,
+    'qk_norm': True,
+    'n_heads': 30,
+    'n_kv_heads': 30,
+    'axes_dims': [32, 48, 48],
+    'axes_lens': [1536, 512, 512],
+    'rope_theta': 256.0,
+    'ffn_dim_multiplier': 8.0 / 3.0,
+    'z_image_modulation': True,
+    'time_scale': 1000.0,
+    'pad_tokens_multiple': 32,
+}
+
+# The Flux VAE as ComfyUI builds it from the VAE file (comfy/sd.py, VAE.__init__).
+FLUX_VAE_DDCONFIG = {
+    'double_z': True, 'z_channels': 16, 'resolution': 256, 'in_channels': 3, 'out_ch': 3, 'ch': 128,
+    'ch_mult': [1, 2, 4, 4], 'num_res_blocks': 2, 'attn_resolutions': [], 'dropout': 0.0,
+}
 
 
 class ZImagePipeline(ComfyPipeline):
@@ -26,15 +57,54 @@ class ZImagePipeline(ComfyPipeline):
         self.latent_format = comfy.latent_formats.Flux()
         self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
 
+    def get_dataset_spec(self):
+        return self.default_dataset_spec()
+
+    # Randomly initialized components for tests (see ComfyPipeline._init_random_diffusion_model).
+
+    def init_random_diffusion_model(self, **unet_config_overrides):
+        """unet_config_overrides change UNET_CONFIG, e.g. dim, n_layers, n_heads, axes_dims (sum = dim / n_heads),
+        cap_feat_dim (= the text encoder's hidden size)."""
+        self._init_random_diffusion_model(comfy.supported_models.ZImage({**UNET_CONFIG, **unet_config_overrides}))
+
+    def init_random_vae(self, decoder_ch=128):
+        """A Flux VAE. ComfyUI fixes the encoder width; the decoder (unused in training) can be made narrow."""
+        ddconfig = dict(FLUX_VAE_DDCONFIG)
+        vae = comfy.ldm.models.autoencoder.AutoencodingEngine(
+            regularizer_config={'target': 'comfy.ldm.models.autoencoder.DiagonalGaussianRegularizer'},
+            encoder_config={'target': 'comfy.ldm.modules.diffusionmodules.model.Encoder', 'params': ddconfig},
+            decoder_config={'target': 'comfy.ldm.modules.diffusionmodules.model.Decoder', 'params': {**ddconfig, 'ch': decoder_ch}},
+        )
+        randomize_parameters(vae)
+        self._init_random_vae(vae.state_dict())
+
+    def init_random_text_encoder(self, **config_overrides):
+        """Qwen3-4B; config_overrides change its config (comfy.text_encoders.llama.Qwen3_4BConfig), e.g. hidden_size,
+        num_hidden_layers."""
+        # dtype_llama: what comfy.sd.load_clip detects from the (bf16) weight file.
+        self._init_random_text_encoder(
+            0, comfy.text_encoders.z_image.te(dtype_llama=torch.bfloat16), comfy.text_encoders.z_image.ZImageTokenizer,
+            {'qwen3_4b_model_config': config_overrides},
+        )
+
     def to_layers(self):
         diffusion_model = self.diffusion_model
         layers = [InitialLayer(diffusion_model)]
+        num_blocks = len(diffusion_model.layers)
         for i, block in enumerate(diffusion_model.layers):
-            layers.append(TransformerLayer(block, i, self.offloader))
+            layers.append(TransformerLayer(block, i, self.offloader, is_last=(i == num_blocks - 1)))
         layers.append(FinalLayer(diffusion_model))
         return layers
 
     def prepare_inputs(self, inputs, timestep_quantile=None):
+        if isinstance(inputs['latents'], list):
+            # dataset_v2 collates differently shaped items into lists, which happens only with aspect-ratio bucketing off.
+            raise ValueError(
+                f'{self.name} needs every item in a micro-batch to have the same size, but got '
+                f'{len(inputs["latents"])} items of different sizes. This happens when aspect-ratio bucketing is off '
+                '(no min_ar / max_ar / num_ar_buckets / ar_buckets at the top level of the dataset config): turn it on, '
+                'or set the micro-batch size to 1 (micro_batch_size_per_gpu, or image_micro_batch_size_per_gpu if set).'
+            )
         latents = inputs['latents'].float()
         text_embeds = inputs['text_embeds_0']
         attention_mask = inputs['attention_mask_0']
@@ -219,11 +289,12 @@ class InitialLayer(nn.Module):
 
 
 class TransformerLayer(nn.Module):
-    def __init__(self, layer, block_idx, offloader):
+    def __init__(self, layer, block_idx, offloader, is_last=False):
         super().__init__()
         self.layer = layer
         self.block_idx = block_idx
         self.offloader = offloader
+        self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
@@ -233,6 +304,10 @@ class TransformerLayer(nn.Module):
         x = self.layer(x, mask, freqs_cis, adaln_input)
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
+        if self.is_last:
+            # Only what FinalLayer uses. With pipeline parallelism, a float tensor the next stage ignores (freqs_cis)
+            # gets no gradient, which crashes DeepSpeed.
+            return make_contiguous(x, adaln_input, img_size, cap_size)
         return make_contiguous(x, mask, freqs_cis, adaln_input, img_size, cap_size)
 
 
@@ -248,7 +323,7 @@ class FinalLayer(nn.Module):
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     @torch.compiler.disable
     def forward(self, inputs):
-        x, mask, freqs_cis, adaln_input, img_size, cap_size = inputs
+        x, adaln_input, img_size, cap_size = inputs
         img_size = [(row[0].item(), row[1].item()) for row in img_size]
         cap_size = [row.item() for row in cap_size]
         x = self.final_layer(x, adaln_input)
