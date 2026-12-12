@@ -11,6 +11,7 @@ Notes for AI agents working in diffusion-pipe: a DeepSpeed pipeline-parallel tra
 - **`[model.random_init]` is a test-only config key**, used by `tests/train/`. Don't add it to the example configs. Its sub-tables (`diffusion_model`, `vae`, `text_encoder`) are passed to the model's `init_random_*` methods in place of loading weight files. Each component is built under a fixed seed (`seed`, default 0), so every rank gets identical frozen weights. That matters because `utils/patches.py` skips broadcasting parameters that don't require grad. The model appends `_random_init` to its cache directory name so random-weight caches never mix with real ones.
 - **`legacy_dataset = true` (top level) is a test-only config key**: it makes `train.py` use the legacy dataset code for a model that implements `get_dataset_spec()`, so `tests/train/` can cover both paths. It goes away with the legacy code (`DATASET_V2_MIGRATION.md` phase 3).
 - `tools/` holds one-off VAE/model check scripts, and `examples/` holds configs.
+- `docs/future_work.md` lists known issues and ideas not acted on yet, with what is known about each. Check it before working on a model it mentions, and add to it when you find something you won't fix now.
 - Almost nothing imports without an NVIDIA GPU: `utils/dataset.py` and every model import `comfy.model_management`, which initializes CUDA at import time. On a machine without a GPU, the only available check is:
   ```
   python -m compileall -q models utils optimizers train.py
