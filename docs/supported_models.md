@@ -477,7 +477,7 @@ I don't know what the shift value should be. I did one test run with shift=1 and
 
 `blocks_to_swap = 46` is the maximum for this model, and with that, it might barely fit in 24GB VRAM if the resolution, video length, and LoRA rank are all low enough. More VRAM or multiple GPUs + pipeline parallelism is better for this model though.
 
-LoRAs are saved in ComfyUI format. Full finetune is technically possible, but it would save only the diffusion model and not the packed checkpoint (which includes things like VAE, audio vocoder, etc). I can't test full finetune because I don't have enough VRAM.
+LoRAs are saved in ComfyUI format, without the transformer blocks' audio modules (they aren't trained without audio). Full finetune is technically possible, but it would save only the diffusion model and not the packed checkpoint (which includes things like VAE, audio vocoder, etc). I can't test full finetune because I don't have enough VRAM.
 
 ## Ideogram4
 ```

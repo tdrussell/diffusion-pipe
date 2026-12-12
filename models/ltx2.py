@@ -1,7 +1,7 @@
+import json
 import os
-import types
+from functools import partial
 from typing import Tuple
-import re
 import math
 from utils.submodules import add_submodule_path
 add_submodule_path('ComfyUI')
@@ -11,17 +11,68 @@ from torch import nn
 import torch.nn.functional as F
 import safetensors
 
-from models.base import ComfyPipeline, make_contiguous, ModelWrapper, PreprocessMediaFile
+from models.base import (
+    CommonPipeline, ComfyPipeline, make_contiguous, ModelWrapper, PreprocessMediaFile, patch_comfy_vae,
+    randomize_parameters, _load_comfy_text_encoder,
+)
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, is_main_process, one_at_a_time
 from utils.offloading import ModelOffloader
 import comfy.ldm.common_dit
 import comfy.latent_formats
 import comfy.model_management
+import comfy.sd
+import comfy.supported_models
 import comfy.text_encoders.lt
-import comfy.ldm.common_dit
+import comfy.utils
 from comfy.ldm.lightricks.av_model import CompressedTimestep, BasicAVTransformerBlock
-from comfy.ldm.lightricks.model import LTXRopeType
+from comfy.ldm.lightricks.model import LTXBaseModel, LTXRopeType, LTXVModel
 
+# The LTX-2.3 transformer config, from the metadata of ltx-2.3-22b-dev.safetensors (ComfyUI reads it from there). For
+# init_random_diffusion_model.
+LTX23_TRANSFORMER_CONFIG = {
+    'activation_fn': 'gelu-approximate', 'attention_bias': True, 'attention_head_dim': 128, 'attention_type': 'default',
+    'caption_channels': 3840, 'cross_attention_dim': 4096, 'double_self_attention': False, 'dropout': 0.0,
+    'in_channels': 128, 'norm_elementwise_affine': False, 'norm_eps': 1e-06, 'norm_num_groups': 32,
+    'num_attention_heads': 32, 'num_embeds_ada_norm': 1000, 'num_layers': 48, 'num_vector_embeds': None,
+    'only_cross_attention': False, 'cross_attention_norm': True, 'out_channels': 128, 'upcast_attention': False,
+    'use_linear_projection': False, 'qk_norm': 'rms_norm', 'standardization_norm': 'rms_norm',
+    'positional_embedding_type': 'rope', 'positional_embedding_theta': 10000.0,
+    'positional_embedding_max_pos': [20, 2048, 2048], 'timestep_scale_multiplier': 1000,
+    'av_ca_timestep_scale_multiplier': 1000.0, 'causal_temporal_positioning': True, 'audio_num_attention_heads': 32,
+    'audio_attention_head_dim': 64, 'use_audio_video_cross_attention': True, 'share_ff': False,
+    'audio_out_channels': 128, 'audio_cross_attention_dim': 2048, 'audio_positional_embedding_max_pos': [20],
+    'av_cross_ada_norm': True, 'use_embeddings_connector': True, 'connector_attention_head_dim': 128,
+    'connector_num_attention_heads': 32, 'connector_num_layers': 8, 'connector_positional_embedding_max_pos': [4096],
+    'connector_num_learnable_registers': 128, 'connector_norm_output': True, 'use_middle_indices_grid': True,
+    'apply_gated_attention': True, 'connector_apply_gated_attention': True, 'caption_projection_first_linear': False,
+    'caption_projection_second_linear': False, 'caption_proj_input_norm': False,
+    'connector_learnable_registers_std': 1, 'caption_proj_before_connector': True,
+    'audio_connector_attention_head_dim': 64, 'audio_connector_num_attention_heads': 32, 'cross_attention_adaln': True,
+    'text_encoder_norm_type': 'per_token_rms', 'rope_type': 'split', 'frequencies_precision': 'float64',
+}
+
+# The LTX-2.3 video VAE config, from the same metadata. For init_random_vae.
+LTX23_VAE_CONFIG = {
+    '_class_name': 'CausalVideoAutoencoder', 'dims': 3, 'in_channels': 3, 'out_channels': 3, 'latent_channels': 128,
+    'encoder_blocks': [['res_x', {'num_layers': 4}], ['compress_space_res', {'multiplier': 2}],
+                       ['res_x', {'num_layers': 6}], ['compress_time_res', {'multiplier': 2}],
+                       ['res_x', {'num_layers': 4}], ['compress_all_res', {'multiplier': 2}],
+                       ['res_x', {'num_layers': 2}], ['compress_all_res', {'multiplier': 1}],
+                       ['res_x', {'num_layers': 2}]],
+    'decoder_blocks': [['res_x', {'num_layers': 4}], ['compress_space', {'multiplier': 2}],
+                       ['res_x', {'num_layers': 6}], ['compress_time', {'multiplier': 2}],
+                       ['res_x', {'num_layers': 4}], ['compress_all', {'multiplier': 1}],
+                       ['res_x', {'num_layers': 2}], ['compress_all', {'multiplier': 2}],
+                       ['res_x', {'num_layers': 2}]],
+    'scaling_factor': 1.0, 'norm_layer': 'pixel_norm', 'patch_size': 4, 'latent_log_var': 'uniform',
+    'use_quant_conv': False, 'causal_decoder': False, 'timestep_conditioning': False,
+    'normalize_latent_channels': False, 'encoder_base_channels': 128, 'decoder_base_channels': 128,
+    'spatial_padding_mode': 'zeros',
+}
+
+# Modules of the transformer blocks that only the audio stream uses. Training is video only (no audio latents), so
+# they never get gradients: LoRA leaves them out.
+AUDIO_BLOCK_MODULES = ('audio_attn1', 'audio_attn2', 'audio_ff', 'audio_to_video_attn', 'video_to_audio_attn')
 
 # Patch this to handle attention_mask, and also return attention_mask.
 def encode_token_weights(self, token_weight_pairs):
@@ -170,8 +221,39 @@ def forward(
 
 BasicAVTransformerBlock.forward = forward
 
+
+
+def _load_vae(checkpoint_path):
+    # The video VAE is in the diffusion model's checkpoint, its config in the checkpoint's metadata.
+    vae_sd = {}
+    with safetensors.safe_open(checkpoint_path, framework='pt', device='cpu') as f:
+        metadata = f.metadata()
+        for key in f.keys():
+            if key.startswith('vae.'):
+                vae_sd[key.removeprefix('vae.')] = f.get_tensor(key)
+    assert len(vae_sd) > 0, f'no VAE weights (vae.*) in {checkpoint_path}'
+    vae = comfy.sd.VAE(sd=vae_sd, metadata=metadata)
+    vae.throw_exception_if_invalid()
+    patch_comfy_vae(vae)
+    return vae
+
+
+def select_text(embeds, masks):
+    """The cached text embeddings are padded to the longest caption of the batch they were encoded in, at the start
+    (the Gemma tokenizer pads on the left). Take each caption's tokens and pad them at the end to the longest of this
+    batch. Returns embeddings [B, L, D] and lengths [B]."""
+    items = [e[m.bool().to(e.device)] for e, m in zip(embeds, masks)]
+    max_length = max(len(e) for e in items)
+    padded = torch.stack([F.pad(e, (0, 0, 0, max_length - len(e))) for e in items])
+    lengths = torch.tensor([len(e) for e in items], dtype=torch.int64)
+    return padded, lengths
+
+
 class LTX2Pipeline(ComfyPipeline):
     name = 'ltx2'
+    framerate = 24  # TODO: configurable
+    round_frames = 8
+    pixels_round_to_multiple = 32
     checkpointable_layers = ['TransformerLayer']
     adapter_target_modules = ['BasicAVTransformerBlock']
     # TODO: first 2 and last 2 layers like in fp8 checkpoint?
@@ -195,59 +277,34 @@ class LTX2Pipeline(ComfyPipeline):
     ]
 
     def __init__(self, config):
+        # Not ComfyPipeline.__init__: the VAE and the text projection are in the diffusion model's checkpoint. Nothing
+        # loads here (the pipeline is pickled into the dataset caching processes).
+        CommonPipeline.__init__(self)
         self.config = config
         self.model_config = self.config['model']
-        self.latent_format = comfy.latent_formats.LTXAV()
         self.dtype = self.model_config['dtype']
-        self.framerate = 24  # TODO: configurable
-
-        # VAE
-        def load_fn():
-            vae_sd = {}
-            with safetensors.safe_open(self.model_config['diffusion_model'], framework='pt', device='cpu') as f:
-                metadata = f.metadata()
-                for key in f.keys():
-                    if m := re.fullmatch(r'vae\.(.+)', key):
-                        vae_sd[m.group(1)] = f.get_tensor(key)
-            assert len(vae_sd) > 0
-
-            vae = comfy.sd.VAE(sd=vae_sd, metadata=metadata)
-            vae.throw_exception_if_invalid()
-
-            def vae_encode_crop_pixels(self, pixels):
-                if not self.crop_input:
-                    return pixels
-
-                downscale_ratio = self.spacial_compression_encode()
-
-                dims = pixels.shape[-3:-1]
-                for d in range(len(dims)):
-                    x = (dims[d] // downscale_ratio) * downscale_ratio
-                    x_offset = (dims[d] % downscale_ratio) // 2
-                    if x != dims[d]:
-                        pixels = pixels.narrow(d + 1, x_offset, x)
-                return pixels
-
-            # patch this to handle 5D video tensor (original code expects 4D even for video)
-            vae.vae_encode_crop_pixels = types.MethodType(vae_encode_crop_pixels, self.vae)
-            return vae
-        self.vae = ModelWrapper(load_fn)
-
-        # Text encoder
-        def load_fn():
-            return comfy.sd.load_clip(ckpt_paths=[self.model_config['text_encoder'], self.model_config['diffusion_model']], clip_type=comfy.sd.CLIPType.LTXV)
-        self.text_encoders = [ModelWrapper(load_fn)]
-
+        self.latent_format = comfy.latent_formats.LTXAV()
+        checkpoint = self.model_config['diffusion_model']
+        self.vae = ModelWrapper(partial(_load_vae, checkpoint))
+        # Gemma, and the text projection from the checkpoint.
+        self.text_encoders = [ModelWrapper(partial(
+            _load_comfy_text_encoder, [self.model_config['text_encoder'], checkpoint], comfy.sd.CLIPType.LTXV))]
         self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
 
-    def _load_diffusion_model(self):
+    def load_diffusion_model(self):
+        # Model is so big, it's easy to OOM while loading with multiple GPUs.
+        with one_at_a_time():
+            rank = int(os.environ['LOCAL_RANK'])
+            print(f'Loading model on rank {rank}')
+            out = comfy.sd.load_checkpoint_guess_config(self.model_config['diffusion_model'], output_vae=False,
+                                                        output_clip=False, disable_dynamic=True)
+            self._setup_diffusion_model(out[0])
+
+    def _setup_diffusion_model(self, model_patcher):
         dtype = self.model_config['dtype']
-
-        out = comfy.sd.load_checkpoint_guess_config(self.model_config['diffusion_model'], output_vae=False, output_clip=False)
-        model_patcher = out[0]
-
         for adapter_path in self.model_config.get('merge_adapters', []):
-            print(f'Merging adapter {adapter_path}')
+            if is_main_process():
+                print(f'Merging adapter {adapter_path}')
             sd = comfy.utils.load_torch_file(adapter_path, safe_load=True)
             model_patcher, _ = comfy.sd.load_lora_for_models(model_patcher, None, sd, 1.0, 0.0)
             del sd
@@ -258,6 +315,7 @@ class LTX2Pipeline(ComfyPipeline):
         self.diffusion_model = model_patcher.model.diffusion_model
         del model_patcher
 
+        # By full parameter name (ComfyPipeline.dequantize matches names relative to the parent module).
         diffusion_model_dtype = self.model_config.get('diffusion_model_dtype', dtype)
         for name, p in self.diffusion_model.named_parameters():
             if any(keyword in name for keyword in self.keep_in_high_precision) or p.ndim == 1:
@@ -269,41 +327,61 @@ class LTX2Pipeline(ComfyPipeline):
             p.original_name = name
             p.requires_grad_(True)
 
-    def load_diffusion_model(self):
-        # Model is so big, it's easy to OOM while loading with multiple GPUs.
-        with one_at_a_time():
-            rank = int(os.environ['LOCAL_RANK'])
-            print(f'Loading model on rank {rank}')
-            self._load_diffusion_model()
+    def get_target_modules(self, target_model):
+        return [name for name in super().get_target_modules(target_model)
+                if not any(f'.{m}.' in name for m in AUDIO_BLOCK_MODULES)]
 
     def get_preprocess_media_file_fn(self):
-        return PreprocessMediaFile(self.config, support_video=True, framerate=self.framerate, round_height=32, round_width=32, round_frames=8)
+        return PreprocessMediaFile(self.config, support_video=True, framerate=self.framerate, round_height=32,
+                                   round_width=32, round_frames=8)
+
+    # ---------------------------------------------------------------- caching
+
+    def get_dataset_spec(self):
+        return self.default_dataset_spec()
+
+    def num_text_encoders(self):
+        return 1
+
+    def get_call_text_encoder_fn(self, text_encoder):
+        # ComfyUI's Gemma tokenizer pads every caption (on the left, masked) to at least 1024 tokens; the shared function
+        # would cache that padding. Pad to the batch's longest caption instead: the caption's own tokens come out the
+        # same (the padding is masked, and the position offset doesn't matter to RoPE).
+        fn = super().get_call_text_encoder_fn(text_encoder)
+
+        def call(captions, is_video):
+            tokenizer = getattr(text_encoder.tokenizer, text_encoder.tokenizer.clip)
+            min_length = tokenizer.min_length
+            tokenizer.min_length = 1
+            try:
+                return fn(captions, is_video)
+            finally:
+                tokenizer.min_length = min_length
+
+        return call
+
+    def cache_fingerprint_options(self, component):
+        if component == 'vae':
+            return {'weights': self.model_config['diffusion_model']}
+        return {'weights': [self.model_config['text_encoder'], self.model_config['diffusion_model']]}
+
+    # ---------------------------------------------------------------- training
 
     def to_layers(self):
         diffusion_model = self.diffusion_model
         split_mode = diffusion_model.split_positional_embedding == LTXRopeType.SPLIT
         layers = [InitialLayer(diffusion_model, self.framerate)]
+        num_blocks = len(diffusion_model.transformer_blocks)
         for i, block in enumerate(diffusion_model.transformer_blocks):
-            layers.append(TransformerLayer(block, i, self.offloader, split_mode))
+            layers.append(TransformerLayer(block, i, self.offloader, split_mode, is_last=(i == num_blocks - 1)))
         layers.append(FinalLayer(diffusion_model))
         return layers
 
     def prepare_inputs(self, inputs, timestep_quantile=None):
+        self.check_same_size_latents(inputs)
         latents = inputs['latents'].float()
-        text_embeds = inputs['text_embeds_0']
-        attention_mask = inputs['attention_mask_0']
+        text_embeds, text_lengths = select_text(inputs['text_embeds_0'], inputs['attention_mask_0'])
         mask = inputs['mask']
-
-        # text embeds are variable length
-        max_seq_len = max([e.size(0) for e in text_embeds])
-        text_embeds = torch.stack(
-            [torch.cat([u, u.new_zeros(max_seq_len - u.size(0), u.size(1))]) for u in text_embeds]
-        )
-        attention_mask = torch.stack(
-            [torch.cat([u, u.new_zeros(max_seq_len - u.size(0))]) for u in attention_mask]
-        )
-        assert text_embeds.shape[:2] == attention_mask.shape[:2]
-        attention_mask = attention_mask.bool()
 
         bs, c, f, h, w = latents.shape
         device = latents.device
@@ -343,9 +421,7 @@ class LTX2Pipeline(ComfyPipeline):
         noisy_latents = (1 - t_expanded) * latents + t_expanded * noise
         target = noise - latents
 
-        noisy_latents_audio = torch.zeros([bs, 0], device=device)
-
-        return (noisy_latents, noisy_latents_audio, t, text_embeds, attention_mask), (target, mask)
+        return (noisy_latents, t, text_embeds, text_lengths), (target, mask)
 
     def enable_block_swap(self, blocks_to_swap):
         diffusion_model = self.diffusion_model
@@ -374,252 +450,215 @@ class LTX2Pipeline(ComfyPipeline):
         self.offloader.set_forward_only(True)
         self.offloader.prepare_block_devices_before_forward()
 
-    def get_loss_fn(self):
-        def loss_fn(output, label):
-            target, mask = label
-            with torch.autocast('cuda', enabled=False):
-                output = output.to(torch.float32)
-                target = target.to(output.device, torch.float32)
-                if 'huber_delta' in self.config:
-                    loss = F.huber_loss(output, target, reduction='none', delta=self.config['huber_delta'])
-                elif 'smooth_l1_beta' in self.config:
-                    loss = F.smooth_l1_loss(output, target, reduction='none', beta=self.config['smooth_l1_beta'])
-                else:
-                    loss = F.mse_loss(output, target, reduction='none')
-                # empty tensor means no masking
-                if mask.numel() > 0:
-                    mask = mask.to(output.device, torch.float32)
-                    loss *= mask
-                loss = loss.mean()
-            return loss
-        return loss_fn
+    # ---------------------------------------------------------------- random components for tests
+    # (see ComfyPipeline._init_random_diffusion_model)
+
+    def init_random_diffusion_model(self, **overrides):
+        """overrides change LTX23_TRANSFORMER_CONFIG, e.g. num_layers, num_attention_heads, attention_head_dim,
+        cross_attention_dim (= heads x head dim), the audio_* and connector_* sizes (the connectors' heads x head dim
+        must equal the video and audio cross-attention dims)."""
+        unet_config = {'image_model': 'ltxav', **LTX23_TRANSFORMER_CONFIG, 'use_keyframes_abs_pos_embedding': False,
+                       **overrides}
+        self._init_random_diffusion_model(comfy.supported_models.LTXAV(unet_config))
+
+    @staticmethod
+    def random_vae_state_dict_and_metadata(**overrides):
+        """Random weights of a video VAE with LTX23_VAE_CONFIG changed by overrides (e.g. encoder_base_channels,
+        encoder_blocks; the compression factors are in the block types), and the metadata comfy.sd.VAE reads its
+        config from."""
+        import comfy.ldm.lightricks.vae.causal_video_autoencoder as cva
+        config = {**LTX23_VAE_CONFIG, **overrides}
+        vae = cva.VideoVAE(config=config)
+        randomize_parameters(vae)
+        # per_channel_statistics: mean 0, std 1 (randomize_parameters leaves buffers alone).
+        for name, b in vae.named_buffers():
+            if 'std' in name:
+                b.fill_(1)
+            elif 'mean' in name:
+                b.zero_()
+        return vae.state_dict(), {'config': json.dumps({'vae': config})}
+
+    def init_random_vae(self, **overrides):
+        state_dict, metadata = self.random_vae_state_dict_and_metadata(**overrides)
+        vae = comfy.sd.VAE(sd=state_dict, metadata=metadata)
+        vae.throw_exception_if_invalid()
+        patch_comfy_vae(vae)
+        self.vae.set_model(vae)
+
+    def init_random_text_encoder(self, spiece_model, video_dim, audio_dim, **config_overrides):
+        """Gemma 3 with the LTX-2.3 text projection (dual_linear: video_dim and audio_dim, the diffusion model's
+        cross-attention dims). config_overrides change comfy.text_encoders.llama.Gemma3_12B_Config (e.g. hidden_size,
+        num_hidden_layers; its vision tower stays full size: ComfyUI fixes it). spiece_model: a SentencePiece model
+        file, which load_clip takes from the weight file."""
+        with open(spiece_model, 'rb') as f:
+            tokenizer_data = {'spiece_model': f.read()}
+        clip_class = comfy.text_encoders.lt.ltxav_te(
+            dtype_llama=torch.bfloat16, text_projection_type='dual_linear', video_projection_dim=video_dim,
+            audio_projection_dim=audio_dim, video_projection_bias=True, audio_projection_bias=True)
+        self._init_random_text_encoder(0, clip_class, comfy.text_encoders.lt.LTXAVGemmaTokenizer,
+                                       # LTX-2's Gemma model has no model_name, so it reads its overrides from the
+                                       # key with an empty name.
+                                       {'_model_config': config_overrides}, tokenizer_data=tokenizer_data)
+
+
+def connector_forward(connector, hidden_states, lengths):
+    """ComfyUI's Embeddings1DConnector.forward on a batch of captions of different lengths. ComfyUI encodes one caption,
+    without padding: its tokens, then the connector's learnable registers up to 1024 tokens (or the caption's
+    length, if longer), all attended. Here each caption gets the registers after its own tokens, so it gets what it
+    gets alone. Returns the hidden states and the attention mask over them ([B, L] bool, or None if all attended:
+    always, unless captions over 1024 tokens are in a batch with shorter ones, or the connector has no registers)."""
+    max_length = int(lengths.max())
+    mask = None
+    if connector.num_learnable_registers:
+        total = max(1024, max_length)
+        num_registers_duplications = math.ceil(total / connector.num_learnable_registers)
+        learnable_registers = torch.tile(connector.learnable_registers.to(hidden_states), (num_registers_duplications, 1))
+        rows = []
+        for x, length in zip(hidden_states, lengths.tolist()):
+            alone = max(1024, length)
+            rows.append(torch.cat([x[:length], learnable_registers[length:total]], dim=0))
+            if alone < total:
+                mask = torch.ones((len(lengths), total), dtype=torch.bool, device=hidden_states.device) if mask is None else mask
+                mask[len(rows) - 1, alone:] = False
+        hidden_states = torch.stack(rows, dim=0)
+    else:
+        mask = torch.arange(hidden_states.shape[1], device=hidden_states.device)[None, :] < lengths.to(hidden_states.device)[:, None]
+
+    indices_grid = torch.arange(hidden_states.shape[1], dtype=torch.float32, device=hidden_states.device)
+    indices_grid = indices_grid[None, None, :].repeat(hidden_states.shape[0], 1, 1)
+    freqs_cis = connector.precompute_freqs_cis(indices_grid, out_dtype=hidden_states.dtype)
+
+    attn_mask = None if mask is None else mask[:, None, None, :]
+    for block in connector.transformer_1d_blocks:
+        hidden_states = block(hidden_states, attention_mask=attn_mask, pe=freqs_cis)
+
+    hidden_states = comfy.ldm.common_dit.rms_norm(hidden_states)
+    return hidden_states, mask
+
+
+# Video only: the layers pass (vx, v_context, text_mask, v_timestep, v_freqs, v_prompt_timestep, v_embedded_timestep,
+# orig_shape). text_mask is an empty tensor when every text token is attended (as at inference, where there is no
+# mask); v_prompt_timestep is empty for models without prompt modulation. The last block passes only what the final
+# layer uses.
+
+# The diffusion model's top-level modules and parameters, by the layer that holds them (so that full fine-tuning
+# trains and saves all of them). The audio ones are unused (video-only training).
+INITIAL_LAYER_MEMBERS = (
+    'patchify_proj', 'adaln_single', 'prompt_adaln_single', 'caption_projection', 'video_embeddings_connector',
+    'audio_patchify_proj', 'audio_adaln_single', 'audio_prompt_adaln_single', 'audio_caption_projection',
+    'audio_embeddings_connector', 'av_ca_video_scale_shift_adaln_single', 'av_ca_a2v_gate_adaln_single',
+    'av_ca_audio_scale_shift_adaln_single', 'av_ca_v2a_gate_adaln_single',
+)
+FINAL_LAYER_MEMBERS = ('scale_shift_table', 'norm_out', 'proj_out', 'audio_scale_shift_table', 'audio_norm_out',
+                       'audio_proj_out')
+
+
+def _register_members(layer, model, names):
+    for name in names:
+        member = getattr(model, name, None)
+        if isinstance(member, (nn.Module, nn.Parameter)):
+            setattr(layer, name, member)
 
 
 class InitialLayer(nn.Module):
     def __init__(self, model, framerate):
         super().__init__()
-        self.patchify_proj = model.patchify_proj
-        self.adaln_single = model.adaln_single
-        self.prompt_adaln_single = model.prompt_adaln_single
-        self.caption_projection = model.caption_projection
-        self.audio_patchify_proj = model.audio_patchify_proj
-        self.audio_adaln_single = model.audio_adaln_single
-        self.audio_prompt_adaln_single = model.audio_prompt_adaln_single
-        self.av_ca_video_scale_shift_adaln_single = model.av_ca_video_scale_shift_adaln_single
-        self.av_ca_a2v_gate_adaln_single = model.av_ca_a2v_gate_adaln_single
-        self.av_ca_audio_scale_shift_adaln_single = model.av_ca_audio_scale_shift_adaln_single
-        self.av_ca_v2a_gate_adaln_single = model.av_ca_v2a_gate_adaln_single
-        self.audio_caption_projection = model.audio_caption_projection
-        self.audio_embeddings_connector = model.audio_embeddings_connector
-        self.video_embeddings_connector = model.video_embeddings_connector
+        _register_members(self, model, INITIAL_LAYER_MEMBERS)
         self.framerate = framerate
         self.model = [model]
-
-    def __getattr__(self, name):
-        return getattr(self.model[0], name)
-
-    # Re-implement this ourselves to handle attention_mask properly
-    def connector_forward(self, connector, hidden_states, attention_mask):
-        if connector.num_learnable_registers:
-            lengths = attention_mask.sum(dim=-1)
-            max_length = lengths.max().item()
-            num_registers_duplications = math.ceil(
-                max(1024, max_length) / connector.num_learnable_registers
-            )
-            learnable_registers = torch.tile(
-                connector.learnable_registers.to(hidden_states), (num_registers_duplications, 1)
-            )
-
-            hidden_states_list = []
-            for x, length in zip(hidden_states, lengths):
-                length = length.item()
-                x = x[:length]
-                padding = learnable_registers[length:]
-                x = torch.cat([x, padding], dim=0)
-                hidden_states_list.append(x)
-            hidden_states = torch.stack(hidden_states_list, dim=0)
-
-            if attention_mask is not None:
-                # float or bool attention mask required for ComfyUI attention
-                attention_mask = torch.ones(hidden_states.shape[:2], dtype=torch.bool, device=hidden_states.device)
-
-        indices_grid = torch.arange(
-            hidden_states.shape[1], dtype=torch.float32, device=hidden_states.device
-        )
-        indices_grid = indices_grid[None, None, :].repeat(hidden_states.shape[0], 1, 1)
-        freqs_cis = connector.precompute_freqs_cis(indices_grid, out_dtype=hidden_states.dtype)
-
-        reshaped_attn_mask = attention_mask[:, None, None, :]
-        for block in connector.transformer_1d_blocks:
-            hidden_states = block(
-                hidden_states, attention_mask=reshaped_attn_mask, pe=freqs_cis
-            )
-
-        hidden_states = comfy.ldm.common_dit.rms_norm(hidden_states)
-
-        return hidden_states, attention_mask
-
-    def preprocess_text_embeds(self, context, attention_mask):
-        if context.shape[-1] == self.cross_attention_dim + self.audio_cross_attention_dim:
-            context_vid = context[:, :, :self.cross_attention_dim]
-            context_audio = context[:, :, self.cross_attention_dim:]
-        else:
-            context_vid = context
-            context_audio = context
-        if self.caption_proj_before_connector:
-            context_vid = self.caption_projection(context_vid)
-            context_audio = self.audio_caption_projection(context_audio)
-        out_vid, new_attention_mask = self.connector_forward(self.video_embeddings_connector, context_vid, attention_mask)
-        out_audio = self.connector_forward(self.audio_embeddings_connector, context_audio, attention_mask)[0]
-        return torch.concat((out_vid, out_audio), dim=-1), new_attention_mask
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     @torch.compiler.disable()
     def forward(self, inputs):
-        vx, ax, timestep, context, attention_mask = inputs
-        assert attention_mask.dtype == torch.bool and attention_mask.ndim == 2
+        for item in inputs:
+            if torch.is_floating_point(item):
+                item.requires_grad_(True)
+        vx, timestep, context, text_lengths = inputs
+        model = self.model[0]
+        batch_size = vx.shape[0]
+        input_dtype = vx.dtype
 
-        context, attention_mask = self.preprocess_text_embeds(context, attention_mask)
-        # convert attention_mask bool -> int so _prepare_attention_mask() works
-        attention_mask = attention_mask.int()
+        # The text: the video part of the projected Gemma output, through the video connector (ComfyUI's
+        # preprocess_text_embeds and _prepare_context, for the video stream).
+        if context.shape[-1] == model.cross_attention_dim + model.audio_cross_attention_dim:
+            context = context[:, :, :model.cross_attention_dim]
+        if model.caption_proj_before_connector:
+            context = model.caption_projection(context)
+        v_context, text_mask = connector_forward(model.video_embeddings_connector, context, text_lengths)
+        if not model.caption_proj_before_connector:
+            v_context = model.caption_projection(v_context)
+        v_context = v_context.view(batch_size, -1, model.inner_dim)
 
-        x = [vx]
-        if ax.numel() > 0:
-            x.append(ax)
-        transformer_options = {}
+        # The video latents (LTXVModel's input processing; the audio-video model's adds an empty audio stream).
+        vx, pixel_coords, additional_args = LTXVModel._process_input(model, vx, None, None)
+        orig_shape = additional_args['orig_shape']
 
-        input_dtype = x[0].dtype
-        batch_size = x[0].shape[0]
+        # Timesteps: as ComfyUI's audio-video model computes them, without the audio stream's.
+        (v_timestep, _, _, v_prompt_timestep, _), (v_embedded_timestep, _), _ = model._prepare_timestep(
+            timestep, batch_size, input_dtype, orig_shape=orig_shape, has_spatial_mask=False)
+        v_timestep = v_timestep.expand() if isinstance(v_timestep, CompressedTimestep) else v_timestep
+        if isinstance(v_embedded_timestep, CompressedTimestep):
+            v_embedded_timestep = v_embedded_timestep.expand()
+        if v_prompt_timestep is None:
+            v_prompt_timestep = torch.empty(0, device=vx.device)
 
-        merged_args = {**transformer_options, 'a_timestep': timestep}
-        # TODO: denoise_mask?
-        x, pixel_coords, additional_args = self._process_input(x, keyframe_idxs=None, denoise_mask=None)
-        merged_args.update(additional_args)
+        v_freqs, _ = LTXBaseModel._prepare_positional_embeddings(model, pixel_coords, self.framerate, input_dtype)
 
-        timestep, (v_embedded_timestep, a_embedded_timestep), prompt_timestep = self._prepare_timestep(timestep, batch_size, input_dtype, **merged_args)
-        merged_args["prompt_timestep"] = prompt_timestep
-        context, attention_mask = self._prepare_context(context, batch_size, x, attention_mask)
-
-        attention_mask = self._prepare_attention_mask(attention_mask, input_dtype)
-        pe = self._prepare_positional_embeddings(pixel_coords, self.framerate, input_dtype)
-
-        # Always None
-        # self_attention_mask = self._build_guide_self_attention_mask(
-        #     x, transformer_options, merged_args
-        # )
-
-        vx = x[0]
-        ax = x[1]
-        v_context = context[0]
-        a_context = context[1]
-        v_timestep = timestep[0]
-        a_timestep = timestep[1]
-        v_pe, av_cross_video_pe = pe[0]
-        a_pe, av_cross_audio_pe = pe[1]
-        v_freq_cis = v_pe[0]
-        av_cross_video_freq_cis = av_cross_video_pe[0]
-        a_freq_cis = a_pe[0]
-        av_cross_audio_freq_cis = av_cross_audio_pe[0]
-
-        (
-            av_ca_audio_scale_shift_timestep,
-            av_ca_video_scale_shift_timestep,
-            av_ca_a2v_gate_noise_timestep,
-            av_ca_v2a_gate_noise_timestep,
-        ) = timestep[2]
-        v_prompt_timestep = timestep[3]
-        a_prompt_timestep = timestep[4]
-
-        # Can't pass objects between PP layers, expand back to tensors. The compression doesn't get enabled anyway (why does CompressedTimestep even exist then?)
-        tmp = [v_timestep, a_timestep, av_ca_audio_scale_shift_timestep, av_ca_video_scale_shift_timestep, av_ca_a2v_gate_noise_timestep, av_ca_v2a_gate_noise_timestep, v_prompt_timestep, a_prompt_timestep, v_embedded_timestep, a_embedded_timestep]
-        for i, t in enumerate(tmp):
-            if isinstance(t, CompressedTimestep):
-                tmp[i] = t.expand()
-        v_timestep, a_timestep, av_ca_audio_scale_shift_timestep, av_ca_video_scale_shift_timestep, av_ca_a2v_gate_noise_timestep, av_ca_v2a_gate_noise_timestep, v_prompt_timestep, a_prompt_timestep, v_embedded_timestep, a_embedded_timestep = tmp
-
-        device = vx.device
-        orig_shape = torch.tensor(additional_args['orig_shape'], device=device)
-
-        outputs = make_contiguous(
-            vx, ax, v_context, a_context, attention_mask, v_timestep, a_timestep, v_freq_cis, a_freq_cis, av_cross_video_freq_cis, av_cross_audio_freq_cis,
-            av_ca_video_scale_shift_timestep, av_ca_audio_scale_shift_timestep, av_ca_a2v_gate_noise_timestep, av_ca_v2a_gate_noise_timestep, v_prompt_timestep, a_prompt_timestep, v_embedded_timestep, a_embedded_timestep, orig_shape
-        )
+        text_mask = torch.empty(0, dtype=torch.int64, device=vx.device) if text_mask is None else text_mask.long()
+        outputs = make_contiguous(vx, v_context, text_mask, v_timestep, v_freqs, v_prompt_timestep,
+                                  v_embedded_timestep, torch.tensor(orig_shape, device=vx.device))
         for item in outputs:
             if torch.is_floating_point(item):
                 item.requires_grad_(True)
-
         return outputs
 
 
 class TransformerLayer(nn.Module):
-    def __init__(self, layer, block_idx, offloader, split_mode):
+    def __init__(self, layer, block_idx, offloader, split_mode, is_last=False):
         super().__init__()
         self.layer = layer
         self.block_idx = block_idx
         self.offloader = offloader
         self.split_mode = split_mode
+        self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        (
-            vx, ax, v_context, a_context, attention_mask, v_timestep, a_timestep, v_freq_cis, a_freq_cis, av_cross_video_freq_cis, av_cross_audio_freq_cis,
-            av_ca_video_scale_shift_timestep, av_ca_audio_scale_shift_timestep, av_ca_a2v_gate_noise_timestep, av_ca_v2a_gate_noise_timestep, v_prompt_timestep, a_prompt_timestep, v_embedded_timestep, a_embedded_timestep, orig_shape
-        ) = inputs
+        vx, v_context, text_mask, v_timestep, v_freqs, v_prompt_timestep, v_embedded_timestep, orig_shape = inputs
+
+        if text_mask.numel() > 0:
+            # ComfyUI's _prepare_attention_mask: additive, [B, 1, 1, L].
+            attention_mask = (text_mask - 1).to(vx.dtype).reshape(text_mask.shape[0], 1, -1, text_mask.shape[-1]) * torch.finfo(vx.dtype).max
+        else:
+            attention_mask = None
 
         self.offloader.wait_for_block(self.block_idx)
-        vx, ax = self.layer(
-            (vx, ax),
+        vx, _ = self.layer(
+            (vx, vx.new_empty(0)),   # no audio stream
             v_context=v_context,
-            a_context=a_context,
             attention_mask=attention_mask,
             v_timestep=v_timestep,
-            a_timestep=a_timestep,
-            v_pe=(v_freq_cis, self.split_mode),
-            a_pe=(a_freq_cis, self.split_mode),
-            v_cross_pe=(av_cross_video_freq_cis, self.split_mode),
-            a_cross_pe=(av_cross_audio_freq_cis, self.split_mode),
-            v_cross_scale_shift_timestep=av_ca_video_scale_shift_timestep,
-            a_cross_scale_shift_timestep=av_ca_audio_scale_shift_timestep,
-            v_cross_gate_timestep=av_ca_a2v_gate_noise_timestep,
-            a_cross_gate_timestep=av_ca_v2a_gate_noise_timestep,
+            v_pe=(v_freqs, self.split_mode),
             self_attention_mask=None,
-            v_prompt_timestep=v_prompt_timestep,
-            a_prompt_timestep=a_prompt_timestep,
+            v_prompt_timestep=v_prompt_timestep if v_prompt_timestep.numel() > 0 else None,
             transformer_options={},
         )
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
-        return (
-            vx, ax, v_context, a_context, attention_mask, v_timestep, a_timestep, v_freq_cis, a_freq_cis, av_cross_video_freq_cis, av_cross_audio_freq_cis,
-            av_ca_video_scale_shift_timestep, av_ca_audio_scale_shift_timestep, av_ca_a2v_gate_noise_timestep, av_ca_v2a_gate_noise_timestep, v_prompt_timestep, a_prompt_timestep, v_embedded_timestep, a_embedded_timestep, orig_shape
-        )
+        if self.is_last:
+            return make_contiguous(vx, v_embedded_timestep, orig_shape)
+        return make_contiguous(vx, v_context, text_mask, v_timestep, v_freqs, v_prompt_timestep, v_embedded_timestep,
+                               orig_shape)
 
 
 class FinalLayer(nn.Module):
     def __init__(self, model):
         super().__init__()
-        #self.scale_shift_table = model.scale_shift_table
-        self.norm_out = model.norm_out
-        self.proj_out = model.proj_out
-        #self.audio_scale_shift_table = model.audio_scale_shift_table
-        self.audio_norm_out = model.audio_norm_out
-        self.audio_proj_out = model.audio_proj_out
+        _register_members(self, model, FINAL_LAYER_MEMBERS)
         self.model = [model]
-
-    def __getattr__(self, name):
-        return getattr(self.model[0], name)
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     @torch.compiler.disable()
     def forward(self, inputs):
-        (
-            vx, ax, v_context, a_context, attention_mask, v_timestep, a_timestep, v_freq_cis, a_freq_cis, av_cross_video_freq_cis, av_cross_audio_freq_cis,
-            av_ca_video_scale_shift_timestep, av_ca_audio_scale_shift_timestep, av_ca_a2v_gate_noise_timestep, av_ca_v2a_gate_noise_timestep, v_prompt_timestep, a_prompt_timestep, v_embedded_timestep, a_embedded_timestep, orig_shape
-        ) = inputs
-        # TODO: this will return a list with 2 elements when audio is enabled (currently single tensor)
-        return self._process_output(
-            [vx, ax],
-            [v_embedded_timestep, a_embedded_timestep],
-            keyframe_idxs=None,
-            orig_shape=orig_shape.tolist(),
-        )
+        vx, v_embedded_timestep, orig_shape = inputs
+        return LTXVModel._process_output(self.model[0], vx, v_embedded_timestep, None, orig_shape=orig_shape.tolist())

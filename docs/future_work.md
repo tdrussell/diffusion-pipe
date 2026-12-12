@@ -77,3 +77,15 @@ high precision for every ComfyPipeline model under `diffusion_model_dtype`, so m
 1.5's `txt_in` is a whole refiner): decide per model whether the lists are what was meant. HunyuanVideo (on
 ComfyPipeline since 2026-12-12) is affected too: its earlier code kept `time_in`, `vector_in`, `guidance_in`, `txt_in`
 and `img_in` in bfloat16 by substring of the full name.
+LTX-2 (on dataset_v2 since 2026-12-12) keeps its own full-name matching, so it is not affected.
+
+## ComfyUI's `in_training` flag is never set
+
+`comfy.model_management.in_training` (default False) switches some ComfyUI code between an inference path and a
+training-safe one: in `comfy/ops.py` (matmuls on quantized weights), LTX-2's RoPE (`apply_rotary_emb_qk`) and its
+fused RMS-norm-plus-modulation (`comfy.quant_ops.ck.rms_adaln`, which `models/ltx2.py`'s block patch avoids), Ernie's
+RoPE. ComfyUI's own training node sets it; diffusion-pipe never does, so training runs the inference paths. Training
+works (the models' tests pass, gradients reach every parameter), but check whether any of those paths is less exact
+or lacks a backward for some input (quantized weights under `diffusion_model_dtype`, LoRA on quantized models), and
+whether setting it during training (not during caching or sampling) would let patches like LTX-2's be dropped. Found
+2026-12-12, not acted on.

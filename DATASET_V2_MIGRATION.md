@@ -435,7 +435,7 @@ what they cover.
 | `flux` | Edit / reference images | done |
 | `qwen_image` | Edit / reference images (ComfyPipeline, was BasePipeline) | done |
 | `flux2` | Edit / reference images | done |
-| `ltx2` | Audio/video | not started |
+| `ltx2` | Audio/video | done (video only; no audio, no image conditioning, by the user) |
 | `minimax_h3`, `minimax_h3_image` | Audio/video | not started |
 | `sdxl` | SDXL | done |
 
@@ -866,6 +866,45 @@ earlier LoRAs load. What changed in training, by the user's choices (all ComfyUI
   2511 full fine-tuning on 2 stages x 2 data parallel (the saved model has the 2511 marker).
 - The legacy dataset path (`legacy_dataset = true`, test-only) still works for text-to-image, not for edit datasets.
 - Not tested: real weight files; the vision-language model's image tokens against Diffusers.
+
+### LTX-2 (2026-12-12)
+
+Done, text-to-image and text-to-video only (by the user: no first/last frame or reference conditioning, no audio);
+`test_ltx2.py` (the shared ComfyUI model tests, plus video, batch-cached text, captions over 1024 tokens, and a strict
+load of the saved full model into ComfyUI's model). What came up:
+- **Bug fixed: captions cached in a batch with a longer one were read wrong.** The Gemma tokenizer pads on the left,
+  so a shorter caption's tokens are at the end of its cached embeddings; `prepare_inputs` padded at the end and the
+  connector took the first `length` tokens, mostly padding, and dropped the end of the caption. Now `select_text`
+  takes each caption's tokens by its mask. `test_text_cached_in_a_batch_is_the_caption_alone` compares the text
+  conditioning (the connector's output): the old handling is 2.7 off; the model's predictions are not a usable
+  check here (the tiny random model barely depends on the text: 0.043 off with the old handling).
+- **Cached text no longer padded to 1024 tokens.** ComfyUI's Gemma tokenizer has `min_length = 1024`, and the shared
+  text encoder function measured caption lengths with it, so every caption was cached at 1024 tokens (about 12 MB
+  each at full size). Now padded to the batch's longest; the caption's tokens are the same (masked padding, RoPE is
+  relative).
+- **Video-only layers.** The layers pass only the video stream's tensors (the audio ones were computed and passed
+  along unused, which pipeline parallelism can't do: they get no gradient), and the last block only what the final
+  layer uses. LoRA leaves out the blocks' audio-only modules (`audio_attn1/2`, `audio_ff`, `audio_to_video_attn`,
+  `video_to_audio_attn`): never trained here, they were saved as zeros.
+- **Bug fixed: full fine-tuning didn't train or save the top-level `scale_shift_table`** (the output modulation) and
+  `audio_scale_shift_table`: no layer held them. Every parameter is now in a layer (`test_layers_hold_every_parameter`),
+  and the saved model loads strictly into ComfyUI's.
+- **Text as ComfyUI gives it:** each caption's tokens, then the connector's learnable registers up to 1024 tokens, all
+  attended, no mask (as before, now per caption whatever the batch). A caption over 1024 tokens next to a shorter one:
+  the shorter one's extra registers are masked, so it gets what it gets alone.
+- Nothing loads at construction (the pipeline pickles); loading with `disable_dynamic=True`, as `ComfyPipeline` does.
+  `keep_in_high_precision` still matches full parameter names (not `ComfyPipeline.dequantize`, see `docs/future_work.md`).
+- Random-init helpers: the transformer and VAE from LTX-2.3's configs (copied from the checkpoint's metadata) with
+  overrides; Gemma 3 with the LTX-2.3 text projection. ComfyUI's Gemma model reads config overrides from the key
+  `_model_config` (no model name); with the wrong key every test built a full-size random Gemma 3 12B (22 GB).
+  Its vision tower stays full size (0.8 GB), as ComfyUI fixes it.
+- Throwaway check, tiny random models: our layers vs ComfyUI's `LTXAVModel.forward` with each caption alone (text
+  through ComfyUI's `preprocess_text_embeds`), on a batch cached together: 0.55% relative error (bfloat16), images and
+  3-frame videos.
+- **`deepspeed train.py`** on tiny random models, images and videos (throwaway harness, after `cache_dataset.py`):
+  LoRA on 1 GPU and on 4 pipeline stages (same loss), full fine-tuning on 2 stages x 2 data parallel, and the legacy
+  dataset path. The LoRA has only video modules, `diffusion_model.` prefix.
+- Not tested: real weight files.
 
 ### SDXL (2026-12-12)
 
