@@ -91,7 +91,7 @@ timestep_sample_method = 'logit_normal'
 #guidance = 1.0
 ```
 
-All model files are the [ComfyUI versions](https://huggingface.co/Comfy-Org/HunyuanVideo_repackaged): HunyuanVideo runs on ComfyUI's model code, and doesn't need flash-attn or the original checkpoint folder. Only the text-to-video model is supported. Earlier versions loaded the original model's files; their `ckpt_path`, `transformer_path`, `vae_path`, `llm_path`, `clip_path` and `transformer_dtype` keys are gone (the error message names the replacement). Captions are encoded with ComfyUI's prompt template, for images as for videos.
+All model files are the [ComfyUI versions](https://huggingface.co/Comfy-Org/HunyuanVideo_repackaged): HunyuanVideo runs on ComfyUI's model code, and doesn't need the original checkpoint folder. Only the text-to-video model is supported. Earlier versions loaded the original model's files; their `ckpt_path`, `transformer_path`, `vae_path`, `llm_path`, `clip_path` and `transformer_dtype` keys are gone (the error message names the replacement). Captions are encoded with ComfyUI's prompt template, for images as for videos.
 
 HunyuanVideo LoRAs are saved in ComfyUI format. LoRAs saved by earlier versions (original parameter names, prefixed with "transformer.") still load with `init_from_existing`. Full fine-tuning saves the diffusion model as a ComfyUI file.
 
@@ -109,7 +109,7 @@ lumina_shift = true
 # You can reduce VRAM by having most weights in fp8 (small quality loss).
 #diffusion_model_dtype = 'float8'
 ```
-All model files should be the [ComfyUI versions](https://huggingface.co/Comfy-Org/Lumina_Image_2.0_Repackaged). Lumina 2 runs on ComfyUI's model code (as Z-Image does) and doesn't need flash-attn. The `transformer_path`, `llm_path` and `vae_path` keys of earlier versions are now `diffusion_model`, `text_encoders` and `vae`.
+All model files should be the [ComfyUI versions](https://huggingface.co/Comfy-Org/Lumina_Image_2.0_Repackaged). Lumina 2 runs on ComfyUI's model code (as Z-Image does). The `transformer_path`, `llm_path` and `vae_path` keys of earlier versions are now `diffusion_model`, `text_encoders` and `vae`.
 
 See the [Lumina 2 example dataset config](../examples/recommended_lumina_dataset_config.toml) which shows how to add a caption prefix and contains the recommended resolution settings.
 
@@ -145,7 +145,7 @@ dtype = 'bfloat16'
 timestep_sample_method = 'logit_normal'
 ```
 
-All model files are the [ComfyUI versions](https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged): Wan runs on ComfyUI's model code, and doesn't need flash-attn or the original checkpoint folder. The model variant (t2v, i2v, flf2v) is detected from the diffusion model file. Earlier versions loaded the original checkpoint folder; their `ckpt_path`, `transformer_path`, `llm_path`, `transformer_dtype`, `text_encoder_fp8` and `cache_text_embeddings` keys are gone (the error message names the replacement). For an fp8 text encoder, use an fp8 UMT5 file. Text embeddings are always cached.
+All model files are the [ComfyUI versions](https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged): Wan runs on ComfyUI's model code, and doesn't need the original checkpoint folder. The model variant (t2v, i2v, flf2v) is detected from the diffusion model file. Earlier versions loaded the original checkpoint folder; their `ckpt_path`, `transformer_path`, `llm_path`, `transformer_dtype`, `text_encoder_fp8` and `cache_text_embeddings` keys are gone (the error message names the replacement). For an fp8 text encoder, use an fp8 UMT5 file. Text embeddings are always cached.
 
 The training framerate is 16 fps. For models trained at another framerate, such as SkyReels V2 (24 fps), set it with `framerate = 24` in `[model]`.
 

@@ -67,13 +67,13 @@ source .venv/bin/activate
 ```
 You need to activate the environment (`source .venv/bin/activate`) in every new shell before training.
 
-Install PyTorch first. It is not listed in the requirements file, because certain GPUs sometimes need different versions of PyTorch or CUDA, and you might have to find a combination that works for your hardware. As of this writing (October 26, 2025), PyTorch 2.9.0 with CUDA 12.8 works on my 4090, and is compatible with the current latest flash-attn 2.8.3:
+Install PyTorch first. It is not listed in the requirements file, because certain GPUs sometimes need different versions of PyTorch or CUDA, and you might have to find a combination that works for your hardware. As of this writing (October 26, 2025), PyTorch 2.9.0 with CUDA 12.8 works on my 4090:
 ```
 uv pip install torch torchvision torchaudio
 ```
 To get a specific CUDA build, use the matching index, e.g. `uv pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128`. See https://pytorch.org/get-started/locally/.
 
-Install nvcc (the CUDA compiler). Deepspeed and Flash Attention need it to compile CUDA code. Try to match the CUDA version of PyTorch (check with `python -c "import torch; print(torch.version.cuda)"`). Any of these work:
+Install nvcc (the CUDA compiler). Deepspeed needs it to compile CUDA code. Try to match the CUDA version of PyTorch (check with `python -c "import torch; print(torch.version.cuda)"`). Any of these work:
 - Your Linux distro's CUDA toolkit package, or NVIDIA's installer: https://developer.nvidia.com/cuda-downloads
 - conda, if you already use it: https://anaconda.org/nvidia/cuda-nvcc
 
@@ -82,11 +82,6 @@ If nvcc isn't on your `PATH`, set `CUDA_HOME` to the toolkit directory (e.g. `ex
 Install the rest of the dependencies:
 ```
 uv pip install -r requirements.txt
-```
-
-(Optional) Install Flash Attention. It's not in the requirements file. Some models need it. It builds against your installed PyTorch, so build isolation has to be disabled:
-```
-uv pip install flash-attn --no-build-isolation
 ```
 
 If you prefer conda or a plain venv, that works too: create a Python 3.12 environment and use `pip install` in place of `uv pip install` in the commands above.
