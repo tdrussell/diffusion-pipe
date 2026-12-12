@@ -356,7 +356,7 @@ Done, as the first `ComfyPipeline` model: `get_dataset_spec()` returns `default_
 ### Ernie-Image (2026-12-12)
 
 Done, the second `ComfyPipeline` model. The tests of `test_z_image.py` moved into a shared class,
-`tests/models/comfy_image_model_tests.py`; a ComfyUI image model on the generic spec now needs only a small subclass
+`tests/models/comfy_image_model_tests.py` (since Lumina 2: `image_model_tests.py`); a ComfyUI image model on the generic spec now needs only a small subclass
 (`test_ernie_image.py`: classes, latent shape, tiny sizes). The model file gets `get_dataset_spec`, three short
 `init_random_*` methods, and the mixed-size error. What came up:
 - **Bug fixed: Ernie training crashed at the first backward pass.** ComfyUI's Ernie attention calls
@@ -427,7 +427,7 @@ what they cover.
 | `auraflow` | BasePipeline image | not started |
 | `chroma` | BasePipeline image | not started |
 | `hunyuan_image` | BasePipeline image | not started |
-| `lumina_2` | BasePipeline image | not started |
+| `lumina_2` | BasePipeline image | done |
 | `sd3` | BasePipeline image | not started |
 | `hunyuan-video` | Video | not started |
 | `hunyuan_video_15` | Video | not started |
@@ -519,6 +519,34 @@ latents are `[C, 1, H, W]`. What came up:
 - Random init: Qwen3-VL-4B's vision table swapped while building (as Qwen-Image 2.1), 36 layers (taps up to the
   35th); the VAE's width comes from the weights.
 - Timestep and output convention checked against ComfyUI's model.
+
+### Lumina 2 (2026-12-12)
+
+Done, on the generic spec; `test_lumina_2.py`. The first BasePipeline model. What came up:
+- **Bug fixed (dataset_v2 only): constructing the pipeline loaded the transformer, VAE and text encoder.**
+  `cache_dataset.py` builds the pipeline just for its spec and pickles it into one process per GPU, so every caching
+  process would have received the 2B transformer and Gemma 2 2B. The VAE and text encoder now load lazily (properties,
+  as in Cosmos-Predict2), the transformer in `load_diffusion_model()`. Caching drops each encoder after use.
+  `CommonPipeline.num_text_encoders()` (default `len(get_text_encoders())`) lets `default_dataset_spec()` count
+  them without loading.
+- Text: the legacy format, every caption padded to 256 tokens (`prompt_embeds`, `prompt_masks`), so micro-batches
+  stack. Padding is already invisible: right padding with the mask, per-sample text and image positions from the
+  mask, and the attention masks cover the padding. Both padding tests pass, and they fail with positions from the
+  padded length. Matches ComfyUI inference otherwise too: ComfyUI's text and image positions are shifted by +1
+  (RoPE is relative, so the same attention), the model gets 1 - t, and the output sign agrees.
+- Pipeline parallelism: `FinalLayer` ignored the mask (bool) and the complex RoPE tensor. Neither needs a gradient,
+  so it didn't crash, but the last block now sends only what `FinalLayer` uses.
+- Test harness: the shared tests moved to `image_model_tests.ImageModelTests`, with hooks for non-ComfyUI pipelines
+  (`model_config`, `diffusion_model`, `encoders_loaded`, `encoder_modules`, the text output keys, and a fixed
+  `text_seq_len`). `ComfyImageModelTests` is now a small subclass. The diffusion padding test now cuts the unpadded
+  batch to the caption's length: with fixed-length text, the old version compared two batches padded the same way,
+  so it couldn't catch positions taken from the padded length. The legacy differential test seeds both VAE calls
+  (Lumina's VAE function samples the latent distribution), runs the legacy text encoder on the GPU, and allows 1e-3
+  for float32 VAEs (`float32_vae`), as the Cosmos test does.
+- Random init: NextDiT zero-initializes its output layers, which leaves every gradient zero, so the tiny model goes
+  through `randomize_parameters`. `norm_final` is unused (kept only so saved models have the key ComfyUI expects).
+- **Needs flash-attn**: the vendored Lumina 2 code imports it. `test_lumina_2.py` skips without it. The venv here
+  doesn't have it; the tests ran with a build in a scratch directory on `PYTHONPATH`.
 
 ## Phase 3: remove the legacy path
 

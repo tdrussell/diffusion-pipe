@@ -13,10 +13,12 @@ import safetensors
 from accelerate import init_empty_weights
 from accelerate.utils import set_module_tensor_to_device
 
-from models.base import BasePipeline, make_contiguous
+from models.base import BasePipeline, make_contiguous, randomize_parameters
 from utils.common import AUTOCAST_DTYPE, load_state_dict
 
-from Lumina_2.models.model import NextDiT_2B_GQA_patch2_Adaln_Refiner
+from Lumina_2.models.model import NextDiT, NextDiT_2B_GQA_patch2_Adaln_Refiner
+
+GEMMA_2_2B_HIDDEN_SIZE = 2304
 
 
 def get_lin_function(
@@ -42,28 +44,47 @@ class Lumina2Pipeline(BasePipeline):
     def __init__(self, config):
         self.config = config
         self.model_config = self.config['model']
-        dtype = self.model_config['dtype']
-
-        self.vae = diffusers.AutoencoderKL.from_single_file(self.model_config['vae_path'], config='configs/flux_vae')
 
         self.tokenizer = transformers.AutoTokenizer.from_pretrained('configs/gemma_2_2b')
         self.tokenizer.padding_side = 'right'
 
-        text_encoder_config = transformers.AutoConfig.from_pretrained('configs/gemma_2_2b')
-        with init_empty_weights():
-            self.text_encoder = transformers.AutoModel.from_config(text_encoder_config)
-        state_dict = load_state_dict(self.model_config['llm_path'])
-        for name, param in self.text_encoder.named_parameters():
-            set_module_tensor_to_device(self.text_encoder, name, device='cpu', dtype=dtype, value=state_dict['model.'+name])
+        # The VAE and text encoder load lazily, on first access of self.vae / self.text_encoder, and the transformer in
+        # load_diffusion_model(): cache_dataset.py builds this object only for its dataset spec, and pickles it into
+        # one process per GPU. Training from cache never loads the VAE or text encoder.
+        self._vae = None
+        self._text_encoder = None
+        self.transformer = None
 
-        self.text_encoder.eval()
-        cap_feat_dim = self.text_encoder.config.hidden_size
+    @property
+    def vae(self):
+        if self._vae is None:
+            self._vae = diffusers.AutoencoderKL.from_single_file(self.model_config['vae_path'], config='configs/flux_vae')
+        return self._vae
 
+    @property
+    def text_encoder(self):
+        if self._text_encoder is None:
+            dtype = self.model_config['dtype']
+            text_encoder_config = transformers.AutoConfig.from_pretrained('configs/gemma_2_2b')
+            with init_empty_weights():
+                text_encoder = transformers.AutoModel.from_config(text_encoder_config)
+            state_dict = load_state_dict(self.model_config['llm_path'])
+            for name, param in text_encoder.named_parameters():
+                set_module_tensor_to_device(text_encoder, name, device='cpu', dtype=dtype, value=state_dict['model.'+name])
+            self._text_encoder = text_encoder.eval().requires_grad_(False)
+        return self._text_encoder
+
+    def free_vae_and_te(self):
+        self._vae = None
+        self._text_encoder = None
+
+    def load_diffusion_model(self):
+        dtype = self.model_config['dtype']
         with init_empty_weights():
             self.transformer = NextDiT_2B_GQA_patch2_Adaln_Refiner(
                 in_channels=16,
                 qk_norm=True,
-                cap_feat_dim=cap_feat_dim,
+                cap_feat_dim=GEMMA_2_2B_HIDDEN_SIZE,
             )
 
         state_dict = {}
@@ -80,10 +101,62 @@ class Lumina2Pipeline(BasePipeline):
 
         for name, param in self.transformer.named_parameters():
             set_module_tensor_to_device(self.transformer, name, device='cpu', dtype=dtype, value=state_dict[name])
+        self._setup_transformer()
 
+    def _setup_transformer(self):
         self.transformer.train()
         for name, p in self.transformer.named_parameters():
             p.original_name = name
+
+    # Randomly initialized components for tests, in place of loading weight files. Weights come from torch's global
+    # RNG.
+
+    def init_random_diffusion_model(self, **overrides):
+        """overrides are NextDiT arguments (the defaults are the real sizes); the head size dim / n_heads must equal
+        sum(axes_dims), and cap_feat_dim the text encoder's hidden size."""
+        args = {'patch_size': 2, 'dim': 2304, 'n_layers': 26, 'n_heads': 24, 'n_kv_heads': 8, 'axes_dims': [32, 32, 32],
+                'axes_lens': [300, 512, 512], 'in_channels': 16, 'qk_norm': True, 'cap_feat_dim': GEMMA_2_2B_HIDDEN_SIZE,
+                **overrides}
+        self.transformer = NextDiT(**args)
+        # NextDiT zero-initializes its output layers, which would leave every gradient zero.
+        randomize_parameters(self.transformer)
+        self.transformer.to(self.model_config['dtype'])
+        self._setup_transformer()
+
+    def init_random_vae(self, **overrides):
+        """overrides change the Flux VAE's config (configs/flux_vae), e.g. block_out_channels. 16 latent channels."""
+        config = {**diffusers.AutoencoderKL.load_config('configs/flux_vae'), **overrides}
+        self._vae = diffusers.AutoencoderKL.from_config(config).eval().requires_grad_(False)
+
+    def init_random_text_encoder(self, **overrides):
+        """overrides change Gemma 2 2B's config (configs/gemma_2_2b), e.g. hidden_size."""
+        config = transformers.AutoConfig.from_pretrained('configs/gemma_2_2b', **overrides)
+        text_encoder = transformers.AutoModel.from_config(config)
+        self._text_encoder = text_encoder.to(self.model_config['dtype']).eval().requires_grad_(False)
+
+    # dataset_v2.
+
+    def get_dataset_spec(self):
+        return self.default_dataset_spec()
+
+    def num_text_encoders(self):
+        return 1
+
+    def cache_fingerprint_options(self, component):
+        path = self.model_config['vae_path'] if component == 'vae' else self.model_config['llm_path']
+        return {'weights': path}
+
+    def _spec_load_vae(self, device):
+        self.vae.to(device)
+
+    def _spec_unload_vae(self):
+        self._vae = None
+
+    def _spec_load_text_encoder(self, i, device):
+        self.text_encoder.to(device)
+
+    def _spec_unload_text_encoder(self, i):
+        self._text_encoder = None
 
     def get_vae(self):
         return self.vae
@@ -136,6 +209,7 @@ class Lumina2Pipeline(BasePipeline):
         return fn
 
     def prepare_inputs(self, inputs, timestep_quantile=None):
+        self.check_same_size_latents(inputs)
         latents = inputs['latents'].float()
         prompt_embeds = inputs['prompt_embeds']
         prompt_masks = inputs['prompt_masks']
@@ -183,8 +257,8 @@ class Lumina2Pipeline(BasePipeline):
     def to_layers(self):
         transformer = self.transformer
         layers = [InitialLayer(transformer)]
-        for block in transformer.layers:
-            layers.append(TransformerLayer(block))
+        for i, block in enumerate(transformer.layers):
+            layers.append(TransformerLayer(block, is_last=(i == len(transformer.layers) - 1)))
         layers.append(FinalLayer(transformer))
         return layers
 
@@ -309,14 +383,19 @@ class InitialLayer(nn.Module):
 
 
 class TransformerLayer(nn.Module):
-    def __init__(self, block):
+    def __init__(self, block, is_last=False):
         super().__init__()
         self.block = block
+        self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
         x, mask, freqs_cis, adaln_input, img_size, cap_size = inputs
         x = self.block(x, mask, freqs_cis, adaln_input)
+        if self.is_last:
+            # Only what FinalLayer uses. With pipeline parallelism, a float tensor the next stage ignores gets no
+            # gradient, which crashes DeepSpeed.
+            return make_contiguous(x, adaln_input, img_size, cap_size)
         return make_contiguous(x, mask, freqs_cis, adaln_input, img_size, cap_size)
 
 
@@ -334,7 +413,7 @@ class FinalLayer(nn.Module):
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        x, mask, freqs_cis, adaln_input, img_size, cap_size = inputs
+        x, adaln_input, img_size, cap_size = inputs
         x = self.final_layer(x, adaln_input)
         img_size = [(row[0].item(), row[1].item()) for row in img_size]
         cap_size = [row.item() for row in cap_size]

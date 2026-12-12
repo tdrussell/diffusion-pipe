@@ -397,7 +397,7 @@ class CommonPipeline:
                 unload=partial(self._spec_unload_text_encoder, i),
                 encode=partial(self._spec_encode_text, i),
             )
-            for i in range(len(self.get_text_encoders()))
+            for i in range(self.num_text_encoders())
         ]
         return DatasetSpec(
             model_name=self.name,
@@ -410,6 +410,10 @@ class CommonPipeline:
             supports_video=False,
             text_encoders=text_encoders,
         )
+
+    def num_text_encoders(self):
+        # Override in models whose get_text_encoders() loads them: the spec is built in processes that never encode.
+        return len(self.get_text_encoders())
 
     def dataset_cache_fingerprint(self, component, **options):
         """Everything that determines a component's cached outputs (D4 in DATASET_V2_MIGRATION.md): the model,
