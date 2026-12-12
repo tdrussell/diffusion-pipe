@@ -2,14 +2,31 @@ import math
 
 import diffusers
 import torch
+import transformers
 from torch import nn
 import torch.nn.functional as F
 
-from models.base import BasePipeline, make_contiguous
+from models.base import BasePipeline, make_contiguous, randomize_parameters
 from utils.common import AUTOCAST_DTYPE
 
 
 KEEP_IN_HIGH_PRECISION = ['pos_embed', 'time_text_embed', 'context_embedder', 'norm_out', 'proj_out']
+
+# The text encoders, in get_text_encoders() order: (pipeline attribute, its tokenizer, model class, tokenizer class).
+TEXT_ENCODERS = [
+    ('text_encoder', 'tokenizer', transformers.CLIPTextModelWithProjection, transformers.CLIPTokenizer),
+    ('text_encoder_2', 'tokenizer_2', transformers.CLIPTextModelWithProjection, transformers.CLIPTokenizer),
+    ('text_encoder_3', 'tokenizer_3', transformers.T5EncoderModel, transformers.T5TokenizerFast),
+]
+
+# The SD3 VAE (stabilityai/stable-diffusion-3-medium-diffusers, vae/config.json), for random init in tests.
+SD3_VAE_CONFIG = {
+    'in_channels': 3, 'out_channels': 3, 'latent_channels': 16, 'layers_per_block': 2,
+    'block_out_channels': [128, 256, 512, 512], 'down_block_types': ['DownEncoderBlock2D'] * 4,
+    'up_block_types': ['UpDecoderBlock2D'] * 4, 'act_fn': 'silu', 'norm_num_groups': 32, 'sample_size': 1024,
+    'scaling_factor': 1.5305, 'shift_factor': 0.0609, 'use_quant_conv': False, 'use_post_quant_conv': False,
+    'force_upcast': True,
+}
 
 
 def time_shift(mu: float, sigma: float, t: torch.Tensor):
@@ -30,15 +47,115 @@ class SD3Pipeline(BasePipeline):
     def __init__(self, config):
         self.config = config
         self.model_config = self.config['model']
-        dtype = self.model_config['dtype']
 
-        if diffusers_path := self.model_config.get('diffusers_path', None):
-            self.diffusers_pipeline = diffusers.StableDiffusion3Pipeline.from_pretrained(diffusers_path, torch_dtype=dtype, transformer=None)
-        else:
+        if 'diffusers_path' not in self.model_config:
             raise NotImplementedError()
 
+        # The VAE and text encoders (with their tokenizers) load lazily, on first access of self.vae /
+        # self.text_encoder etc., each on its own: cache_dataset.py builds this object only for its dataset spec, and
+        # pickles it into one process per GPU. Training from cache never loads them. The transformer loads in
+        # load_diffusion_model().
+        self.diffusers_pipeline = diffusers.StableDiffusion3Pipeline(
+            transformer=None, scheduler=None, vae=None, text_encoder=None, tokenizer=None, text_encoder_2=None,
+            tokenizer_2=None, text_encoder_3=None, tokenizer_3=None,
+        )
+
     def __getattr__(self, name):
+        # Only for attributes this object lacks. Not dunders, and not before __init__ / unpickling has set
+        # diffusers_pipeline (pickle looks up __setstate__ on an empty instance).
+        if name.startswith('__') or 'diffusers_pipeline' not in self.__dict__:
+            raise AttributeError(name)
         return getattr(self.diffusers_pipeline, name)
+
+    @property
+    def vae(self):
+        if self.diffusers_pipeline.vae is None:
+            vae = diffusers.AutoencoderKL.from_pretrained(
+                self.model_config['diffusers_path'], subfolder='vae', torch_dtype=self.model_config['dtype'])
+            self.diffusers_pipeline.register_modules(vae=vae.requires_grad_(False))
+        return self.diffusers_pipeline.vae
+
+    def _text_encoder(self, i):
+        name, tokenizer_name, model_class, tokenizer_class = TEXT_ENCODERS[i]
+        if getattr(self.diffusers_pipeline, name) is None:
+            path = self.model_config['diffusers_path']
+            model = model_class.from_pretrained(path, subfolder=name, torch_dtype=self.model_config['dtype'])
+            tokenizer = tokenizer_class.from_pretrained(path, subfolder=tokenizer_name)
+            self.diffusers_pipeline.register_modules(**{name: model.requires_grad_(False), tokenizer_name: tokenizer})
+        return getattr(self.diffusers_pipeline, name)
+
+    @property
+    def text_encoder(self):
+        return self._text_encoder(0)
+
+    @property
+    def text_encoder_2(self):
+        return self._text_encoder(1)
+
+    @property
+    def text_encoder_3(self):
+        return self._text_encoder(2)
+
+    def free_vae_and_te(self):
+        self.diffusers_pipeline.register_modules(vae=None, **{name: None for name, *_ in TEXT_ENCODERS})
+
+    # Randomly initialized components for tests, in place of loading weight files. Weights come from torch's global
+    # RNG.
+
+    def init_random_diffusion_model(self, **config):
+        """config: SD3Transformer2DModel arguments (its defaults are SD3's sizes). joint_attention_dim = T5's d_model,
+        pooled_projection_dim = the two CLIP projection dims together, caption_projection_dim =
+        num_attention_heads * attention_head_dim."""
+        transformer = diffusers.SD3Transformer2DModel(**config)
+        randomize_parameters(transformer)
+        self._setup_transformer(transformer.to(self.model_config['dtype']))
+
+    def init_random_vae(self, **overrides):
+        """overrides change SD3_VAE_CONFIG, e.g. block_out_channels."""
+        vae = diffusers.AutoencoderKL(**{**SD3_VAE_CONFIG, **overrides}).to(self.model_config['dtype'])
+        self.diffusers_pipeline.register_modules(vae=vae.eval().requires_grad_(False))
+
+    def init_random_text_encoder(self, i, **config):
+        """Text encoder i (CLIP-L, CLIP-G, T5): config is a CLIPTextConfig / T5Config. The tokenizers are the ones
+        ComfyUI bundles (CLIP-G pads with '!', as SD3's tokenizer_2 does)."""
+        name, tokenizer_name, model_class, tokenizer_class = TEXT_ENCODERS[i]
+        if i < 2:
+            model = model_class(transformers.CLIPTextConfig(**config))
+            tokenizer = tokenizer_class.from_pretrained('submodules/ComfyUI/comfy/sd1_tokenizer')
+            if i == 1:
+                tokenizer.pad_token = '!'
+        else:
+            model = model_class(transformers.T5Config(**config))
+            tokenizer = tokenizer_class.from_pretrained('submodules/ComfyUI/comfy/text_encoders/t5_tokenizer')
+        model = model.to(self.model_config['dtype']).eval().requires_grad_(False)
+        self.diffusers_pipeline.register_modules(**{name: model, tokenizer_name: tokenizer})
+
+    # dataset_v2.
+
+    def get_dataset_spec(self):
+        return self.default_dataset_spec()
+
+    def num_text_encoders(self):
+        return len(TEXT_ENCODERS)
+
+    def cache_fingerprint_options(self, component):
+        return {'weights': self.model_config['diffusers_path']}
+
+    def _spec_load_vae(self, device):
+        self.vae.to(device)
+
+    def _spec_unload_vae(self):
+        self.diffusers_pipeline.register_modules(vae=None)
+
+    def _spec_load_text_encoder(self, i, device):
+        self._text_encoder(i).to(device)
+
+    def _spec_unload_text_encoder(self, i):
+        self.diffusers_pipeline.register_modules(**{TEXT_ENCODERS[i][0]: None})
+
+    def _spec_encode_text(self, i, batch):
+        # Not get_text_encoders(), which would load all three.
+        return self.get_call_text_encoder_fn(self._text_encoder(i))(batch.captions, batch.is_video)
 
     def load_diffusion_model(self):
         dtype = self.model_config['dtype']
@@ -52,6 +169,9 @@ class SD3Pipeline(BasePipeline):
             if not (any(x in name for x in KEEP_IN_HIGH_PRECISION) or p.ndim == 1):
                 p.data = p.data.to(transformer_dtype)
 
+        self._setup_transformer(transformer)
+
+    def _setup_transformer(self, transformer):
         self.diffusers_pipeline.transformer = transformer
 
     def get_vae(self):
@@ -78,35 +198,45 @@ class SD3Pipeline(BasePipeline):
         return fn
 
     def get_call_text_encoder_fn(self, text_encoder):
-        if text_encoder == self.text_encoder:
+        # Compared with the loaded components only: the properties would load the others.
+        p = self.diffusers_pipeline
+        if text_encoder is p.text_encoder:
             def fn(caption, is_video):
                 assert not any(is_video)
-                prompt_embed, pooled_prompt_embed = self._get_clip_prompt_embeds(
-                    prompt=caption,
-                    device=text_encoder.device,
-                    clip_model_index=0,
-                )
+                prompt_embed, pooled_prompt_embed = self._encode_clip(p.tokenizer, text_encoder, caption)
                 return {'prompt_embed': prompt_embed, 'pooled_prompt_embed': pooled_prompt_embed}
             return fn
-        elif text_encoder == self.text_encoder_2:
+        elif text_encoder is p.text_encoder_2:
             def fn(caption, is_video):
                 assert not any(is_video)
-                prompt_2_embed, pooled_prompt_2_embed = self._get_clip_prompt_embeds(
-                    prompt=caption,
-                    device=text_encoder.device,
-                    clip_model_index=1,
-                )
+                prompt_2_embed, pooled_prompt_2_embed = self._encode_clip(p.tokenizer_2, text_encoder, caption)
                 return {'prompt_2_embed': prompt_2_embed, 'pooled_prompt_2_embed': pooled_prompt_2_embed}
             return fn
-        elif text_encoder == self.text_encoder_3:
+        elif text_encoder is p.text_encoder_3:
             def fn(caption, is_video):
                 assert not any(is_video)
-                return {'t5_prompt_embed': self._get_t5_prompt_embeds(prompt=caption, device=text_encoder.device)}
+                return {'t5_prompt_embed': self._encode_t5(p.tokenizer_3, text_encoder, caption)}
             return fn
         else:
             raise RuntimeError(f'Text encoder {text_encoder.__class__} does not have a function to call it')
 
+    # The Diffusers pipeline's _get_clip_prompt_embeds / _get_t5_prompt_embeds, without their reads of
+    # self.text_encoder (CLIP-L) for the dtype: the text encoders are loaded one at a time.
+
+    @staticmethod
+    def _encode_clip(tokenizer, text_encoder, captions):
+        input_ids = tokenizer(captions, padding='max_length', max_length=77, truncation=True, return_tensors='pt').input_ids
+        out = text_encoder(input_ids.to(text_encoder.device), output_hidden_states=True)
+        return out.hidden_states[-2], out[0]   # penultimate layer, pooled (projected)
+
+    @staticmethod
+    def _encode_t5(tokenizer, text_encoder, captions, max_sequence_length=256):
+        input_ids = tokenizer(captions, padding='max_length', max_length=max_sequence_length, truncation=True,
+                              add_special_tokens=True, return_tensors='pt').input_ids
+        return text_encoder(input_ids.to(text_encoder.device))[0]
+
     def prepare_inputs(self, inputs, timestep_quantile=None):
+        self.check_same_size_latents(inputs)
         latents = inputs['latents'].float()
         prompt_embed = inputs['prompt_embed']
         pooled_prompt_embed = inputs['pooled_prompt_embed']

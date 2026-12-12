@@ -428,7 +428,7 @@ what they cover.
 | `chroma` | BasePipeline image | not started |
 | `hunyuan_image` | BasePipeline image | not started |
 | `lumina_2` | BasePipeline image | done |
-| `sd3` | BasePipeline image | not started |
+| `sd3` | BasePipeline image | done |
 | `hunyuan-video` | Video | not started |
 | `hunyuan_video_15` | Video | not started |
 | `wan` | Video | not started |
@@ -571,6 +571,31 @@ Done, on the generic spec; `test_auraflow.py`. What came up:
   the diffusion one is skipped); `supports_full_fine_tune_saving = False` (AuraFlow has no `save_model`);
   `adapter_peft_config = False` (Diffusers' `save_lora_weights` writes no `adapter_config.json`); the saving helpers
   skip plain functions in `to_layers()`.
+
+### SD3 (2026-12-12)
+
+Done, on the generic spec; `test_sd3.py`. Three text encoders (CLIP-L, CLIP-G, T5). What came up:
+- **Lazy components**, as for AuraFlow, and the same `__getattr__` unpickling fix (`test_spec_pickles` fails
+  without it). The constructor loaded the whole Diffusers pipeline from `diffusers_path` except the transformer. Now
+  the Diffusers pipeline starts empty, and the VAE and each text encoder (with its tokenizer) load from their
+  `diffusers_path` subfolders on first access, one at a time: caching loads and drops each text encoder on its own,
+  where the legacy code held all three (T5-XXL included) at once.
+- **The text encoding is ours now, not Diffusers'.** Diffusers' `_get_clip_prompt_embeds` (for CLIP-G) and
+  `_get_t5_prompt_embeds` read `self.text_encoder.dtype` (CLIP-L's), so they fail once CLIP-L is unloaded.
+  `_encode_clip` / `_encode_t5` do the same tokenization and encoding; checked bit-identical to Diffusers' functions
+  with all three loaded (a truncated caption included).
+- **`default_dataset_spec()` with several text encoders**: it named every one `text_encoder`, which the spec
+  rejects. The others are now `text_encoder_2`, `text_encoder_3` (store folders `te_<i>_<name>`); the first keeps its
+  name, so existing caches stay valid.
+- Text: every caption is padded to a fixed length (CLIP 77, T5 256) and the model has no text mask, so there is no
+  micro-batch padding to get wrong (the diffusion padding test is skipped). CLIP matches ComfyUI (penultimate layer,
+  CLIP-L padded with EOS, CLIP-G with `!`). **Not changed: T5 is padded to 256 tokens (Diffusers' default) but to 77
+  in ComfyUI** (`T5XXLTokenizer(min_length=77)`, no mask), the same kind of difference as Pony V7. Also not checked:
+  ComfyUI uses CLIP-L's unprojected pooled output for SD3 (`return_projected_pooled=False`), Diffusers the projected
+  one; that only differs if SD3's CLIP-L projection isn't the identity (needs the real weights to check).
+- Test harness: a model can override `make_text` (SD3 builds all five text fields); `text_padding_zeroed` for
+  maskless text whose padding is zero (AuraFlow) vs not (SD3's CLIP); the legacy differential test checks every
+  text encoder.
 
 ## Phase 3: remove the legacy path
 

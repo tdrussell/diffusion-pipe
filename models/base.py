@@ -391,7 +391,8 @@ class CommonPipeline:
             raise NotImplementedError(f'{type(self).__name__}: default_dataset_spec() is for image models')
         text_encoders = [
             TextEncoderSpec(
-                name='text_encoder',   # store folder te_<i>_text_encoder
+                # Store folder te_<i>_<name>. Names must differ; the first keeps the name it had when models had one.
+                name='text_encoder' if i == 0 else f'text_encoder_{i + 1}',
                 fingerprint=self.dataset_cache_fingerprint(f'text_encoder_{i}'),
                 load=partial(self._spec_load_text_encoder, i),
                 unload=partial(self._spec_unload_text_encoder, i),

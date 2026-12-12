@@ -45,6 +45,8 @@ class ImageModelTests:
     # None: the text encoder pads to the longest caption of the batch it encodes, so cached embeddings differ in length.
     # An int: it pads every caption to this length.
     text_seq_len = None
+    # Without text_mask_key: whether the padding's embeddings are zero (so the tests can tell caption lengths).
+    text_padding_zeroed = False
     supports_full_fine_tune_saving = True
     unused_params = set()             # diffusion model parameters the model knowingly never uses in training
     # test_text_padding_is_invisible_to_diffusion_model's tolerance. bfloat16 rounding differs between sequence
@@ -134,10 +136,17 @@ class ImageModelTests:
         return {self.text_embeds_key: embeds, self.text_mask_key: masks}
 
     def text_mask(self, out):
-        """The text attention mask in a text encoder output or batch: without text_mask_key, the nonzero rows."""
+        """The text attention mask in a text encoder output or batch. Without text_mask_key: the nonzero rows if
+        text_padding_zeroed, else all ones (the tests can't tell the padding)."""
         if self.text_mask_key is None:
-            return (out[self.text_embeds_key] != 0).any(-1).long()
+            embeds = out[self.text_embeds_key]
+            if self.text_padding_zeroed:
+                return (embeds != 0).any(-1).long()
+            return torch.ones(embeds.shape[:2], dtype=torch.int64, device=embeds.device)
         return out[self.text_mask_key]
+
+    def captions_lengths_known(self):
+        return self.text_mask_key is not None or self.text_padding_zeroed
 
     def make_batch(self, with_mask, lengths=(5, 40)):
         """A hand-built collated batch in the format the dataset produces from cache."""
@@ -208,9 +217,10 @@ class ImageModelTests:
         text_embeds, attention_mask = batch[self.text_embeds_key], self.text_mask(batch)
         assert text_embeds.shape[0] == BATCH_SIZE and text_embeds.shape[2] == self.text_dim
         assert attention_mask.shape == text_embeds.shape[:2]
-        lengths = attention_mask.sum(1)
-        assert lengths[0] < lengths[1] <= attention_mask.shape[1]   # the shorter caption is padded
-        assert attention_mask.shape[1] == (lengths[1] if self.text_seq_len is None else self.text_seq_len)
+        assert attention_mask.shape[1] == (attention_mask.sum(1).max() if self.text_seq_len is None else self.text_seq_len)
+        if self.captions_lengths_known():
+            lengths = attention_mask.sum(1)
+            assert lengths[0] < lengths[1] <= attention_mask.shape[1]   # the shorter caption is padded
         assert torch.isfinite(text_embeds).all()
 
         loss = run_training_step(model, batch)
@@ -290,9 +300,10 @@ class ImageModelTests:
             # The VAE function casts pixels to bfloat16, which absorbs those last-bit differences.
             assert torch.equal(v2_latents, legacy_latents)
 
-        spec.text_encoders[0].load('cuda')   # on the GPU for both, as caching runs it
-        legacy_te = model.get_call_text_encoder_fn(model.get_text_encoders()[0])(CAPTIONS, [False] * len(CAPTIONS))
-        check_text_encoder_matches_legacy(spec.text_encoders[0], CAPTIONS, legacy_te)
+        for i, te_spec in enumerate(spec.text_encoders):
+            te_spec.load('cuda')   # on the GPU for both, as caching runs it
+            legacy_te = model.get_call_text_encoder_fn(model.get_text_encoders()[i])(CAPTIONS, [False] * len(CAPTIONS))
+            check_text_encoder_matches_legacy(te_spec, CAPTIONS, legacy_te)
 
     def test_spec_pickles(self):
         # Built as cache_dataset.py builds it: no diffusion model, VAE or text encoder loaded.

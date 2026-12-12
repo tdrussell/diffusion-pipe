@@ -25,6 +25,7 @@ class TestAuraFlow(ImageModelTests):
     # padding is part of the input, as in ComfyUI inference.
     text_embeds_key, text_mask_key = 'prompt_embeds', None
     text_seq_len = MAX_SEQUENCE_LENGTH
+    text_padding_zeroed = True
     adapter_key_prefix = 'transformer.'   # Diffusers format (save_lora_weights), without PEFT's adapter_config.json
     adapter_peft_config = False
     supports_full_fine_tune_saving = False
