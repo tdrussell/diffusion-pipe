@@ -262,23 +262,16 @@ Alternatively, people have noticed that the low noise model can be used entirely
 ```
 [model]
 type = 'qwen_image'
-diffusers_path = '/data/imagegen_models/Qwen-Image'
+diffusion_model = '/data/imagegen_models/comfyui-models/qwen_image_bf16.safetensors'
+vae = '/data/imagegen_models/comfyui-models/qwen_image_vae.safetensors'
+text_encoders = [
+    {path = '/data/imagegen_models/comfyui-models/qwen_2.5_vl_7b.safetensors', type = 'qwen_image'}
+]
 dtype = 'bfloat16'
-transformer_dtype = 'float8'
+diffusion_model_dtype = 'float8'
 timestep_sample_method = 'logit_normal'
 ```
-Or load from individual files:
-```
-[model]
-type = 'qwen_image'
-transformer_path = '/data/imagegen_models/comfyui-models/qwen_image_bf16.safetensors'
-text_encoder_path = '/data/imagegen_models/comfyui-models/qwen_2.5_vl_7b.safetensors'
-vae_path = '/data/imagegen_models/Qwen-Image/vae/diffusion_pytorch_model.safetensors'
-dtype = 'bfloat16'
-transformer_dtype = 'float8'
-timestep_sample_method = 'logit_normal'
-```
-In the second format, ```transformer_path``` and ```text_encoder_path``` should be the ComfyUI files, but ```vae_path``` needs to be the **Diffusers VAE** (the weight key names are completely different and the ComfyUI VAE isn't currently supported). You should use bf16 files even if you are casting the transformer to float8; fp8_scaled weights won't work at all, and fp8 weights might have slightly lower quality because the training script tries to keep some weights in higher precision. If you give both ```diffusers_path``` and the individual model paths, it will prefer to read the sub-model from the individual path.
+All model files are the [ComfyUI versions](https://huggingface.co/Comfy-Org/Qwen-Image_ComfyUI). Configs from before 2026-12-12 (`diffusers_path`, `transformer_path`, `text_encoder_path`, `vae_path`, `transformer_dtype`) give an error: use the keys above. Training matches ComfyUI's inference code.
 
 Qwen-Image LoRAs are saved in ComfyUI format.
 
@@ -292,16 +285,20 @@ Qwen-Image LoRAs are saved in ComfyUI format.
 ```
 [model]
 type = 'qwen_image'
-diffusers_path = '/data/imagegen_models/Qwen-Image'  # or, Qwen-Image-Edit Diffusers folder
-# Only needed if you are using Qwen-Image Diffusers model instead of Qwen-Image-Edit
-transformer_path = '/data/imagegen_models/comfyui-models/qwen_image_edit_bf16.safetensors'
+diffusion_model = '/data/imagegen_models/comfyui-models/qwen_image_edit_2511_bf16.safetensors'
+vae = '/data/imagegen_models/comfyui-models/qwen_image_vae.safetensors'
+text_encoders = [
+    {path = '/data/imagegen_models/comfyui-models/qwen_2.5_vl_7b.safetensors', type = 'qwen_image'}
+]
+# 'edit' for Qwen-Image-Edit, 'edit_plus' for Qwen-Image-Edit-2509 and 2511.
+edit_mode = 'edit_plus'
 dtype = 'bfloat16'
-transformer_dtype = 'float8'
+diffusion_model_dtype = 'float8'
 timestep_sample_method = 'logit_normal'
 ```
-Configuring and training Qwen-Image-Edit is the same as Flux-Kontext. See the [example dataset config](../examples/flux_kontext_dataset.toml). The same dataset considerations apply. The reference images are resized to whatever size bucket the target images end up in, so your reference images need to have approximately the same aspect ratio as the targets, or else they will be overly cropped.
+Configure an edit dataset as for Flux-Kontext, see the [example dataset config](../examples/flux_kontext_dataset.toml): reference images with `control_path`, or several per item with a `refs` column in a metadata file (`edit_plus` only). `edit_mode` is required when the dataset has reference images. Reference images are encoded as ComfyUI's edit nodes encode them: `edit` as Text Encode Qwen Image Edit (one reference, at about 1024x1024 pixels for both the text encoder and the reference latent), `edit_plus` as Text Encode Qwen Image Edit Plus (references at about 384x384 for the text encoder and 1024x1024 for the latents, "Picture 1: ..." before the caption). References keep their own aspect ratio, independent of the target's size bucket. Qwen-Image-Edit-2511's reference method (references modulated as at timestep 0) is detected from its model file, as in ComfyUI. A dataset can mix directories with and without references.
 
-The model is taking larger inputs than T2I training, so it is slower and uses more VRAM. I don't know if you can train it on 24GB VRAM. Maybe if you block swap enough.
+The references are about 1024x1024 pixels whatever the training resolution, so edit training is slower and uses more VRAM than text-to-image training, more so at low resolutions.
 
 Qwen-Image-Edit LoRAs are saved in ComfyUI format.
 

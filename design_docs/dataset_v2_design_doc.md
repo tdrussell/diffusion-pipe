@@ -423,7 +423,7 @@ Inputs: the resolved directory settings, the spec's `round_w`, `round_h` and `ro
   - *Decode*: compute the needed clip window first (`single_beginning`: start 0; `single_middle`: centered), in source time, with a small margin. Decode only that window, using `VideoFromFile(..., start_time=, duration=)` / `as_trimmed`. Then resample frames with `linspace` indices (legacy `convert_framerate`), cut exactly `fb` frames, and crop/resize each frame like an image.
   - Audio (if `spec.audio_sample_rate`): take the waveform from the same components, resample with PyAV's `AudioResampler` if the rate differs, and cut the window that matches the video clip. If it is short, zero-pad and count a warning (legacy behavior).
   - Videos for a model with `supports_video=False`: skip (`video_unsupported`).
-- **References**: decoded like images. Videos as references aren't supported (error). Two files with the same stem key in one control or mask folder: error. Sizing follows `RefSizing` (§10): `match_target` resizes to the item's `(bw, bh)`, and `own_ar(area)` resizes to the reference's own AR at `area`, rounded to the spec's multiples.
+- **References**: decoded like images. Videos as references aren't supported (error). Two files with the same stem key in one control or mask folder: error. Sizing follows `RefSizing` (§10): `match_target` resizes to the item's `(bw, bh)`, and `own_ar(area)` resizes to the reference's own AR at `area`, rounded to the spec's multiples (or to `round`, if set).
 - **Errors**: any decode exception skips the item, with reason `decode_error: <exception type>: <message>` written to `skipped.jsonl` and a count in the summary. Errors are never fatal for a single file.
 
 `preprocess_item(item_row, target, spec, storage) -> MediaTensors(pixels, audio, mask, refs)` is **the single function** used by both caching and pixel-space training. That guarantees pixel models see exactly what a VAE model would have encoded.
@@ -492,6 +492,7 @@ Models implement `get_dataset_spec() -> DatasetSpec`. This is the **only** coupl
 class RefSizing:
     mode: Literal['match_target', 'own_ar']
     area: int | None = None            # own_ar: target area for each reference
+    round: int | None = None           # own_ar: round each side to this multiple (default: the spec's round_w / round_h)
 
 @dataclass
 class LatentEncodeBatch:
@@ -538,7 +539,7 @@ Spec validation (at load): a text encoder with `uses_refs` must set `ref_sizing`
 
 The spec object has to be picklable, because it is passed to spawned processes. In practice, that means the model object must be cheap to construct and contain no loaded weights at spawn time. `load_*` happens inside each rank. Lifecycle (`.to(device)`, ComfyUI `load_model_if_needed`, freeing memory) is the model's concern, so the dataset code doesn't need to know about `nn.Module` versus ComfyUI wrappers.
 
-**Example (Qwen-Image-Edit)**: `ref_sizing=match_target` for latents. One TE with `uses_refs=True`, `ref_sizing=RefSizing('own_ar', 1024*1024)` (that model's VLM resizes references to 1024² regardless of training resolution), and `depends_on_resolution=False`. Its embeddings are therefore cached once per (caption, refs) and shared across resolutions.
+**Example (Qwen-Image-Edit)**, as first designed (the implementation sizes references as ComfyUI's edit nodes do instead, see `models/qwen_image.py`): `ref_sizing=match_target` for latents. One TE with `uses_refs=True`, `ref_sizing=RefSizing('own_ar', 1024*1024)` (that model's VLM resizes references to 1024² regardless of training resolution), and `depends_on_resolution=False`. Its embeddings are therefore cached once per (caption, refs) and shared across resolutions.
 
 ---
 

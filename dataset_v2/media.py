@@ -86,6 +86,8 @@ def decode_image_full(data: bytes) -> Image.Image:
 def ref_target_size(ref_w: int, ref_h: int, sizing: RefSizing, target_wh, round_w: int, round_h: int):
     if sizing.mode == 'match_target':
         return tuple(target_wh)
+    if sizing.round is not None:
+        round_w = round_h = sizing.round
     A = sizing.area
     s = math.sqrt(A * ref_w / ref_h)
     return round_to_multiple(s, round_w), round_to_multiple(A / s, round_h)

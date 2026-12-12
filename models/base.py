@@ -679,12 +679,13 @@ def _vae_encode_crop_pixels(self, pixels):
     if self.crop_input:
         downscale_ratio = self.spacial_compression_encode()
 
-        dims = pixels.shape[-3:-1]  # only change from source
+        # Changed from source: height and width are the two dims before the channels, also for [B, F, H, W, C].
+        dims = pixels.shape[-3:-1]
         for d in range(len(dims)):
             x = (dims[d] // downscale_ratio) * downscale_ratio
             x_offset = (dims[d] % downscale_ratio) // 2
             if x != dims[d]:
-                pixels = pixels.narrow(d + 1, x_offset, x)
+                pixels = pixels.narrow(pixels.ndim - 3 + d, x_offset, x)
 
     if pixels.shape[-1] > self.output_channels:
         pixels = pixels[..., :self.output_channels]

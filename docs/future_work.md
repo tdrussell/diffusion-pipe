@@ -46,8 +46,8 @@ Beyond `utils/patches.py`, library code is replaced at import or at run time in 
 - `train.py`: DeepSpeed `PipelineModule._count_layer_params`, `PipelineModule.to`, `DeepSpeedEngine._report_progress`.
 - `models/base.py`: ComfyUI's `ClipTokenWeightEncoder.encode_token_weights`, comfy-kitchen's RoPE kernels
   (`_differentiable_comfy_kitchen_rope`).
-- Model files: ComfyUI internals in `ltx2.py`, `minimax_h3.py`, `moss_image.py`, `qwen_image21.py`; Flux's guidance
-  bypass replaces a module's `forward`.
+- Model files: ComfyUI internals in `ltx2.py`, `minimax_h3.py`, `moss_image.py`, `qwen_image21.py`, `qwen_image.py`
+  (its attention function, to take a key mask); Flux's guidance bypass replaces a module's `forward`.
 Patches apply process-wide, break silently when the patched library changes (see the ComfyUI-bump gotcha in
 AGENTS.md), and are hard to find. For each: is it still needed, can it be avoided (a subclass, a wrapper layer of our
 own, a parameter the library already has, an upstream fix), and if it stays, is it in one findable place with a

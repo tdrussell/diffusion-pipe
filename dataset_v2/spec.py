@@ -10,9 +10,10 @@ import torch
 class RefSizing:
     mode: Literal['match_target', 'own_ar']
     area: int | None = None            # own_ar: target area for each reference
+    round: int | None = None           # own_ar: round each side to this multiple (default: the spec's round_w / round_h)
 
     def key(self):
-        return (self.mode, self.area)
+        return (self.mode, self.area) if self.round is None else (self.mode, self.area, self.round)
 
 
 @dataclass
@@ -115,6 +116,9 @@ def validate_spec(spec: DatasetSpec):
         raise SpecError('audio_sample_rate requires supports_video')
     if spec.ref_sizing.mode == 'own_ar' and not spec.ref_sizing.area:
         raise SpecError("RefSizing('own_ar') requires area")
+    for sizing in [spec.ref_sizing] + [te.ref_sizing for te in spec.text_encoders if te.ref_sizing is not None]:
+        if sizing.round is not None and (sizing.mode != 'own_ar' or sizing.round < 1):
+            raise SpecError(f'{sizing}: round is for own_ar sizing, and must be >= 1')
     names = set()
     for i, te in enumerate(spec.text_encoders):
         where = f'text encoder {i} ({te.name})'

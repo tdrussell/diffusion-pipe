@@ -433,7 +433,7 @@ what they cover.
 | `hunyuan_video_15` | Video | done |
 | `wan` | Video (ComfyPipeline, was BasePipeline) | done |
 | `flux` | Edit / reference images | done |
-| `qwen_image` | Edit / reference images | not started |
+| `qwen_image` | Edit / reference images (ComfyPipeline, was BasePipeline) | done |
 | `flux2` | Edit / reference images | done |
 | `ltx2` | Audio/video | not started |
 | `minimax_h3`, `minimax_h3_image` | Audio/video | not started |
@@ -824,6 +824,48 @@ Already on ComfyPipeline.
   buckets (throwaway harness): LoRA on 1 GPU and on 4 pipeline stages (same loss), full fine-tuning on 2 stages x 2
   data parallel. Saved LoRA keys have the `diffusion_model.` prefix; the full model loads strictly into ComfyUI's.
 - Not tested: real weight files, Klein 9B beyond variant detection.
+
+### Qwen-Image and Qwen-Image-Edit (2026-12-12)
+
+Done, and moved from Diffusers to ComfyPipeline (by the user: ComfyUI files, old config keys error, inputs as ComfyUI
+builds them); `test_qwen_image.py` (text-to-image, Edit, Edit-2511). The Diffusers code couldn't load ComfyUI's VAE
+or fp8_scaled files, and didn't support Edit-2509 / 2511. `configs/qwen_image/` (Diffusers configs, tokenizer and
+processor) is removed. Saved LoRA keys don't change (ComfyUI's and Diffusers' parameter names are the same), so
+earlier LoRAs load. What changed in training, by the user's choices (all ComfyUI's behavior):
+- **Edit modes** (`edit_mode` in `[model]`, required when the dataset has references): `edit` encodes as
+  `TextEncodeQwenImageEdit` (one reference, the original Edit template), `edit_plus` as
+  `TextEncodeQwenImageEditPlus` (2509 and 2511: several references, "Picture N:" before the caption, its template).
+  2509 and the original Edit files can't be told apart, so it's a config key. 2511's reference method
+  (`index_timestep_zero`: reference tokens modulated as at timestep 0) comes from the file's marker buffer, as in
+  ComfyUI; full fine-tunes save the marker back (the saver only saves parameters).
+- **Reference sizing as ComfyUI's nodes:** references keep their own aspect ratio at about 1024x1024 pixels for the
+  latent (`edit`: rounded to whole pixels, then the VAE crops to multiples of 8; `edit_plus`: multiples of 8), and at
+  1024x1024 (`edit`) or 384x384 (`edit_plus`) for the vision-language model. The legacy code resized the reference
+  latent to the target's bucket. New in dataset_v2: `RefSizing.round`, a rounding multiple other than the spec's
+  (key unchanged when unset, so existing caches keep their keys). Only the resampling filter differs from ComfyUI.
+- **References of different sizes and counts in a micro-batch:** prepare_inputs patchifies them per item (ComfyUI's
+  `process_img`, reference j at index j + 1, each grid centered), pads to the longest and masks the padding as
+  attention keys. ComfyUI's Qwen-Image attention only takes a text mask, so a wrapper of its attention function
+  (module global in `comfy.ldm.qwen_image.model`) takes a full key mask from `transformer_options`.
+- **Text with images is encoded one caption at a time:** ComfyUI's Qwen2.5-VL computes the image's position ids for
+  one prompt (no batch index). Captions without references are batched (end padding, masked; the LLM is causal).
+- **Positions as ComfyUI:** text positions start after half the image's longest side; image grids centered with
+  ComfyUI's rounding (Diffusers' differed by one for odd patch counts). Inputs and RoPE frequencies cast to the model
+  dtype first, as ComfyUI does.
+- **Bug fixed (`models/base.py`): our 5D crop patch of ComfyUI's VAE cropped the frame axis.**
+  `_vae_encode_crop_pixels` narrowed dims 1 and 2, which for [B, F, H, W, C] are frames and height. Only images
+  that aren't multiples of the VAE's factor need cropping, which dataset sizes never are; `edit` references are the
+  first. Now it narrows height and width.
+- **Pipeline parallelism:** the last block passes on only what the final layer uses; its text output is unused, so
+  LoRA leaves out `attn.to_add_out` and `txt_mlp` of the last block (full fine-tuning: no gradients there).
+- Throwaway check, tiny random models: our layers vs ComfyUI's forward on each item alone, text-to-image with padded
+  text, Edit with references of different sizes and items without, 2511 with 1 and 2 references: within one bfloat16
+  step (0.06 on outputs ~8). ComfyUI with the plain `index` method on the 2511 cases: 0.3 to 0.57 off.
+- **`deepspeed train.py`** on tiny random models, a directory with control images of three aspect ratios and one
+  without, sharing buckets (throwaway harness): `edit` LoRA on 1 GPU and on 4 pipeline stages (same loss), `edit_plus`
+  2511 full fine-tuning on 2 stages x 2 data parallel (the saved model has the 2511 marker).
+- The legacy dataset path (`legacy_dataset = true`, test-only) still works for text-to-image, not for edit datasets.
+- Not tested: real weight files; the vision-language model's image tokens against Diffusers.
 
 ## Phase 3: remove the legacy path
 

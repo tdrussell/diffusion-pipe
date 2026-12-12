@@ -38,6 +38,24 @@ def test_validate_spec(tmp_path):
     bad = make_spec(str(tmp_path / 'l'), tes=('basic', 'basic'))
     with pytest.raises(SpecError, match='duplicate'):
         validate_spec(bad)
+    bad = make_spec(str(tmp_path / 'l'), ref_sizing=RefSizing('match_target', round=8))
+    with pytest.raises(SpecError, match='round'):
+        validate_spec(bad)
+    bad = make_spec(str(tmp_path / 'l'), tes=('ref',))
+    bad.text_encoders[0].ref_sizing = RefSizing('own_ar', 64 * 64, round=0)
+    with pytest.raises(SpecError, match='round'):
+        validate_spec(bad)
+
+
+def test_ref_sizing_round():
+    from dataset_v2.media import ref_target_size
+    # Own aspect ratio at the area, each side rounded to the spec's multiples, or to round if set.
+    assert ref_target_size(300, 200, RefSizing('own_ar', 1024 * 1024), None, 16, 16) == (1248, 832)
+    assert ref_target_size(300, 200, RefSizing('own_ar', 1024 * 1024, round=1), None, 16, 16) == (1254, 836)
+    assert ref_target_size(300, 200, RefSizing('own_ar', 1024 * 1024, round=8), None, 16, 16) == (1256, 840)
+    # The key (part of cache keys) is unchanged without round.
+    assert RefSizing('own_ar', 64).key() == ('own_ar', 64)
+    assert RefSizing('own_ar', 64, round=8).key() == ('own_ar', 64, 8)
 
 
 class MaskVAE(FakeVAE):

@@ -31,10 +31,14 @@ blocks_to_swap = 8
 
 [model]
 type = 'qwen_image'
-# Change this path
-diffusers_path = '/path/to/diffusers/Qwen-Image'
+# Change these paths (the ComfyUI files)
+diffusion_model = '/path/to/qwen_image_bf16.safetensors'
+vae = '/path/to/qwen_image_vae.safetensors'
+text_encoders = [
+    {path = '/path/to/qwen_2.5_vl_7b.safetensors', type = 'qwen_image'}
+]
 dtype = 'bfloat16'
-transformer_dtype = 'float8'
+diffusion_model_dtype = 'float8'
 timestep_sample_method = 'logit_normal'
 
 [adapter]

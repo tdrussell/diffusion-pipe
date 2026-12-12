@@ -1,427 +1,220 @@
-import json
-from pathlib import Path
-from typing import Union, Tuple, Optional
-import math
+from utils.submodules import add_submodule_path
+add_submodule_path('ComfyUI')
 
 import torch
 from torch import nn
 import torch.nn.functional as F
-import diffusers
-from diffusers.models.attention_dispatch import dispatch_attention_fn
-from diffusers.models.attention_processor import Attention
-import safetensors
-from accelerate import init_empty_weights
-from accelerate.utils import set_module_tensor_to_device
-import transformers
-from PIL import Image, ImageOps
 
-from models.base import BasePipeline, PreprocessMediaFile, make_contiguous
-from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, iterate_safetensors
+from dataset_v2.spec import RefSizing
+from models.base import ComfyPipeline, PreprocessMediaFile, make_contiguous, randomize_parameters
+from models.hunyuan_video import repad_text
+from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift
 from utils.offloading import ModelOffloader
+import comfy.latent_formats
+import comfy.ldm.qwen_image.model
+import comfy.supported_models
+import comfy.text_encoders.qwen_image
 
 
-KEEP_IN_HIGH_PRECISION = ['time_text_embed', 'img_in', 'txt_in', 'norm_out', 'proj_out']
+REMOVED_CONFIG_KEYS = {
+    'diffusers_path': "diffusion_model, vae and text_encoders (ComfyUI files)",
+    'transformer_path': 'diffusion_model (a ComfyUI file)',
+    'vae_path': 'vae (the ComfyUI file)',
+    'text_encoder_path': "text_encoders = [{path = '<qwen_2.5_vl_7b file>', type = 'qwen_image'}]",
+    'transformer_dtype': 'diffusion_model_dtype',
+}
+
+# How reference images (edit training) are encoded, as ComfyUI's nodes (comfy_extras/nodes_qwen.py) do:
+# 'edit': TextEncodeQwenImageEdit (Qwen-Image-Edit), one reference at about 1024x1024 pixels, its own aspect ratio, for
+#   both the vision-language model and the reference latent (whose VAE crops it to multiples of 8);
+# 'edit_plus': TextEncodeQwenImageEditPlus (Qwen-Image-Edit-2509 and 2511), references at about 384x384 for the
+#   vision-language model and 1024x1024 (multiples of 8) for the latents, "Picture N:" before the caption.
+EDIT_MODES = {
+    'edit': {'latent': RefSizing('own_ar', 1024 * 1024, round=1), 'vlm': RefSizing('own_ar', 1024 * 1024, round=1)},
+    'edit_plus': {'latent': RefSizing('own_ar', 1024 * 1024, round=8), 'vlm': RefSizing('own_ar', 384 * 384, round=1)},
+}
+EDIT_PLUS_TEMPLATE = (
+    "<|im_start|>system\nDescribe the key features of the input image (color, shape, size, texture, objects, "
+    "background), then explain how the user's text instruction should alter or modify the image. Generate a new image "
+    "that meets the user's requirements while maintaining consistency with the original input where "
+    "appropriate.<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n"
+)
+
+# ComfyUI's Qwen-Image attention masks only text (encoder_hidden_states_mask). Training masks more: text padding and
+# reference padding (items of a micro-batch with fewer or smaller references), so a key mask over the whole sequence
+# goes in transformer_options under this key.
+KEY_MASK = 'diffusion_pipe_key_mask'
+_comfy_attention_masked = comfy.ldm.qwen_image.model.optimized_attention_masked
 
 
-def apply_rotary_emb_qwen(
-    x: torch.Tensor,
-    freqs_cis: Union[torch.Tensor, Tuple[torch.Tensor]],
-    use_real: bool = True,
-    use_real_unbind_dim: int = -1,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """
-    Apply rotary embeddings to input tensors using the given frequency tensor. This function applies rotary embeddings
-    to the given query or key 'x' tensors using the provided frequency tensor 'freqs_cis'. The input tensors are
-    reshaped as complex numbers, and the frequency tensor is reshaped for broadcasting compatibility. The resulting
-    tensors contain rotary embeddings and are returned as real tensors.
-
-    Args:
-        x (`torch.Tensor`):
-            Query or key tensor to apply rotary embeddings. [B, S, H, D] xk (torch.Tensor): Key tensor to apply
-        freqs_cis (`Tuple[torch.Tensor]`): Precomputed frequency tensor for complex exponentials. ([S, D], [S, D],)
-
-    Returns:
-        Tuple[torch.Tensor, torch.Tensor]: Tuple of modified query tensor and key tensor with rotary embeddings.
-    """
-    if use_real:
-        cos, sin = freqs_cis  # [S, D]
-        cos = cos[None, None]
-        sin = sin[None, None]
-        cos, sin = cos.to(x.device), sin.to(x.device)
-
-        if use_real_unbind_dim == -1:
-            # Used for flux, cogvideox, hunyuan-dit
-            x_real, x_imag = x.reshape(*x.shape[:-1], -1, 2).unbind(-1)  # [B, S, H, D//2]
-            x_rotated = torch.stack([-x_imag, x_real], dim=-1).flatten(3)
-        elif use_real_unbind_dim == -2:
-            # Used for Stable Audio, OmniGen, CogView4 and Cosmos
-            x_real, x_imag = x.reshape(*x.shape[:-1], 2, -1).unbind(-2)  # [B, S, H, D//2]
-            x_rotated = torch.cat([-x_imag, x_real], dim=-1)
-        else:
-            raise ValueError(f"`use_real_unbind_dim={use_real_unbind_dim}` but should be -1 or -2.")
-
-        out = (x.float() * cos + x_rotated.float() * sin).to(x.dtype)
-
-        return out
-    else:
-        x_rotated = torch.view_as_complex(x.float().reshape(*x.shape[:-1], -1, 2))
-        freqs_cis = freqs_cis.unsqueeze(1)
-        x_out = torch.view_as_real(x_rotated * freqs_cis).flatten(3)
-
-        return x_out.type_as(x)
+def _attention_masked(q, k, v, heads, mask=None, *args, transformer_options={}, **kwargs):
+    key_mask = transformer_options.get(KEY_MASK)
+    if key_mask is not None:
+        assert mask is None
+        mask = key_mask
+    return _comfy_attention_masked(q, k, v, heads, mask, *args, transformer_options=transformer_options, **kwargs)
 
 
-# I copied this because it doesn't handle encoder_hidden_states_mask, which causes high loss values when there is a lot
-# of padding. When (or if) they fix it upstream, I don't want the changes to break my workaround, which is to just set
-# attention_mask.
-class QwenDoubleStreamAttnProcessor2_0:
-    """
-    Attention processor for Qwen double-stream architecture, matching DoubleStreamLayerMegatron logic. This processor
-    implements joint attention computation where text and image streams are processed together.
-    """
-
-    _attention_backend = None
-
-    def __init__(self):
-        if not hasattr(F, "scaled_dot_product_attention"):
-            raise ImportError(
-                "QwenDoubleStreamAttnProcessor2_0 requires PyTorch 2.0, to use it, please upgrade PyTorch to 2.0."
-            )
-
-    def __call__(
-        self,
-        attn: Attention,
-        hidden_states: torch.FloatTensor,  # Image stream
-        encoder_hidden_states: torch.FloatTensor = None,  # Text stream
-        encoder_hidden_states_mask: torch.FloatTensor = None,
-        attention_mask: Optional[torch.FloatTensor] = None,
-        image_rotary_emb: Optional[torch.Tensor] = None,
-    ) -> torch.FloatTensor:
-        if encoder_hidden_states is None:
-            raise ValueError("QwenDoubleStreamAttnProcessor2_0 requires encoder_hidden_states (text stream)")
-
-        seq_txt = encoder_hidden_states.shape[1]
-
-        # Compute QKV for image stream (sample projections)
-        img_query = attn.to_q(hidden_states)
-        img_key = attn.to_k(hidden_states)
-        img_value = attn.to_v(hidden_states)
-
-        # Compute QKV for text stream (context projections)
-        txt_query = attn.add_q_proj(encoder_hidden_states)
-        txt_key = attn.add_k_proj(encoder_hidden_states)
-        txt_value = attn.add_v_proj(encoder_hidden_states)
-
-        # Reshape for multi-head attention
-        img_query = img_query.unflatten(-1, (attn.heads, -1))
-        img_key = img_key.unflatten(-1, (attn.heads, -1))
-        img_value = img_value.unflatten(-1, (attn.heads, -1))
-
-        txt_query = txt_query.unflatten(-1, (attn.heads, -1))
-        txt_key = txt_key.unflatten(-1, (attn.heads, -1))
-        txt_value = txt_value.unflatten(-1, (attn.heads, -1))
-
-        # Apply QK normalization
-        if attn.norm_q is not None:
-            img_query = attn.norm_q(img_query)
-        if attn.norm_k is not None:
-            img_key = attn.norm_k(img_key)
-        if attn.norm_added_q is not None:
-            txt_query = attn.norm_added_q(txt_query)
-        if attn.norm_added_k is not None:
-            txt_key = attn.norm_added_k(txt_key)
-
-        # Apply RoPE
-        if image_rotary_emb is not None:
-            img_freqs, txt_freqs = image_rotary_emb
-            img_query = apply_rotary_emb_qwen(img_query, img_freqs, use_real=False)
-            img_key = apply_rotary_emb_qwen(img_key, img_freqs, use_real=False)
-            txt_query = apply_rotary_emb_qwen(txt_query, txt_freqs, use_real=False)
-            txt_key = apply_rotary_emb_qwen(txt_key, txt_freqs, use_real=False)
-
-        # Concatenate for joint attention
-        # Order: [text, image]
-        joint_query = torch.cat([txt_query, img_query], dim=1)
-        joint_key = torch.cat([txt_key, img_key], dim=1)
-        joint_value = torch.cat([txt_value, img_value], dim=1)
-
-        # Compute joint attention
-        joint_hidden_states = dispatch_attention_fn(
-            joint_query,
-            joint_key,
-            joint_value,
-            attn_mask=attention_mask,
-            dropout_p=0.0,
-            is_causal=False,
-            backend=self._attention_backend,
-        )
-
-        # Reshape back
-        joint_hidden_states = joint_hidden_states.flatten(2, 3)
-        joint_hidden_states = joint_hidden_states.to(joint_query.dtype)
-
-        # Split attention outputs back
-        txt_attn_output = joint_hidden_states[:, :seq_txt, :]  # Text part
-        img_attn_output = joint_hidden_states[:, seq_txt:, :]  # Image part
-
-        # Apply output projections
-        img_attn_output = attn.to_out[0](img_attn_output)
-        if len(attn.to_out) > 1:
-            img_attn_output = attn.to_out[1](img_attn_output)  # dropout
-
-        txt_attn_output = attn.to_add_out(txt_attn_output)
-
-        return img_attn_output, txt_attn_output
+comfy.ldm.qwen_image.model.optimized_attention_masked = _attention_masked
 
 
-class QwenImagePipeline(BasePipeline):
+def u8_to_comfy_image(ref):
+    """uint8 [3, 1, h, w] (dataset_v2 references) -> ComfyUI IMAGE: float [1, h, w, 3] in [0, 1]."""
+    return ref.squeeze(1).permute(1, 2, 0).unsqueeze(0).float() / 255
+
+
+class QwenImagePipeline(ComfyPipeline):
     name = 'qwen_image'
+    spatial_compression = 8
+    channels = 16
     checkpointable_layers = ['TransformerLayer']
     adapter_target_modules = ['QwenImageTransformerBlock']
-
-    prompt_template_encode = "<|im_start|>system\nDescribe the image by detailing the color, shape, size, texture, quantity, text, spatial relationships of the objects and background:<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n"
-    prompt_template_encode_start_idx = 34
-    prompt_template_encode_edit = "<|im_start|>system\nDescribe the key features of the input image (color, shape, size, texture, objects, background), then explain how the user's text instruction should alter or modify the image. Generate a new image that meets the user's requirements while maintaining consistency with the original input where appropriate.<|im_end|>\n<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>{}<|im_end|>\n<|im_start|>assistant\n"
-    prompt_template_encode_start_idx_edit = 64
-
-    # Size of image fed to the VLM for Qwen-Image-Edit
-    vlm_image_size = 1024
+    keep_in_high_precision = ['time_text_embed', 'img_in', 'txt_norm', 'txt_in', 'norm_out', 'proj_out']
 
     def __init__(self, config):
-        self.config = config
-        self.model_config = self.config['model']
+        for key, replacement in REMOVED_CONFIG_KEYS.items():
+            if key in config['model']:
+                raise ValueError(
+                    f'Qwen-Image: the {key} config key was removed. Qwen-Image now loads the ComfyUI model files; '
+                    f'use {replacement}. See docs/supported_models.md.'
+                )
+        super().__init__(config)
+        self.edit_mode = self.model_config.get('edit_mode')
+        if self.edit_mode is not None and self.edit_mode not in EDIT_MODES:
+            raise ValueError(f'Qwen-Image: edit_mode must be one of {list(EDIT_MODES)}, got {self.edit_mode!r}')
+        self.latent_format = comfy.latent_formats.Wan21()
         self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
-        dtype = self.model_config['dtype']
 
-        self.preprocess_media_file_fn = PreprocessMediaFile(self.config, support_video=True, framerate=1)
-
-        tokenizer = transformers.Qwen2Tokenizer.from_pretrained('configs/qwen_image/tokenizer', local_files_only=True)
-        processor = transformers.Qwen2VLProcessor.from_pretrained('configs/qwen_image/processor', local_files_only=True)
-
-        if 'text_encoder_path' in self.model_config:
-            text_encoder_path = self.model_config['text_encoder_path']
-        else:
-            text_encoder_path = Path(self.model_config['diffusers_path']) / 'text_encoder'
-        text_encoder_config = transformers.Qwen2_5_VLConfig.from_pretrained('configs/qwen_image/text_encoder', local_files_only=True)
-        with init_empty_weights():
-            text_encoder = transformers.Qwen2_5_VLForConditionalGeneration(text_encoder_config)
-        for key, tensor in iterate_safetensors(text_encoder_path):
-            # The keys in the state_dict don't match the structure in the model. Annoying. Need to convert.
-            key = key.replace('model.', 'language_model.')
-            key = 'model.' + key
-            if 'lm_head' in key:
-                key = 'lm_head.weight'
-            set_module_tensor_to_device(text_encoder, key, device='cpu', dtype=dtype, value=tensor)
-
-        # TODO: make this work with ComfyUI VAE weights, which have completely different key names.
-        if 'vae_path' in self.model_config:
-            vae_path = self.model_config['vae_path']
-        else:
-            vae_path = Path(self.model_config['diffusers_path']) / 'vae'
-        with open('configs/qwen_image/vae/config.json') as f:
-            vae_config = json.load(f)
-        with init_empty_weights():
-            vae = diffusers.AutoencoderKLQwenImage.from_config(vae_config)
-        for key, tensor in iterate_safetensors(vae_path):
-            set_module_tensor_to_device(vae, key, device='cpu', dtype=dtype, value=tensor)
-
-        self.diffusers_pipeline = diffusers.QwenImagePipeline(
-            scheduler=None,
-            vae=vae,
-            text_encoder=text_encoder,
-            tokenizer=tokenizer,
-            transformer=None,
-        )
-
-        self.diffusers_pipeline.processor = processor
-
-        latents_mean = (
-            torch.tensor(self.vae.config.latents_mean)
-            .view(1, self.vae.config.z_dim, 1, 1, 1)
-            .to(dtype)
-        )
-        latents_std = torch.tensor(self.vae.config.latents_std).view(1, self.vae.config.z_dim, 1, 1, 1).to(dtype)
-        self.vae.register_buffer('latents_mean_tensor', latents_mean)
-        self.vae.register_buffer('latents_std_tensor', latents_std)
-
-    def load_diffusion_model(self):
-        dtype = self.model_config['dtype']
-        transformer_dtype = self.model_config.get('transformer_dtype', dtype)
-
-        if 'transformer_path' in self.model_config:
-            transformer_path = self.model_config['transformer_path']
-        else:
-            transformer_path = Path(self.model_config['diffusers_path']) / 'transformer'
-        with open('configs/qwen_image/transformer/config.json') as f:
-            json_config = json.load(f)
-
-        with init_empty_weights():
-            transformer = diffusers.QwenImageTransformer2DModel.from_config(json_config)
-
-        for key, tensor in iterate_safetensors(transformer_path):
-            dtype_to_use = dtype if any(keyword in key for keyword in KEEP_IN_HIGH_PRECISION) or tensor.ndim == 1 else transformer_dtype
-            set_module_tensor_to_device(transformer, key, device='cpu', dtype=dtype_to_use, value=tensor)
-
-        attn_processor = QwenDoubleStreamAttnProcessor2_0()
-        for block in transformer.transformer_blocks:
-            block.attn.set_processor(attn_processor)
-
-        self.diffusers_pipeline.transformer = transformer
-
-        self.transformer.train()
-        for name, p in self.transformer.named_parameters():
-            p.original_name = name
-
-    def __getattr__(self, name):
-        return getattr(self.diffusers_pipeline, name)
-
-    def get_vae(self):
-        return self.vae
-
-    def get_text_encoders(self):
-        return [self.text_encoder]
-
-    def save_adapter(self, save_dir, peft_state_dict):
-        self.peft_config.save_pretrained(save_dir)
-        # ComfyUI format.
-        peft_state_dict = {'diffusion_model.'+k: v for k, v in peft_state_dict.items()}
-        safetensors.torch.save_file(peft_state_dict, save_dir / 'adapter_model.safetensors', metadata={'format': 'pt'})
-
-    def save_model(self, save_dir, state_dict):
-        safetensors.torch.save_file(state_dict, save_dir / 'model.safetensors', metadata={'format': 'pt'})
+    def get_target_modules(self, target_model):
+        # The last block's text output is unused (no block after it), so the linear layers that only compute it would
+        # never train.
+        last = f'transformer_blocks.{len(target_model.transformer_blocks) - 1}.'
+        return [name for name in super().get_target_modules(target_model)
+                if not (name.startswith(last) and ('.attn.to_add_out' in name or '.txt_mlp.' in name))]
 
     def get_preprocess_media_file_fn(self):
-        return self.preprocess_media_file_fn
+        # Legacy dataset code. A video VAE: latents are 5D, with 1 frame.
+        return PreprocessMediaFile(self.config, support_video=True, framerate=1)
 
-    def get_call_vae_fn(self, vae):
-        def fn(*args):
-            image = args[0]
-            image = image.to(vae.device, vae.dtype)
-            image = image*2 - 1
-            latents = vae.encode(image).latent_dist.mode()
-            latents = (latents - vae.latents_mean_tensor) / vae.latents_std_tensor
-            result = {'latents': latents}
-            if len(args) == 2:
-                control_image = args[1]
-                control_image = control_image.to(vae.device, vae.dtype)
-                control_image = control_image*2 - 1
-                control_latents = vae.encode(control_image).latent_dist.mode()
-                control_latents = (control_latents - vae.latents_mean_tensor) / vae.latents_std_tensor
-                result['control_latents'] = control_latents
-            return result
-        return fn
+    # ---------------------------------------------------------------- caching
 
-    def load_image_for_vlm(self, path):
-        pil_img = Image.open(path)
-        height, width = pil_img.height, pil_img.width
+    def get_dataset_spec(self):
+        spec = self.default_dataset_spec()
+        if self.edit_mode is not None:
+            # References are sized as ComfyUI's edit node of edit_mode sizes them, independent of the target.
+            spec.ref_sizing = EDIT_MODES[self.edit_mode]['latent']
+            spec.text_encoders[0].uses_refs = True
+            spec.text_encoders[0].ref_sizing = EDIT_MODES[self.edit_mode]['vlm']
+        return spec
 
-        if pil_img.mode not in ['RGB', 'RGBA'] and 'transparency' in pil_img.info:
-            pil_img = pil_img.convert('RGBA')
+    def cache_fingerprint_options(self, component):
+        return {**super().cache_fingerprint_options(component), 'edit_mode': self.edit_mode}
 
-        # add white background for transparent images
-        if pil_img.mode == 'RGBA':
-            canvas = Image.new('RGBA', pil_img.size, (255, 255, 255))
-            canvas.alpha_composite(pil_img)
-            pil_img = canvas.convert('RGB')
-        else:
-            pil_img = pil_img.convert('RGB')
+    def num_text_encoders(self):
+        return 1
 
-        scale_factor = self.vlm_image_size / math.sqrt(height*width)
-        return ImageOps.scale(pil_img, scale_factor)
-
-    def _get_qwen_prompt_embeds(
-        self,
-        prompt,
-        control_files,
-        device=None,
-        dtype=None,
-    ):
-        device = device or self._execution_device
-        dtype = dtype or self.text_encoder.dtype
-
-        prompt = [prompt] if isinstance(prompt, str) else prompt
-
-        if control_files is None:
-            template = self.prompt_template_encode
-            drop_idx = self.prompt_template_encode_start_idx
-            txt = [template.format(e) for e in prompt]
-            txt_tokens = self.tokenizer(
-                txt, max_length=self.tokenizer_max_length + drop_idx, padding=True, truncation=True, return_tensors="pt"
-            ).to(device)
-            attention_mask = txt_tokens.attention_mask
-            outputs = self.text_encoder(
-                input_ids=txt_tokens.input_ids,
-                attention_mask=attention_mask,
-                output_hidden_states=True,
+    def _check_refs(self, refs):
+        if not any(refs):
+            return
+        if self.edit_mode is None:
+            raise ValueError(
+                "Qwen-Image: the dataset has reference images (control_path or refs), so set edit_mode in the [model] "
+                "config: 'edit' for Qwen-Image-Edit, 'edit_plus' for Qwen-Image-Edit-2509 and 2511."
             )
+        if self.edit_mode == 'edit' and max(len(item_refs) for item_refs in refs) > 1:
+            raise ValueError("Qwen-Image: edit_mode 'edit' (Qwen-Image-Edit) takes one reference image per item; "
+                             "'edit_plus' (2509, 2511) takes several.")
+
+    def _spec_encode_latents(self, batch):
+        # References are encoded like the target, into a list per item ([] without references). Caching batches items
+        # whose references have the same count and sizes.
+        self._check_refs(batch.refs)
+        out = super()._spec_encode_latents(batch)
+        ref_latents = [[] for _ in batch.refs]
+        for j in range(len(batch.refs[0])):
+            refs = torch.stack([item_refs[j] for item_refs in batch.refs]).float() / 255
+            for item_ref_latents, ref_latent in zip(ref_latents, self.get_call_vae_fn(self.get_vae())(refs)['latents']):
+                item_ref_latents.append(ref_latent)
+        out['ref_latents'] = ref_latents
+        return out
+
+    def _spec_encode_text(self, i, batch):
+        text_encoder = self.get_text_encoders()[0]
+        if batch.refs is None or not any(batch.refs):
+            return self.get_call_text_encoder_fn(text_encoder)(batch.captions, batch.is_video)
+        # ComfyUI's Qwen2.5-VL places an image's tokens for one prompt at a time: encode the captions one by one.
+        self._check_refs(batch.refs)
+        embeds = [self._encode_with_images(text_encoder, caption, refs) for caption, refs in zip(batch.captions, batch.refs)]
+        max_length = max(len(e) for e in embeds)
+        attention_mask = torch.zeros((len(embeds), max_length), dtype=torch.int64)
+        for k, e in enumerate(embeds):
+            attention_mask[k, :len(e)] = 1
+        text_embeds = torch.stack([F.pad(e, (0, 0, 0, max_length - len(e))) for e in embeds])
+        return {'text_embeds_0': text_embeds.to(self.dtype), 'attention_mask_0': attention_mask}
+
+    @torch.inference_mode()
+    def _encode_with_images(self, text_encoder, caption, refs):
+        """One caption's embeddings [L, D], as the edit_mode node encodes it with its reference images (as the plain
+        text encode node without)."""
+        images = [u8_to_comfy_image(ref) for ref in refs]
+        if not images:
+            tokens = text_encoder.tokenize(caption)
+        elif self.edit_mode == 'edit':
+            tokens = text_encoder.tokenize(caption, images=images)
         else:
-            template = self.prompt_template_encode_edit
-            drop_idx = self.prompt_template_encode_start_idx_edit
-            txt = [template.format(e) for e in prompt]
-            images = [
-                self.load_image_for_vlm(file)
-                for file in control_files
-            ]
-            model_inputs = self.processor(
-                text=txt,
-                images=images,
-                padding=True,
-                return_tensors="pt",
-            ).to(device)
-            attention_mask = model_inputs.attention_mask
-            outputs = self.text_encoder(
-                input_ids=model_inputs.input_ids,
-                attention_mask=attention_mask,
-                pixel_values=model_inputs.pixel_values,
-                image_grid_thw=model_inputs.image_grid_thw,
-                output_hidden_states=True,
-            )
+            pictures = ''.join(f'Picture {k + 1}: <|vision_start|><|image_pad|><|vision_end|>' for k in range(len(images)))
+            tokens = text_encoder.tokenize(pictures + caption, images=images, llama_template=EDIT_PLUS_TEMPLATE)
+        return text_encoder.encode_from_tokens_scheduled(tokens)[0][0][0]
 
-        hidden_states = outputs.hidden_states[-1]
-        split_hidden_states = self._extract_masked_hidden(hidden_states, attention_mask)
-        split_hidden_states = [e[drop_idx:] for e in split_hidden_states]
+    # ---------------------------------------------------------------- training
 
-        return split_hidden_states
+    def to_layers(self):
+        diffusion_model = self.diffusion_model
+        layers = [InitialLayer(diffusion_model)]
+        num_blocks = len(diffusion_model.transformer_blocks)
+        for i, block in enumerate(diffusion_model.transformer_blocks):
+            layers.append(TransformerLayer(block, i, self.offloader, is_last=(i == num_blocks - 1)))
+        layers.append(FinalLayer(diffusion_model))
+        return layers
 
-    def get_call_text_encoder_fn(self, text_encoder):
-        def fn(caption, is_video, control_file: list[str] | None):
-            # args are lists
-            assert not any(is_video)
-            prompt_embeds = self._get_qwen_prompt_embeds(caption, control_file, device=text_encoder.device)
-            return {'prompt_embeds': prompt_embeds}
-        return fn
+    def _pack_refs(self, ref_latents, bs):
+        """Reference latents (a list per item) as ComfyUI's QwenImage model sequences them after the image: patchified,
+        reference j at position index j + 1 (its "index" methods), each on its own grid centered at 0. Items with fewer
+        or smaller references are padded at the end. Returns tokens [B, R, C*4], position ids [B, R, 3], and which tokens
+        are references [B, R]."""
+        method = self.diffusion_model.default_ref_method
+        if method not in ('index', 'index_timestep_zero'):
+            raise NotImplementedError(f'Qwen-Image: reference method {method!r}')
+        tokens, ids = [], []
+        for item_refs in (ref_latents if ref_latents is not None else [[]] * bs):
+            item_tokens, item_ids = [], []
+            for j, ref in enumerate(item_refs):
+                t, i, _ = self.diffusion_model.process_img(ref.unsqueeze(0).float(), index=j + 1)
+                item_tokens.append(t[0])
+                item_ids.append(i[0])
+            tokens.append(torch.cat(item_tokens) if item_tokens else torch.zeros((0, self.channels * 4)))
+            ids.append(torch.cat(item_ids) if item_ids else torch.zeros((0, 3)))
+        length = max(len(t) for t in tokens)
+        valid = torch.zeros((bs, length), dtype=torch.bool)
+        for k, t in enumerate(tokens):
+            valid[k, :len(t)] = True
+        tokens = torch.stack([F.pad(t, (0, 0, 0, length - len(t))) for t in tokens])
+        ids = torch.stack([F.pad(i, (0, 0, 0, length - len(i))) for i in ids])
+        return tokens, ids, valid
 
     def prepare_inputs(self, inputs, timestep_quantile=None):
+        self.check_same_size_latents(inputs)
         latents = inputs['latents'].float()
-        prompt_embeds = inputs['prompt_embeds']
         mask = inputs['mask']
+        txt, txt_mask = repad_text(inputs['text_embeds_0'], inputs['attention_mask_0'])
+
+        bs, c, num_frames, h, w = latents.shape
         device = latents.device
 
-        # prompt embeds are variable length
-        attn_mask_list = [torch.ones(e.size(0), dtype=torch.bool, device=device) for e in prompt_embeds]
-        max_seq_len = max([e.size(0) for e in prompt_embeds])
-        prompt_embeds = torch.stack(
-            [torch.cat([u, u.new_zeros(max_seq_len - u.size(0), u.size(1))]) for u in prompt_embeds]
-        )
-        prompt_embeds_mask = torch.stack(
-            [torch.cat([u, u.new_zeros(max_seq_len - u.size(0))]) for u in attn_mask_list]
-        )
-
-        max_text_len = prompt_embeds_mask.sum(dim=1).max().item()
-        prompt_embeds = prompt_embeds[:, :max_text_len, :]
-        prompt_embeds_mask = prompt_embeds_mask[:, :max_text_len]
-
-        bs, channels, num_frames, h, w = latents.shape
-
-        num_channels_latents = self.transformer.config.in_channels // 4
-        assert num_channels_latents == channels
-        latents = self._pack_latents(latents, bs, num_channels_latents, h, w)
-
         if mask is not None:
-            mask = mask.unsqueeze(1).expand((-1, num_channels_latents, -1, -1))  # make mask (bs, c, img_h, img_w)
+            mask = mask.unsqueeze(1)  # make mask (bs, 1, img_h, img_w)
             mask = F.interpolate(mask, size=(h, w), mode='nearest-exact')  # resize to latent spatial dimension
-            mask = mask.unsqueeze(2)  # add frame dimension
-            mask = self._pack_latents(mask, bs, num_channels_latents, h, w)
+            mask = mask.unsqueeze(2)  # make mask same number of dims as target
 
         timestep_sample_method = self.model_config.get('timestep_sample_method', 'logit_normal')
 
@@ -448,49 +241,34 @@ class QwenImagePipeline(BasePipeline):
             mu = get_lin_function(y1=0.5, y2=1.15)((h // 2) * (w // 2))
             t = time_shift(mu, 1.0, t)
 
-        x_1 = latents
-        x_0 = torch.randn_like(x_1)
-        t_expanded = t.view(-1, 1, 1)
-        x_t = (1 - t_expanded) * x_1 + t_expanded * x_0
-        target = x_0 - x_1
+        noise = torch.randn_like(latents)
+        t_expanded = t.view(-1, 1, 1, 1, 1)
+        noisy_latents = (1 - t_expanded) * latents + t_expanded * noise
+        target = noise - latents
 
-        img_shapes = [(1, h // 2, w // 2)]
-
-        if 'control_latents' in inputs:
-            control_latents = inputs['control_latents'].float()
-            control_latents = self._pack_latents(control_latents, bs, num_channels_latents, h, w)
-            assert control_latents.shape == latents.shape, (control_latents.shape, latents.shape)
-            img_seq_len = torch.tensor(x_t.shape[1], device=x_t.device).repeat((bs,))
-            extra = (img_seq_len,)
-            x_t = torch.cat([x_t, control_latents], dim=1)
-            img_shapes.append((1, h // 2, w // 2))
+        # Reference images (edit training). Items can have different numbers and sizes of references (dataset
+        # directories with and without control_path share buckets; references keep their own aspect ratio); padding
+        # is masked as attention keys. key_mask covers text, image and reference tokens; empty when nothing is masked,
+        # so attention runs without a mask.
+        n_img = ((h + 1) // 2) * ((w + 1) // 2)
+        ref_tokens, ref_ids, ref_valid = self._pack_refs(inputs.get('ref_latents'), bs)
+        if not txt_mask.all() or not ref_valid.all():
+            key_mask = torch.cat([txt_mask.bool(), torch.ones((bs, n_img), dtype=torch.bool), ref_valid], dim=1)
         else:
-            extra = tuple()
+            key_mask = torch.ones((bs, 0), dtype=torch.bool)
 
-        img_shapes = torch.tensor([img_shapes], dtype=torch.int32, device=device).repeat((bs, 1, 1))
-        txt_seq_lens = torch.tensor([max_text_len], dtype=torch.int32, device=device).repeat((bs,))
-        img_attention_mask = torch.ones((bs, x_t.shape[1]), dtype=torch.bool, device=device)
-        attention_mask = torch.cat([prompt_embeds_mask, img_attention_mask], dim=1)
-        # Make broadcastable with attention weights, which are [bs, num_heads, query_len, key_value_len]
-        attention_mask = attention_mask.view(bs, 1, 1, -1)
-        assert attention_mask.dtype == torch.bool
+        return (noisy_latents, t, txt, ref_tokens, ref_ids, key_mask), (target, mask)
 
-        return (
-            (x_t, prompt_embeds, attention_mask, t, img_shapes, txt_seq_lens) + extra,
-            (target, mask),
-        )
-
-    def to_layers(self):
-        transformer = self.transformer
-        layers = [InitialLayer(transformer)]
-        for i, block in enumerate(transformer.transformer_blocks):
-            layers.append(TransformerLayer(block, i, self.offloader))
-        layers.append(FinalLayer(transformer))
-        return layers
+    def save_model(self, save_dir, sd):
+        # Qwen-Image-Edit-2511's file has an empty buffer by which ComfyUI detects its reference method; only
+        # parameters are saved, so add it back.
+        if self.diffusion_model.default_ref_method == 'index_timestep_zero':
+            sd = {**sd, '__index_timestep_zero__': torch.tensor([])}
+        super().save_model(save_dir, sd)
 
     def enable_block_swap(self, blocks_to_swap):
-        transformer = self.transformer
-        blocks = transformer.transformer_blocks
+        diffusion_model = self.diffusion_model
+        blocks = diffusion_model.transformer_blocks
         num_blocks = len(blocks)
         assert (
             blocks_to_swap <= num_blocks - 2
@@ -498,9 +276,9 @@ class QwenImagePipeline(BasePipeline):
         self.offloader = ModelOffloader(
             'TransformerBlock', blocks, num_blocks, blocks_to_swap, True, torch.device('cuda'), self.config['reentrant_activation_checkpointing']
         )
-        transformer.transformer_blocks = None
-        transformer.to('cuda')
-        transformer.transformer_blocks = blocks
+        diffusion_model.transformer_blocks = None
+        diffusion_model.to('cuda')
+        diffusion_model.transformer_blocks = blocks
         self.prepare_block_swap_training()
         print(f'Block swap enabled. Swapping {blocks_to_swap} blocks out of {num_blocks} blocks.')
 
@@ -515,6 +293,41 @@ class QwenImagePipeline(BasePipeline):
         self.offloader.set_forward_only(True)
         self.offloader.prepare_block_devices_before_forward()
 
+    # ---------------------------------------------------------------- random components for tests
+    # (see ComfyPipeline._init_random_diffusion_model)
+
+    def init_random_diffusion_model(self, **unet_config_overrides):
+        """unet_config_overrides are comfy.ldm.qwen_image.model.QwenImageTransformer2DModel arguments, e.g.
+        num_layers, num_attention_heads, attention_head_dim (= sum(axes_dims_rope)), joint_attention_dim (= the text
+        encoder's hidden size), default_ref_method ('index_timestep_zero' for 2511). The defaults are the real
+        sizes."""
+        unet_config = {'image_model': 'qwen_image', 'in_channels': 64, 'out_channels': 16, 'num_layers': 60,
+                       'attention_head_dim': 128, 'num_attention_heads': 24, 'joint_attention_dim': 3584,
+                       'axes_dims_rope': (16, 56, 56), **unet_config_overrides}
+        self._init_random_diffusion_model(comfy.supported_models.QwenImage(unet_config))
+
+    def init_random_vae(self, dim=96):
+        """The Qwen-Image VAE (the Wan 2.1 VAE's layout) with width dim."""
+        import comfy.ldm.wan.vae
+        vae = comfy.ldm.wan.vae.WanVAE(dim=dim, z_dim=16, dim_mult=[1, 2, 4, 4], num_res_blocks=2, attn_scales=[],
+                                       temperal_downsample=[False, True, True], dropout=0.0)
+        randomize_parameters(vae)
+        self._init_random_vae(vae.state_dict())
+
+    def init_random_text_encoder(self, **config_overrides):
+        """Qwen2.5-VL-7B (its vision tower stays full size: ComfyUI fixes it); config_overrides change
+        comfy.text_encoders.llama.Qwen25_7BVLI_Config, e.g. hidden_size, intermediate_size, num_hidden_layers,
+        num_attention_heads, num_key_value_heads."""
+        self._init_random_text_encoder(
+            0, comfy.text_encoders.qwen_image.te(dtype_llama=torch.bfloat16),
+            comfy.text_encoders.qwen_image.QwenImageTokenizer, {'qwen25_7b_model_config': config_overrides},
+        )
+
+
+def attn_mask(key_mask):
+    # key_mask: [B, text + image + reference tokens], False for padding; empty if nothing is masked.
+    return None if key_mask.shape[1] == 0 else key_mask[:, None, None, :]
+
 
 class InitialLayer(nn.Module):
     def __init__(self, model):
@@ -523,7 +336,11 @@ class InitialLayer(nn.Module):
         self.txt_norm = model.txt_norm
         self.txt_in = model.txt_in
         self.time_text_embed = model.time_text_embed
-        self.pos_embed = model.pos_embed
+        self.pe_embedder = model.pe_embedder
+        self.model = [model]
+
+    def __getattr__(self, name):
+        return getattr(self.model[0], name)
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
@@ -531,43 +348,53 @@ class InitialLayer(nn.Module):
             if torch.is_floating_point(item):
                 item.requires_grad_(True)
 
-        hidden_states, encoder_hidden_states, attention_mask, timestep, img_shapes, txt_seq_lens, *extra = inputs
+        # As ComfyUI's QwenImageTransformer2DModel._forward. ComfyUI runs the model on inputs cast to its dtype.
+        x, timesteps, context, ref_tokens, ref_ids, key_mask = inputs
+        x = x.to(self.dtype)
+        context = context.to(self.dtype)
+
+        hidden_states, img_ids, orig_shape = self.process_img(x)
+        n_img = hidden_states.shape[1]
+        hidden_states = torch.cat([hidden_states, ref_tokens.to(hidden_states.dtype)], dim=1)
+        img_ids = torch.cat([img_ids, ref_ids], dim=1)
+
+        timestep_zero = self.default_ref_method == 'index_timestep_zero' and ref_tokens.shape[1] > 0
+        if timestep_zero:
+            # Qwen-Image-Edit-2511: reference tokens are modulated as at timestep 0.
+            timesteps = torch.cat([timesteps, timesteps * 0], dim=0)
+
+        txt_start = round(max(((x.shape[-1] + (self.patch_size // 2)) // self.patch_size) // 2,
+                              ((x.shape[-2] + (self.patch_size // 2)) // self.patch_size) // 2))
+        txt_ids = torch.arange(txt_start, txt_start + context.shape[1], device=x.device).reshape(1, -1, 1).repeat(x.shape[0], 1, 3)
 
         hidden_states = self.img_in(hidden_states)
+        encoder_hidden_states = self.txt_in(self.txt_norm(context))
+        temb = self.time_text_embed(timesteps, hidden_states)
 
-        timestep = timestep.to(hidden_states.dtype)
-        encoder_hidden_states = self.txt_norm(encoder_hidden_states)
-        encoder_hidden_states = self.txt_in(encoder_hidden_states)
+        ids = torch.cat((txt_ids, img_ids), dim=1)
+        pe = self.pe_embedder(ids).to(x.dtype).contiguous()
+        pe.requires_grad_(True)  # sent between pipeline stages; gets a gradient through RoPE
 
-        temb = self.time_text_embed(timestep, hidden_states)
-
-        img_shapes = img_shapes.tolist()
-        txt_seq_lens = txt_seq_lens.tolist()
-        vid_freqs, txt_freqs = self.pos_embed(img_shapes, txt_seq_lens, device=hidden_states.device)
-
-        return make_contiguous(hidden_states, encoder_hidden_states, attention_mask, temb, vid_freqs, txt_freqs) + tuple(extra)
-
-    def rope_params(self, index, dim, theta=10000):
-        """
-        Args:
-            index: [0, 1, 2, 3] 1D Tensor representing the position index of the token
-        """
-        assert dim % 2 == 0
-        freqs = torch.outer(index, 1.0 / torch.pow(theta, torch.arange(0, dim, 2, device=index.device).to(torch.float32).div(dim)))
-        freqs = torch.polar(torch.ones_like(freqs), freqs)
-        return freqs
+        timestep_zero_index = torch.tensor(n_img if timestep_zero else -1, device=x.device)
+        n_img = torch.tensor(n_img, device=x.device)
+        shape = torch.tensor(orig_shape[2:] + x.shape[-2:], device=x.device)   # padded (t, h, w), then h, w
+        return make_contiguous(hidden_states, encoder_hidden_states, temb, pe, key_mask, n_img, timestep_zero_index, shape)
 
 
 class TransformerLayer(nn.Module):
-    def __init__(self, block, block_idx, offloader):
+    def __init__(self, block, block_idx, offloader, is_last=False):
         super().__init__()
         self.block = block
         self.block_idx = block_idx
         self.offloader = offloader
+        # The last block passes on only what the final layer uses: with pipeline parallelism, every float tensor sent
+        # to the next stage must get a gradient back.
+        self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        hidden_states, encoder_hidden_states, attention_mask, temb, vid_freqs, txt_freqs, *extra = inputs
+        hidden_states, encoder_hidden_states, temb, pe, key_mask, n_img, timestep_zero_index, shape = inputs
+        tz = timestep_zero_index.item()
 
         self.offloader.wait_for_block(self.block_idx)
         encoder_hidden_states, hidden_states = self.block(
@@ -575,12 +402,15 @@ class TransformerLayer(nn.Module):
             encoder_hidden_states=encoder_hidden_states,
             encoder_hidden_states_mask=None,
             temb=temb,
-            image_rotary_emb=(vid_freqs, txt_freqs),
-            joint_attention_kwargs={'attention_mask': attention_mask},
+            image_rotary_emb=pe,
+            timestep_zero_index=tz if tz >= 0 else None,
+            transformer_options={KEY_MASK: attn_mask(key_mask)},
         )
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
-        return make_contiguous(hidden_states, encoder_hidden_states, attention_mask, temb, vid_freqs, txt_freqs) + tuple(extra)
+        if self.is_last:
+            return make_contiguous(hidden_states, temb, n_img, timestep_zero_index, shape)
+        return make_contiguous(hidden_states, encoder_hidden_states, temb, pe, key_mask, n_img, timestep_zero_index, shape)
 
 
 class FinalLayer(nn.Module):
@@ -595,11 +425,15 @@ class FinalLayer(nn.Module):
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        hidden_states, encoder_hidden_states, attention_mask, temb, vid_freqs, txt_freqs, *extra = inputs
-        hidden_states = self.norm_out(hidden_states, temb)
-        output = self.proj_out(hidden_states)
-        if len(extra) > 0:
-            assert len(extra) == 1
-            img_seq_len = extra[0][0].item()
-            output = output[:, :img_seq_len, ...]
-        return output
+        hidden_states, temb, n_img, timestep_zero_index, shape = inputs
+        if timestep_zero_index.item() >= 0:
+            temb = temb.chunk(2, dim=0)[0]
+        # Only the image's tokens (ComfyUI projects all, then keeps these; per token, so the same).
+        hidden_states = hidden_states[:, :n_img.item()]
+        hidden_states = self.proj_out(self.norm_out(hidden_states, temb))
+
+        t, h_pad, w_pad, h, w = shape.tolist()
+        b = hidden_states.shape[0]
+        hidden_states = hidden_states.view(b, t, h_pad // 2, w_pad // 2, self.out_channels, 2, 2)
+        hidden_states = hidden_states.permute(0, 4, 1, 2, 5, 3, 6)
+        return hidden_states.reshape(b, self.out_channels, t, h_pad, w_pad)[:, :, :, :h, :w]
