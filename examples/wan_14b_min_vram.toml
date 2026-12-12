@@ -25,16 +25,18 @@ checkpoint_every_n_minutes = 120
 activation_checkpointing = 'unsloth'
 partition_method = 'parameters'
 save_dtype = 'bfloat16'
-caching_batch_size = 1
 steps_per_print = 1
-video_clip_mode = 'single_beginning'
 blocks_to_swap = 32
 
 [model]
 type = 'wan'
-ckpt_path = '/data2/imagegen_models/Wan2.1-T2V-14B'
+diffusion_model = '/data2/imagegen_models/comfyui-models/wan2.1_t2v_14B_bf16.safetensors'
+vae = '/data2/imagegen_models/comfyui-models/wan_2.1_vae.safetensors'
+text_encoders = [
+    {path = '/data2/imagegen_models/comfyui-models/umt5_xxl_fp16.safetensors', type = 'wan'}
+]
 dtype = 'bfloat16'
-transformer_dtype = 'float8'
+diffusion_model_dtype = 'float8'
 timestep_sample_method = 'logit_normal'
 
 [adapter]

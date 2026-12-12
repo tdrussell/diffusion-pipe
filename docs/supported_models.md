@@ -128,37 +128,24 @@ Lumina 2 LoRAs are saved in ComfyUI format.
 ```
 [model]
 type = 'wan'
-ckpt_path = '/data2/imagegen_models/Wan2.1-T2V-1.3B'
+diffusion_model = '/data2/imagegen_models/comfyui-models/wan2.1_t2v_1.3B_bf16.safetensors'
+vae = '/data2/imagegen_models/comfyui-models/wan_2.1_vae.safetensors'
+text_encoders = [
+    {path = '/data2/imagegen_models/comfyui-models/umt5_xxl_fp16.safetensors', type = 'wan'}
+]
+# Only for the i2v (image-to-video) and flf2v (first-last-frame) models.
+#clip_vision = '/data2/imagegen_models/comfyui-models/clip_vision_h.safetensors'
 dtype = 'bfloat16'
-# You can use fp8 for the transformer when training LoRA.
-#transformer_dtype = 'float8'
+# You can use fp8 for the diffusion model when training LoRA.
+#diffusion_model_dtype = 'float8'
 timestep_sample_method = 'logit_normal'
 ```
 
-Both t2v and i2v Wan2.1 variants are supported. Set ckpt_path to the original model checkpoint directory, e.g. [Wan2.1-T2V-1.3B](https://huggingface.co/Wan-AI/Wan2.1-T2V-1.3B).
+All model files are the [ComfyUI versions](https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged): Wan runs on ComfyUI's model code, and doesn't need flash-attn or the original checkpoint folder. The model variant (t2v, i2v, flf2v) is detected from the diffusion model file. Earlier versions loaded the original checkpoint folder; their `ckpt_path`, `transformer_path`, `llm_path`, `transformer_dtype`, `text_encoder_fp8` and `cache_text_embeddings` keys are gone (the error message names the replacement). For an fp8 text encoder, use an fp8 UMT5 file. Text embeddings are always cached.
 
-(Optional) You may skip downloading the transformer and UMT5 text encoder from the original checkpoint, and instead pass in paths to the ComfyUI safetensors files instead.
+The training framerate is 16 fps. For models trained at another framerate, such as SkyReels V2 (24 fps), set it with `framerate = 24` in `[model]`.
 
-Download checkpoint but skip the transformer and UMT5:
-```
-huggingface-cli download Wan-AI/Wan2.1-T2V-1.3B --local-dir Wan2.1-T2V-1.3B --exclude "diffusion_pytorch_model*" "models_t5*"
-```
-
-Then use this config:
-```
-[model]
-type = 'wan'
-ckpt_path = '/data2/imagegen_models/Wan2.1-T2V-1.3B'
-transformer_path = '/data2/imagegen_models/wan_comfyui/wan2.1_t2v_1.3B_bf16.safetensors'
-llm_path = '/data2/imagegen_models/wan_comfyui/wrapper/umt5-xxl-enc-bf16.safetensors'
-dtype = 'bfloat16'
-# You can use fp8 for the transformer when training LoRA.
-#transformer_dtype = 'float8'
-timestep_sample_method = 'logit_normal'
-```
-You still need ckpt_path, it's just that it can be missing the transformer files and/or UMT5. The transformer/UMT5 can be loaded from the native ComfyUI repackaged file, or the file for Kijai's wrapper extension. Additionally, you can mix and match components, for example, using the transformer from the ComfyUI repackaged repository alongside the UMT5 safetensors from Kijai's wrapper repository for training or other combinations.
-
-For i2v training, you **MUST** train on a dataset of only videos. The training script will crash with an error otherwise. The first frame of each video clip is used as the image conditioning, and the model is trained to predict the rest of the video. Please pay attention to the video_clip_mode setting. It defaults to 'single_beginning' if unset, which is reasonable for i2v training, but if you set it to something else during t2v training it may not be what you want for i2v. Only the 14B model has an i2v variant, and it requires training on videos, so VRAM requirements are high. Use block swapping as needed if you don't have enough VRAM.
+For i2v and flf2v training, you **MUST** train on a dataset of only videos. The training script will crash with an error otherwise. The first frame of each video clip (and for flf2v also the last) is used as the image conditioning, as ComfyUI's WanImageToVideo / WanFirstLastFrameToVideo nodes make it, and the model is trained to predict the rest of the video. Pay attention to `video_clip_mode` in the dataset config: it defaults to 'single_beginning', which is reasonable for i2v training. The i2v and flf2v models also need `clip_vision`, the ComfyUI CLIP vision file (`clip_vision_h.safetensors`). Only the 14B model has an i2v variant (plus the community Wan2.1-Fun-InP 1.3B), and it requires training on videos, so VRAM requirements are high. Use block swapping as needed if you don't have enough VRAM.
 
 Wan2.1 LoRAs are saved in ComfyUI format.
 
@@ -235,43 +222,30 @@ With several `control_path` directories, each target image gets one reference im
 Flux Kontext LoRAs are saved in Diffusers format, which will work in ComfyUI.
 
 ## Wan2.2
-Load from checkpoint:
 ```
 [model]
 type = 'wan'
-ckpt_path = '/data/imagegen_models/Wan2.2-T2V-A14B'
-transformer_path = '/data/imagegen_models/Wan2.2-T2V-A14B/low_noise_model'
+diffusion_model = '/data/imagegen_models/comfyui-models/wan2.2_t2v_low_noise_14B_fp16.safetensors'
+vae = '/data/imagegen_models/comfyui-models/wan_2.1_vae.safetensors'
+text_encoders = [
+    {path = '/data/imagegen_models/comfyui-models/umt5_xxl_fp16.safetensors', type = 'wan'}
+]
 dtype = 'bfloat16'
-transformer_dtype = 'float8'
+diffusion_model_dtype = 'float8'
 min_t = 0
 max_t = 0.875
 ```
-Or, load from ComfyUI files to save space:
-```
-[model]
-type = 'wan'
-ckpt_path = '/data/imagegen_models/Wan2.2-T2V-A14B'
-transformer_path = '/data/imagegen_models/comfyui-models/wan2.2_t2v_low_noise_14B_fp16.safetensors'
-llm_path = '/data2/imagegen_models/comfyui-models/umt5_xxl_fp16.safetensors'
-dtype = 'bfloat16'
-transformer_dtype = 'float8'
-```
 
-The 5B model is also supported, but only for t2v / t2i training, not i2v.
+As Wan2.1 (see above), all files are the [ComfyUI versions](https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged). The A14B models (T2V and I2V) use the Wan2.1 VAE. The I2V model trains on videos only, as Wan2.1 i2v, but needs no `clip_vision`.
+
+The 5B model is also supported, but only for t2v / t2i training, not i2v. It uses the Wan2.2 VAE (`wan2.2_vae.safetensors`) and trains at 24 fps.
 
 The LoRAs are saved in ComfyUI format.
-
-### Notes on loading models
-When loading from ComfyUI files, you still need the checkpoint folder with the VAE and config files inside it, but it doesn't need the transformer or T5. You can download it and skip those files like this:
-```
-huggingface-cli download Wan-AI/Wan2.2-T2V-A14B --local-dir Wan2.2-T2V-A14B --exclude "models_t5*" "*/diffusion_pytorch_model*"
-```
-For Wan2.2 A14B, if you are loading fully from the checkpoint folder, you need to use ```transformer_path``` to point to the subfolder of the model you want to train, i.e. low noise or high noise.
 
 ### Timestep ranges
 Wan2.2 A14B has two models: low noise and high noise. They process different parts of the timestep range during inference, switching between models once the timestep reaches a certain boundary. t=0 is no noise, t=1 is fully noise. The models are independent; you can train LoRAs for either one, or both.
 
-I couldn't find any exact details on what timesteps the Wan team used to train each model, but presumably they trained it to match how it would be used at inference time. For the T2V model, the configured inference boundary timestep is 0.875. For I2V, it is 0.9. You can (and should) use the ```min_t``` and ```max_t``` parameters to restrict the training timestep range appropriate for the model. For example, the first model config above has the timestep range set for the low noise T2V model. I don't know if the training timestep range should exactly match the inference boundary or not. For the high noise T2V model, you would use:
+I couldn't find any exact details on what timesteps the Wan team used to train each model, but presumably they trained it to match how it would be used at inference time. For the T2V model, the configured inference boundary timestep is 0.875. For I2V, it is 0.9. You can (and should) use the ```min_t``` and ```max_t``` parameters to restrict the training timestep range appropriate for the model. For example, the model config above has the timestep range set for the low noise T2V model. I don't know if the training timestep range should exactly match the inference boundary or not. For the high noise T2V model, you would use:
 ```
 min_t = 0.875
 max_t = 1

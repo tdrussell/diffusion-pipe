@@ -399,7 +399,7 @@ base-class implementation in `models/base.py`:
 |---|---|---|
 | ComfyPipeline image models | `z_image`, `ernie_image`, `ideogram4`, `qwen_image21`, `moss_image`, `krea2` | Inherit VAE and TE fns from `ComfyPipeline`/`CommonPipeline`; one shared implementation should cover most. `krea2` overrides preprocessing and supports video. |
 | BasePipeline image models | `auraflow`, `chroma`, `sd3` (`lumina_2` moved to ComfyPipeline, `hunyuan_image` removed; both 2026-12-12) | Own VAE and TE fns, no special dataset features. |
-| Video models | `hunyuan_video`, `hunyuan_video_15`, `wan` | `framerate`, `round_frames` (legacy `PreprocessMediaFile(round_frames=...)`), `video_clip_mode` (now per directory in the dataset config). `wan` has `cache_text_embeddings` (uncached TE). |
+| Video models | `hunyuan_video`, `hunyuan_video_15`, `wan` (moved to ComfyPipeline, 2026-12-12) | `framerate`, `round_frames` (legacy `PreprocessMediaFile(round_frames=...)`), `video_clip_mode` (now per directory in the dataset config). `wan` has `cache_text_embeddings` (uncached TE). |
 | Edit / reference-image models | `flux` (Kontext), `qwen_image` (edit), `flux2` | Legacy passes `control_file` to the TE fn and a control tensor to the VAE fn. Map to `LatentEncodeBatch.refs`, `TextEncoderSpec(uses_refs=True, ref_sizing=...)` (design §10 has a Qwen-Image-Edit example). |
 | Audio/video models | `ltx2`, `minimax_h3` | `audio_sample_rate`, `LatentEncodeBatch.audio`. `minimax_h3` also reads `model.uncond_dict`: switch to `TrainingDataset.get_uncond_record`. |
 | SDXL | `sdxl` | Trains its text encoders (`text_encoder_1_lr` etc.), so its TEs are `cached=False` when trained. Legacy `DatasetManager` keeps the SDXL VAE on CPU after caching because full fine-tune saving needs it (`utils/dataset.py:1209`); keep that behaviour. |
@@ -431,7 +431,7 @@ what they cover.
 | `sd3` | BasePipeline image | done |
 | `hunyuan-video` | Video | not started |
 | `hunyuan_video_15` | Video | not started |
-| `wan` | Video | not started |
+| `wan` | Video (ComfyPipeline, was BasePipeline) | done |
 | `flux` | Edit / reference images | done |
 | `qwen_image` | Edit / reference images | not started |
 | `flux2` | Edit / reference images | not started |
@@ -682,6 +682,40 @@ Done, on the generic spec with its own `_spec_encode_latents` for references; `t
   strictly into ComfyUI's Flux module of the same size (after ComfyUI's key renaming; built, never run).
 - **Text vs ComfyUI (noted, not changed):** T5 is padded and truncated to 512 tokens (Diffusers' default) and the DiT
   has no text mask, so it attends to the padding. ComfyUI pads T5 to at least 256 and doesn't truncate. As for SD3.
+
+### Wan (2026-12-12)
+
+Done, on the generic spec (now also for video models: `default_dataset_spec()` caches videos when the model has a
+`framerate`, with `round_frames` and both in the latent fingerprint); `test_wan.py`. The first video model on v2.
+
+**Moved to ComfyPipeline, decided by the user**, to drop the flash-attn requirement (the vendored Wan code called
+flash-attn directly). Considered: patching the vendored attention to SDPA (small, but keeps ~4,500 lines of vendored
+model, T5, CLIP, VAE code and the original checkpoint folder), or ComfyUI's transformer only. ComfyUI's Wan has the
+same parameter names for every supported variant (checked: Wan 2.1 t2v 1.3B / 14B, i2v, flf2v, Wan 2.2 5B), so saved
+LoRAs and models are unchanged. `models/wan/` is gone except the Wan 2.1 VAE, now `models/wan_vae.py`, which
+Cosmos-Predict2 / Anima use and which stays Apache 2.0 (AGENTS.md).
+- **Config break (the user: old configs error).** `ckpt_path`, `transformer_path`, `llm_path`, `transformer_dtype`,
+  `text_encoder_fp8` and `cache_text_embeddings` raise an error naming the replacement: `diffusion_model`, `vae`,
+  `text_encoders` (type `wan`), `clip_vision` (Wan 2.1 i2v / flf2v), `diffusion_model_dtype`.
+  `cache_text_embeddings = false` (T5 at train time) is dropped (the user).
+- **Variant detection** from the diffusion model file's header (names and shapes, as ComfyUI's model detection), in
+  the constructor, so caching knows whether to encode the i2v conditioning without loading the model. Unsupported
+  variants (VACE, camera, S2V, ...) error. Cache names as before (`wan`, `wan_i2v`, `wan_flf2v`, `wan2.2_i2v`,
+  `wan2.2_5b`), except SkyReels V2: its 24 fps was detected from the checkpoint folder name; now a `framerate` key
+  (the user), which is in the latent fingerprint.
+- **Text as ComfyUI:** UMT5 pads to 512 tokens and zeroes the padding's embeddings. The cache keeps the tokens (padded
+  to the batch's longest, with the mask); `prepare_inputs` pads to 512 with zeros. Checked: equal to ComfyUI's
+  512-token encode (~3e-6). The tests need a tokenizer with UMT5's pad / end tokens (0 / 1): T5's
+  (`configs/t5_old/spiece.model`); with AuraFlow's (end 2) ComfyUI masks nothing.
+- **i2v / flf2v conditioning as ComfyUI's WanImageToVideo / WanFirstLastFrameToVideo nodes**: the given frames, gray
+  (0.5) elsewhere, through the VAE; CLIP vision of the frame(s) as CLIPVisionEncode (center crop; the original code
+  resized without cropping). **Bug fixed:** the flf2v mask marked all 4 channels of the last latent frame; ComfyUI
+  (and the original Wan code) mark only the last (the 4 channels are the 4 video frames in a latent frame).
+- **vs ComfyUI's forward** (throwaway check, tiny random models, t2v / i2v / flf2v / Wan 2.2 i2v): the first layer
+  matches exactly; outputs differ by one bfloat16 step at most (0.03 on ~4, mean 0.004), because our layers run under
+  autocast: ComfyUI's own forward under autocast differs from itself without by the same amount.
+- Not tested: real weight files, the 5B with its VAE (ComfyUI builds the Wan 2.2 VAE at full width, too big for the
+  tests; its diffusion model is tested), DeepSpeed pipeline parallelism (the stage boundary test passes).
 
 ## Phase 3: remove the legacy path
 

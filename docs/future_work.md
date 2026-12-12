@@ -60,3 +60,16 @@ engine (e.g. the recv-buffer dtype bug, the training schedule order, broadcastin
 that forces every model's `to_layers()` to pass only float tensors that get a gradient). Affects `train.py`,
 `utils/pipeline.py`, `utils/saver.py` (checkpoint format: resuming DeepSpeed checkpoints), `utils/dataloader.py`,
 the launch command and docs, and `tests/train/`. Every model's `to_layers()` contract may change.
+
+## ComfyPipeline: keep_in_high_precision matches only a parameter's immediate module
+
+`ComfyPipeline.dequantize` (`models/base.py`), which casts weights to `diffusion_model_dtype` (e.g. fp8), skips a
+parameter when a `keep_in_high_precision` keyword is in `f'{mod_name}.{p_name}'`, where `mod_name` is only the name of
+the module that directly holds it (the function recurses child by child), not its full path. So a keyword naming a
+module with submodules doesn't protect their weights. Found 2026-12-12 with Wan (tiny random model, `float8_e4m3fn`):
+`patch_embedding`, the blocks' and head's `modulation` and `head.head` stay high precision, but `text_embedding.0/2`,
+`time_embedding.0/2` and `time_projection.1` weights go to fp8, although all three are in Wan's list. The earlier Wan
+code (substring of the full name) kept them in bfloat16. Every ComfyPipeline model's list is affected the same way
+(e.g. HunyuanVideo 1.5's `txt_in`, Krea 2's `txtfusion`). Fixing it (match the full name) changes which weights stay
+high precision for every ComfyPipeline model under `diffusion_model_dtype`, so more VRAM for some (HunyuanVideo
+1.5's `txt_in` is a whole refiner): decide per model whether the lists are what was meant.

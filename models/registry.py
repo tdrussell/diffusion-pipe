@@ -13,7 +13,7 @@ MODEL_CLASSES = {
     'hunyuan-video': ('models.hunyuan_video', 'HunyuanVideoPipeline'),
     'sdxl': ('models.sdxl', 'SDXLPipeline'),
     'lumina_2': ('models.lumina_2', 'Lumina2Pipeline'),
-    'wan': ('models.wan.wan', 'WanPipeline'),
+    'wan': ('models.wan', 'WanPipeline'),
     'chroma': ('models.chroma', 'ChromaPipeline'),
     'sd3': ('models.sd3', 'SD3Pipeline'),
     'cosmos_predict2': ('models.cosmos_predict2', 'CosmosPredict2Pipeline'),

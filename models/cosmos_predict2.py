@@ -29,7 +29,7 @@ from models.base import BasePipeline, PreprocessMediaFile, make_contiguous
 from models.cosmos_predict2_modeling import MiniTrainDIT
 from utils.common import load_state_dict, AUTOCAST_DTYPE, is_main_process, iterate_safetensors, seeded_cpu_rng
 from utils.offloading import ModelOffloader
-from models.wan.vae2_1 import WanVAE_
+from models.wan_vae import WanVAE_
 
 
 KEEP_IN_HIGH_PRECISION = ['x_embedder', 't_embedder', 't_embedding_norm', 'final_layer']

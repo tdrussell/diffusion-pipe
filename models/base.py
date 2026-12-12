@@ -235,7 +235,8 @@ class PreprocessMediaFile:
 
 # shared functionality between BasePipeline and ComfyPipeline
 class CommonPipeline:
-    framerate = None
+    framerate = None          # video models: the training framerate (videos are resampled to it)
+    round_frames = 4          # video models: frame counts are 1 + a multiple of this (the VAE's temporal compression)
     pixels_round_to_multiple = 16
     keep_in_high_precision = []
     spatial_compression = 8
@@ -366,7 +367,7 @@ class CommonPipeline:
         pass
 
     # dataset_v2 (design_docs/dataset_v2_design_doc.md §10). default_dataset_spec() builds the spec from the legacy
-    # hooks get_call_vae_fn / get_call_text_encoder_fn, for image models; a model opts in with
+    # hooks get_call_vae_fn / get_call_text_encoder_fn, for image and video models; a model opts in with
     # `def get_dataset_spec(self): return self.default_dataset_spec()` (train.py and cache_dataset.py use dataset_v2
     # for models that have get_dataset_spec). The spec's callables are methods of this object, which is pickled into
     # the caching processes (one per GPU), so it must pickle without its weights: VAE and text encoders load lazily.
@@ -387,8 +388,11 @@ class CommonPipeline:
             )
 
     def default_dataset_spec(self):
-        if self.framerate is not None:
-            raise NotImplementedError(f'{type(self).__name__}: default_dataset_spec() is for image models')
+        # A video model (framerate set) caches videos too, at its framerate and frame rounding.
+        video = self.framerate is not None
+        latent_options = {'round': self.pixels_round_to_multiple}
+        if video:
+            latent_options.update(framerate=self.framerate, round_frames=self.round_frames)
         text_encoders = [
             TextEncoderSpec(
                 # Store folder te_<i>_<name>. Names must differ; the first keeps the name it had when models had one.
@@ -402,13 +406,15 @@ class CommonPipeline:
         ]
         return DatasetSpec(
             model_name=self.name,
-            latent_fingerprint=self.dataset_cache_fingerprint('vae', round=self.pixels_round_to_multiple),
+            latent_fingerprint=self.dataset_cache_fingerprint('vae', **latent_options),
             encode_latents=self._spec_encode_latents,
             load_vae=self._spec_load_vae,
             unload_vae=self._spec_unload_vae,
             round_w=self.pixels_round_to_multiple,
             round_h=self.pixels_round_to_multiple,
-            supports_video=False,
+            round_frames=self.round_frames if video else 1,
+            supports_video=video,
+            framerate=self.framerate,
             text_encoders=text_encoders,
         )
 

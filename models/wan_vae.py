@@ -1,4 +1,9 @@
 # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# The Wan 2.1 VAE from the original Wan repository (Apache 2.0), used by Cosmos-Predict2 / Anima. Those model files
+# (cosmos_predict2.py, cosmos_predict2_modeling.py and this one) are a reference implementation of Anima and stay under
+# Apache 2.0: don't replace this with ComfyUI's (GPL) VAE code or import GPL code here. Wan itself uses ComfyUI's VAE.
 import logging
 
 import torch
