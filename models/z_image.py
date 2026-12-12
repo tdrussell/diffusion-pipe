@@ -7,11 +7,10 @@ from torch import nn
 import torch.nn.functional as F
 from torch.nn.utils.rnn import pad_sequence
 
-from models.base import ComfyPipeline, make_contiguous, randomize_parameters
+from models.base import ComfyPipeline, make_contiguous, random_flux_vae_state_dict
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift
 from utils.offloading import ModelOffloader
 import comfy.ldm.common_dit
-import comfy.ldm.models.autoencoder
 import comfy.supported_models
 import comfy.text_encoders.z_image
 
@@ -35,12 +34,6 @@ UNET_CONFIG = {
     'z_image_modulation': True,
     'time_scale': 1000.0,
     'pad_tokens_multiple': 32,
-}
-
-# The Flux VAE as ComfyUI builds it from the VAE file (comfy/sd.py, VAE.__init__).
-FLUX_VAE_DDCONFIG = {
-    'double_z': True, 'z_channels': 16, 'resolution': 256, 'in_channels': 3, 'out_ch': 3, 'ch': 128,
-    'ch_mult': [1, 2, 4, 4], 'num_res_blocks': 2, 'attn_resolutions': [], 'dropout': 0.0,
 }
 
 
@@ -68,15 +61,8 @@ class ZImagePipeline(ComfyPipeline):
         self._init_random_diffusion_model(comfy.supported_models.ZImage({**UNET_CONFIG, **unet_config_overrides}))
 
     def init_random_vae(self, decoder_ch=128):
-        """A Flux VAE. ComfyUI fixes the encoder width; the decoder (unused in training) can be made narrow."""
-        ddconfig = dict(FLUX_VAE_DDCONFIG)
-        vae = comfy.ldm.models.autoencoder.AutoencodingEngine(
-            regularizer_config={'target': 'comfy.ldm.models.autoencoder.DiagonalGaussianRegularizer'},
-            encoder_config={'target': 'comfy.ldm.modules.diffusionmodules.model.Encoder', 'params': ddconfig},
-            decoder_config={'target': 'comfy.ldm.modules.diffusionmodules.model.Decoder', 'params': {**ddconfig, 'ch': decoder_ch}},
-        )
-        randomize_parameters(vae)
-        self._init_random_vae(vae.state_dict())
+        """A Flux VAE (see random_flux_vae_state_dict)."""
+        self._init_random_vae(random_flux_vae_state_dict(decoder_ch))
 
     def init_random_text_encoder(self, **config_overrides):
         """Qwen3-4B; config_overrides change its config (comfy.text_encoders.llama.Qwen3_4BConfig), e.g. hidden_size,

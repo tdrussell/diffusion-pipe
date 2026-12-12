@@ -343,6 +343,51 @@ Done, as the first `ComfyPipeline` model: `get_dataset_spec()` returns `default_
 - Latents match the legacy code exactly (the VAE function casts pixels to bfloat16 first).
 - A saved full Z-Image model can't be loaded back in the test (ComfyUI recognizes Z-Image by its real width).
 - Not verified with real weights: needs a real caching and training run.
+- **Open, needs a decision (found with the Ernie port's padding test): padding a caption changes Z-Image's
+  prediction.** Image positions start after the micro-batch's longest caption (`cap_feats.shape[1] + 1`), not the
+  sample's own. On top of that, training already departs from inference on purpose: inference pads each caption
+  with the learned `cap_pad_token` to a multiple of 32, unmasked, and starts the image after that; training has
+  that padding disabled for pipeline parallelism (fixed shapes), which was judged to make no measurable difference
+  to validation loss. The test records it as an expected failure (`known_text_padding_deviation`).
+
+### Ernie-Image (2026-12-12)
+
+Done, the second `ComfyPipeline` model. The tests of `test_z_image.py` moved into a shared class,
+`tests/models/comfy_image_model_tests.py`; a ComfyUI image model on the generic spec now needs only a small subclass
+(`test_ernie_image.py`: classes, latent shape, tiny sizes). The model file gets `get_dataset_spec`, three short
+`init_random_*` methods, and the mixed-size error. What came up:
+- **Bug fixed: Ernie training crashed at the first backward pass.** ComfyUI's Ernie attention calls
+  `comfy_kitchen.apply_rope_split_half` also when `in_training`, and comfy-kitchen's RoPE ops (0.2.43, the version
+  `requirements.txt` gets, unpinned; ComfyUI pins 0.2.41) have no autograd formula. `models/base.py` now points
+  comfy-kitchen's non-inplace RoPE functions at its pure PyTorch backend (same signatures and math). That also covers
+  MiniMax's training branch (`rms_rope_split_half`), untested until `minimax_h3` is ported.
+- **Bug fixed: `ComfyPipeline` with the Flux2 latent format didn't pickle** (it holds lambdas). `ComfyPipeline`
+  pickles the latent format's class and rebuilds it.
+- **Bug fixed:** the same pipeline-parallel stage boundary problem as Z-Image (`FinalLayer` ignores `rotary_pos_emb`
+  and the adaLN tensors).
+- **Bug fixed: caption padding changed Ernie's training inputs** (batches of more than one caption, of different
+  lengths; ComfyUI inference never pads). The reference pipeline (Diffusers' `ErnieImagePipeline`) encodes each
+  caption alone, then the DiT zero-pads the text on the right, masks the padding, and starts each sample's image
+  positions after its own caption length. Here, `ComfyPipeline`'s text encoder function padded on the left with
+  the Mistral tokenizer's pad token (11), but ComfyUI's Ministral encoder masks token 0. So the padding was never
+  masked (text encoder and DiT attended to it), it shifted the real tokens' positions, and the DiT started all
+  image positions after the longest caption. Now Ernie pads on the right with the token the encoder masks
+  (`_pad_captions_right`, as Flux2's 32B variant has done since it was added). The encoder is causal, so each
+  caption's embeddings are those of the caption alone, and the mask marks the padding. `InitialLayer` takes each
+  sample's offset from the mask. Ernie only: references differ (Flux2's DiT attends to all 512 padded tokens on
+  purpose, `833fc99`). No `cache_version` bump: there are no dataset_v2 Ernie caches yet, and Ernie no longer
+  uses the legacy cache.
+- New generic tests in `comfy_image_model_tests.py`, which every ComfyUI image model now gets:
+  - `test_text_padding_is_invisible_to_text_encoder`: a caption encoded in a batch gets the same embeddings as
+    encoded alone, and the mask covers exactly the padding.
+  - `test_text_padding_is_invisible_to_diffusion_model`: a sample's prediction doesn't change when other samples
+    pad its caption.
+
+  Both fail without the Ernie fixes. Z-Image fails the second (see Z-Image, padding).
+- For the Flux2 port: its 32B padding fix replaces the text encoder loader with a closure, which doesn't pickle.
+- The Ministral tokenizer's vocabulary lives in the text encoder weight file; the test builds a byte-level one.
+- Random Flux and Flux2 VAEs (`random_flux_vae_state_dict`, `random_flux2_vae_state_dict`) are in `models/base.py`
+  for the other models that use them.
 
 Legacy hooks per model, from a survey of the code at the commit above. "inherits" means the model relies on the
 base-class implementation in `models/base.py`:
@@ -371,7 +416,7 @@ what they cover.
 |---|---|---|
 | `cosmos_predict2`, `anima` | (phase 1) | done |
 | `z_image` | ComfyPipeline image | done |
-| `ernie_image` | ComfyPipeline image | not started |
+| `ernie_image` | ComfyPipeline image | done |
 | `ideogram4` | ComfyPipeline image | not started |
 | `qwen_image21` | ComfyPipeline image | not started |
 | `moss_image` | ComfyPipeline image | not started |

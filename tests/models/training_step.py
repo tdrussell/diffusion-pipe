@@ -59,6 +59,15 @@ def run_training_step(model, batch, device='cuda', checkpoint_func=None):
     return run_micro_batch(model, _prepare_micro_batch(model, batch), device=device, checkpoint_func=checkpoint_func)
 
 
+@torch.no_grad()
+def run_forward(model, batch, device='cuda'):
+    """The forward pass of run_training_step, without loss or backward. Returns (output, label)."""
+    x, label = _load_micro_batch(_prepare_micro_batch(model, batch), device)
+    for layer in model.to_layers():
+        x = layer(x)
+    return x, label
+
+
 def run_micro_batch(model, micro_batch, device='cuda', checkpoint_func=None):
     """run_training_step on a micro-batch that has been through prepare_inputs already: a (features, label) pair of
     tuples of tensors, as utils.dataloader.TrainerDataLoader yields them.

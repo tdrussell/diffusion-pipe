@@ -33,6 +33,24 @@ from comfy_api.latest import InputImpl
 
 # Avoids using comfy_kitchen RoPE implementations that don't have backward defined
 model_management.in_training = True
+
+
+def _differentiable_comfy_kitchen_rope():
+    """comfy_kitchen's RoPE ops (torch.ops.comfy_kitchen.*) have no autograd formula, and some ComfyUI models call
+    them in training too (Ernie-Image's attention, MiniMax's in_training branch). Point the non-inplace entry points
+    at comfy_kitchen's pure PyTorch backend, which autograd can differentiate. Same signatures and math."""
+    try:
+        import comfy_kitchen
+        from comfy_kitchen.backends.eager import rope as eager_rope
+    except ImportError:
+        return
+    for name in ['apply_rope', 'apply_rope1', 'apply_rope_split_half', 'apply_rope_split_half1',
+                 'rms_rope', 'rms_rope1', 'rms_rope_split_half', 'rms_rope_split_half1']:
+        if hasattr(comfy_kitchen, name) and hasattr(eager_rope, name):
+            setattr(comfy_kitchen, name, getattr(eager_rope, name))
+
+
+_differentiable_comfy_kitchen_rope()
 # Increase this from the default. I OOM on text embedding caching on Minimax without this.
 model_management.EXTRA_RESERVED_VRAM = 2000 * 1024 * 1024
 
@@ -670,6 +688,39 @@ def randomize_parameters(module):
             p.zero_()
 
 
+# The KL VAE as ComfyUI builds it from a VAE file (comfy/sd.py, VAE.__init__), for random_*_vae_state_dict.
+_COMFY_KL_VAE_DDCONFIG = {
+    'double_z': True, 'z_channels': 16, 'resolution': 256, 'in_channels': 3, 'out_ch': 3, 'ch': 128,
+    'ch_mult': [1, 2, 4, 4], 'num_res_blocks': 2, 'attn_resolutions': [], 'dropout': 0.0,
+}
+
+
+def random_flux_vae_state_dict(decoder_ch=128):
+    """Random weights in the layout of the Flux VAE file (16 latent channels), for tests. ComfyUI fixes the encoder
+    width; the decoder (unused in training) can be made narrow."""
+    import comfy.ldm.models.autoencoder
+    ddconfig = dict(_COMFY_KL_VAE_DDCONFIG)
+    vae = comfy.ldm.models.autoencoder.AutoencodingEngine(
+        regularizer_config={'target': 'comfy.ldm.models.autoencoder.DiagonalGaussianRegularizer'},
+        encoder_config={'target': 'comfy.ldm.modules.diffusionmodules.model.Encoder', 'params': ddconfig},
+        decoder_config={'target': 'comfy.ldm.modules.diffusionmodules.model.Decoder', 'params': {**ddconfig, 'ch': decoder_ch}},
+    )
+    randomize_parameters(vae)
+    return vae.state_dict()
+
+
+def random_flux2_vae_state_dict(decoder_ch=128):
+    """Random weights in the layout of the Flux2 VAE file (32 channels, patchified to 128 with a batch norm), for
+    tests. As random_flux_vae_state_dict; the batch norm keeps its running mean 0 and variance 1."""
+    import comfy.ldm.models.autoencoder
+    ddconfig = {**_COMFY_KL_VAE_DDCONFIG, 'z_channels': 32, 'batch_norm_latent': True, 'fused_norm': True}
+    vae = comfy.ldm.models.autoencoder.AutoencoderKL(
+        ddconfig=ddconfig, embed_dim=32, decoder_ddconfig={**ddconfig, 'ch': decoder_ch},
+    )
+    randomize_parameters(vae)
+    return vae.state_dict()
+
+
 def patch_comfy_vae(vae):
     # patch this to handle 5D video tensor (original code expects 4D even for video)
     vae.vae_encode_crop_pixels = types.MethodType(_vae_encode_crop_pixels, vae)
@@ -824,6 +875,18 @@ class ComfyPipeline(CommonPipeline):
     def get_text_encoders(self):
         return self.text_encoders
 
+    def __getstate__(self):
+        state = super().__getstate__()
+        # Some ComfyUI latent formats hold lambdas (Flux2). They take no arguments: pickle the class, rebuild it.
+        if state.get('latent_format') is not None:
+            state['latent_format'] = type(state['latent_format'])
+        return state
+
+    def __setstate__(self, state):
+        if isinstance(state.get('latent_format'), type):
+            state['latent_format'] = state['latent_format']()
+        self.__dict__.update(state)
+
     def cache_fingerprint_options(self, component):
         if component == 'vae':
             return {'weights': self.model_config['vae']}
@@ -853,11 +916,12 @@ class ComfyPipeline(CommonPipeline):
         patch_comfy_vae(vae)
         self.vae.set_model(vae)
 
-    def _init_random_text_encoder(self, i, clip_class, tokenizer_class, model_options):
+    def _init_random_text_encoder(self, i, clip_class, tokenizer_class, model_options, tokenizer_data={}):
         """clip_class / tokenizer_class: what comfy.sd.load_clip would pick for the model's text encoder;
-        model_options: e.g. {'<name>_model_config': {...}} to override the architecture config."""
+        model_options: e.g. {'<name>_model_config': {...}} to override the architecture config; tokenizer_data: what
+        load_clip takes from the weight file for tokenizers that keep their vocabulary there."""
         target = types.SimpleNamespace(params={}, clip=clip_class, tokenizer=tokenizer_class)
-        clip = comfy.sd.CLIP(target, model_options=model_options, disable_dynamic=True)
+        clip = comfy.sd.CLIP(target, model_options=model_options, tokenizer_data=tokenizer_data, disable_dynamic=True)
         randomize_parameters(clip.cond_stage_model)
         self.text_encoders[i].set_model(clip)
 
