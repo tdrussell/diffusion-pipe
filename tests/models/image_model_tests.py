@@ -47,6 +47,7 @@ class ImageModelTests:
     text_seq_len = None
     # Without text_mask_key: whether the padding's embeddings are zero (so the tests can tell caption lengths).
     text_padding_zeroed = False
+    text_encoder_index = 0            # the text encoder whose output has text_embeds_key
     supports_full_fine_tune_saving = True
     unused_params = set()             # diffusion model parameters the model knowingly never uses in training
     # test_text_padding_is_invisible_to_diffusion_model's tolerance. bfloat16 rounding differs between sequence
@@ -69,6 +70,11 @@ class ImageModelTests:
         """The [model] table, as it looks after train.py's set_config_defaults(), without type and dtype. Weight paths
         are NOT_LOADED: they only select the variant."""
         raise NotImplementedError()
+
+    def adapter_load_back(self):
+        """None: test_adapter_saving loads the adapter back into the same model. Else a function (save_dir) -> model with
+        the saved adapter loaded."""
+        return None
 
     def diffusion_model(self, model):
         return model.transformer
@@ -238,7 +244,7 @@ class ImageModelTests:
         # encoded alone (as at inference), and the attention mask must mark exactly the padding.
         torch.manual_seed(0)
         model = self.make_model('lora', with_encoders=True)
-        call_text_encoder = model.get_call_text_encoder_fn(model.get_text_encoders()[0])
+        call_text_encoder = model.get_call_text_encoder_fn(model.get_text_encoders()[self.text_encoder_index])
         embeds_key = self.text_embeds_key
 
         together = call_text_encoder(CAPTIONS, [False] * len(CAPTIONS))
@@ -339,7 +345,7 @@ class ImageModelTests:
         torch.manual_seed(0)
         model = self.make_model('lora')
         saved = check_adapter_saving(model, tmp_path, key_prefix=self.adapter_key_prefix,
-                                     peft_config=self.adapter_peft_config)
+                                     peft_config=self.adapter_peft_config, load_back=self.adapter_load_back())
         assert any('lora_A' in k for k in saved) and any('lora_B' in k for k in saved)
 
     def test_full_model_saving(self, tmp_path):

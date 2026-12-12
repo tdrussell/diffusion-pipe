@@ -5,6 +5,7 @@ from pathlib import Path
 
 import diffusers
 import torch
+import transformers
 from torch import nn
 import torch.nn.functional as F
 from einops import rearrange
@@ -12,7 +13,7 @@ from deepspeed.utils.logging import logger
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from models.base import BasePipeline, make_contiguous
+from models.base import BasePipeline, make_contiguous, randomize_parameters
 from utils.common import AUTOCAST_DTYPE, is_main_process, load_state_dict
 from utils.offloading import ModelOffloader
 
@@ -168,6 +169,61 @@ class FluxPipeline(BasePipeline):
         self.offloader_double = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
         self.offloader_single = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
 
+        # The VAE and text encoders (with their tokenizers) load lazily from diffusers_path, on first access of
+        # self.vae / self.text_encoder / self.text_encoder_2: cache_dataset.py builds this object only for its dataset
+        # spec, and pickles it into one process per GPU. Training from cache never loads them. The transformer loads in
+        # load_diffusion_model().
+        self.diffusers_pipeline = diffusers.FluxPipeline(
+            scheduler=None, vae=None, text_encoder=None, tokenizer=None, text_encoder_2=None, tokenizer_2=None,
+            transformer=None,
+        )
+
+    def __getattr__(self, name):
+        # Only for attributes this object lacks. Not dunders, and not before __init__ / unpickling has set
+        # diffusers_pipeline (pickle looks up __setstate__ on an empty instance).
+        if name.startswith('__') or 'diffusers_pipeline' not in self.__dict__:
+            raise AttributeError(name)
+        return getattr(self.diffusers_pipeline, name)
+
+    def __getstate__(self):
+        # Only pickled for the caching processes, which never train: leave out the offloaders (hold queues).
+        state = super().__getstate__()
+        state.pop('offloader_double', None)
+        state.pop('offloader_single', None)
+        return state
+
+    @property
+    def vae(self):
+        if self.diffusers_pipeline.vae is None:
+            vae = diffusers.AutoencoderKL.from_pretrained(
+                self.model_config['diffusers_path'], subfolder='vae', torch_dtype=self.model_config['dtype'])
+            self.diffusers_pipeline.register_modules(vae=vae.requires_grad_(False))
+        return self.diffusers_pipeline.vae
+
+    @property
+    def text_encoder(self):
+        if self.diffusers_pipeline.text_encoder is None:
+            path = self.model_config['diffusers_path']
+            text_encoder = transformers.CLIPTextModel.from_pretrained(
+                path, subfolder='text_encoder', torch_dtype=self.model_config['dtype'])
+            tokenizer = transformers.CLIPTokenizer.from_pretrained(path, subfolder='tokenizer')
+            self.diffusers_pipeline.register_modules(text_encoder=text_encoder.requires_grad_(False), tokenizer=tokenizer)
+        return self.diffusers_pipeline.text_encoder
+
+    @property
+    def text_encoder_2(self):
+        if self.diffusers_pipeline.text_encoder_2 is None:
+            path = self.model_config['diffusers_path']
+            text_encoder = transformers.T5EncoderModel.from_pretrained(
+                path, subfolder='text_encoder_2', torch_dtype=self.model_config['dtype'])
+            tokenizer = transformers.T5TokenizerFast.from_pretrained(path, subfolder='tokenizer_2')
+            self.diffusers_pipeline.register_modules(text_encoder_2=text_encoder.requires_grad_(False), tokenizer_2=tokenizer)
+        return self.diffusers_pipeline.text_encoder_2
+
+    def free_vae_and_te(self):
+        self.diffusers_pipeline.register_modules(vae=None, text_encoder=None, text_encoder_2=None)
+
+    def load_diffusion_model(self):
         dtype = self.model_config['dtype']
         transformer_dtype = self.model_config.get('transformer_dtype', dtype)
 
@@ -190,8 +246,7 @@ class FluxPipeline(BasePipeline):
             if is_main_process():
                 print('Bypassing Flux guidance')
             bypass_flux_guidance(transformer)
-
-        self.diffusers_pipeline = diffusers.FluxPipeline.from_pretrained(self.model_config['diffusers_path'], torch_dtype=dtype, transformer=transformer)
+        self.diffusers_pipeline.register_modules(transformer=transformer)
 
         if 'adapter' in self.config:
             if fuse_adapters := self.config['adapter'].get('fuse_adapters', None):
@@ -203,17 +258,92 @@ class FluxPipeline(BasePipeline):
         for name, p in transformer.named_parameters():
             if not (any(x in name for x in KEEP_IN_HIGH_PRECISION) or name.startswith('proj_out') or name.startswith('norm_out') or p.ndim == 1):
                 p.data = p.data.to(transformer_dtype)
+        self._setup_transformer()
 
+    def _setup_transformer(self):
         self.is_flex2 = (self.transformer.x_embedder.weight.size(1) == 196)
-
         self.transformer.train()
         # We'll need the original parameter name for saving, and the name changes once we wrap modules for pipeline parallelism,
         # so store it in an attribute here. Same thing below if we're training a lora and creating lora weights.
         for name, p in self.transformer.named_parameters():
             p.original_name = name
 
-    def __getattr__(self, name):
-        return getattr(self.diffusers_pipeline, name)
+    # Randomly initialized components for tests, in place of loading weight files. Weights come from torch's global
+    # RNG.
+
+    def init_random_diffusion_model(self, **overrides):
+        """overrides change the Flux dev transformer config (configs/flux_dev_config.json): attention_head_dim =
+        sum(axes_dims_rope), joint_attention_dim = T5's d_model, pooled_projection_dim = CLIP's hidden size."""
+        config = {**diffusers.FluxTransformer2DModel.load_config('configs/flux_dev_config.json'), **overrides}
+        transformer = diffusers.FluxTransformer2DModel.from_config(config)
+        with torch.no_grad():
+            randomize_parameters(transformer)
+        self.diffusers_pipeline.register_modules(transformer=transformer.to(self.model_config['dtype']))
+        self._setup_transformer()
+
+    def init_random_vae(self, **overrides):
+        """overrides change the Flux VAE's config (configs/flux_vae), e.g. block_out_channels."""
+        config = {**diffusers.AutoencoderKL.load_config('configs/flux_vae'), **overrides}
+        vae = diffusers.AutoencoderKL.from_config(config).to(self.model_config['dtype'])
+        self.diffusers_pipeline.register_modules(vae=vae.eval().requires_grad_(False))
+
+    def init_random_text_encoder(self, i, **config):
+        """Text encoder i (CLIP-L, T5): config is a CLIPTextConfig / T5Config. The tokenizers are the ones ComfyUI
+        bundles."""
+        if i == 0:
+            model = transformers.CLIPTextModel(transformers.CLIPTextConfig(**config))
+            tokenizer = transformers.CLIPTokenizer.from_pretrained('submodules/ComfyUI/comfy/sd1_tokenizer')
+            names = ('text_encoder', 'tokenizer')
+        else:
+            model = transformers.T5EncoderModel(transformers.T5Config(**config))
+            tokenizer = transformers.T5TokenizerFast.from_pretrained('submodules/ComfyUI/comfy/text_encoders/t5_tokenizer')
+            names = ('text_encoder_2', 'tokenizer_2')
+        model = model.to(self.model_config['dtype']).eval().requires_grad_(False)
+        self.diffusers_pipeline.register_modules(**{names[0]: model, names[1]: tokenizer})
+
+    # dataset_v2.
+
+    def get_dataset_spec(self):
+        # References (control_path, Flux Kontext) are resized to the target size, as the legacy code did.
+        return self.default_dataset_spec()
+
+    def num_text_encoders(self):
+        return 2
+
+    def cache_fingerprint_options(self, component):
+        return {'weights': self.model_config['diffusers_path']}
+
+    def _text_encoder(self, i):
+        return self.text_encoder if i == 0 else self.text_encoder_2
+
+    def _spec_load_vae(self, device):
+        self.vae.to(device)
+
+    def _spec_unload_vae(self):
+        self.diffusers_pipeline.register_modules(vae=None)
+
+    def _spec_load_text_encoder(self, i, device):
+        self._text_encoder(i).to(device)
+
+    def _spec_unload_text_encoder(self, i):
+        self.diffusers_pipeline.register_modules(**{'text_encoder' if i == 0 else 'text_encoder_2': None})
+
+    def _spec_encode_text(self, i, batch):
+        # Not through get_text_encoders(), which would load both.
+        return self.get_call_text_encoder_fn(self._text_encoder(i))(batch.captions, batch.is_video)
+
+    def _spec_encode_latents(self, batch):
+        # uint8 [B, 3, 1, H, W] -> float [B, 3, H, W] in [0, 1], as the legacy preprocessing made them. References
+        # (Flux Kontext) are encoded the same way, into a list per item ([] without references). Caching batches items
+        # whose references have the same count and sizes.
+        vae = self.vae
+        latents = vae_encode(vae, batch.pixels.float().squeeze(2) / 255)
+        ref_latents = [[] for _ in batch.refs]
+        for j in range(len(batch.refs[0])):
+            refs = torch.stack([item_refs[j] for item_refs in batch.refs]).float().squeeze(2) / 255
+            for item_ref_latents, ref_latent in zip(ref_latents, vae_encode(vae, refs)):
+                item_ref_latents.append(ref_latent)
+        return {'latents': latents, 'ref_latents': ref_latents}
 
     def get_vae(self):
         return self.vae
@@ -237,6 +367,7 @@ class FluxPipeline(BasePipeline):
 
     def load_adapter_weights(self, adapter_path, fuse=False, fuse_weight=1.0):
         print(f'Loading adapter weights from path {adapter_path}')
+        adapter_path = str(adapter_path)
         if adapter_path.endswith('.safetensors'):
             safetensors_file = adapter_path
         else:
@@ -305,22 +436,27 @@ class FluxPipeline(BasePipeline):
         return fn
 
     def get_call_text_encoder_fn(self, text_encoder):
-        if text_encoder == self.text_encoder:
+        # Compared with the Diffusers pipeline's attributes: self.text_encoder etc. would load the encoder.
+        p = self.diffusers_pipeline
+        if text_encoder is p.text_encoder:
             def fn(caption, is_video):
                 # args are lists
                 assert not any(is_video)
-                return {'clip_embed': self._get_clip_prompt_embeds(prompt=caption, device=text_encoder.device)}
+                return {'clip_embed': p._get_clip_prompt_embeds(prompt=caption, device=text_encoder.device)}
             return fn
-        elif text_encoder == self.text_encoder_2:
+        elif text_encoder is p.text_encoder_2:
             def fn(caption, is_video):
                 # args are lists
                 assert not any(is_video)
-                return {'t5_embed': self._get_t5_prompt_embeds(prompt=caption, device=text_encoder.device)}
+                # dtype given: Diffusers' default reads CLIP's, which isn't loaded while caching T5.
+                return {'t5_embed': p._get_t5_prompt_embeds(prompt=caption, device=text_encoder.device,
+                                                            dtype=text_encoder.dtype)}
             return fn
         else:
             raise RuntimeError(f'Text encoder {text_encoder.__class__} does not have a function to call it')
 
     def prepare_inputs(self, inputs, timestep_quantile=None):
+        self.check_same_size_latents(inputs)
         latents = inputs['latents'].float()
         clip_embed = inputs['clip_embed']
         t5_embed = inputs['t5_embed']
@@ -378,28 +514,55 @@ class FluxPipeline(BasePipeline):
         target = rearrange(target, "b c (h ph) (w pw) -> b (h w) (c ph pw)", ph=2, pw=2)
         img_seq_len = torch.tensor(x_t.shape[1], device=x_t.device).repeat((bs,))
 
+        # Reference images (Flux Kontext), placed as ComfyUI's default ("offset") method does: position index 1,
+        # side by side in a 2D grid of positions that grows along its shorter side.
+        ref_latents = inputs.get('ref_latents')
         if 'control_latents' in inputs:
-            control_latents = inputs['control_latents'].float()
-            assert control_latents.shape == latents.shape
-            control_img_ids = self._prepare_latent_image_ids(bs, h // 2, w // 2, control_latents.device, control_latents.dtype)
-            # image ids are the same as latent ids with the first dimension set to 1 instead of 0
-            control_img_ids[..., 0] = 1
-            if control_img_ids.ndim == 2:
-                # This method must return tensors with batch dimension, since we proceed to split along batch dimension for pipelining.
-                control_img_ids = control_img_ids.unsqueeze(0).repeat((bs, 1, 1))
-            img_ids = torch.cat([img_ids, control_img_ids], dim=1)
-            control_latents = rearrange(control_latents, "b c (h ph) (w pw) -> b (h w) (c ph pw)", ph=2, pw=2)
-            x_t = torch.cat([x_t, control_latents], dim=1)
+            # The legacy dataset code: one reference per item, stacked.
+            ref_latents = [[control_latents] for control_latents in inputs['control_latents']]
+        num_refs = [len(item_refs) for item_refs in ref_latents] if ref_latents is not None else [0] * bs
+        # Items of a micro-batch can have different numbers of references (dataset directories with and without
+        # control_path share buckets). Missing ones are zeros, masked out as attention keys, so each item attends to
+        # exactly its own references. key_mask covers text and image tokens; empty when nothing is masked, so attention
+        # runs without a mask.
+        token_mask = [torch.ones((bs, x_t.shape[1]), dtype=torch.bool)]
+        ref_h, ref_w = 0, 0
+        for j in range(max(num_refs)):
+            template = next(item_refs[j] for item_refs in ref_latents if len(item_refs) > j)
+            ref = torch.stack([item_refs[j] if len(item_refs) > j else torch.zeros_like(template)
+                               for item_refs in ref_latents]).to(latents.device).float()
+            rh, rw = ref.shape[-2:]
+            h_offset, w_offset = 0, 0
+            if rh + ref_h > rw + ref_w:
+                w_offset = ref_w
+            else:
+                h_offset = ref_h
+            ref_h, ref_w = max(ref_h, rh + h_offset), max(ref_w, rw + w_offset)
+            ref_ids = self._prepare_latent_image_ids(bs, rh // 2, rw // 2, ref.device, ref.dtype)
+            ref_ids[..., 0] = 1
+            ref_ids[..., 1] += (h_offset + 1) // 2   # latent pixels -> patches, as ComfyUI rounds
+            ref_ids[..., 2] += (w_offset + 1) // 2
+            if ref_ids.ndim == 2:
+                ref_ids = ref_ids.unsqueeze(0).repeat((bs, 1, 1))
+            img_ids = torch.cat([img_ids, ref_ids], dim=1)
+            ref = rearrange(ref, "b c (h ph) (w pw) -> b (h w) (c ph pw)", ph=2, pw=2)
+            x_t = torch.cat([x_t, ref], dim=1)
+            token_mask.append(torch.tensor([n > j for n in num_refs])[:, None].expand(-1, ref.shape[1]))
+        if len(set(num_refs)) > 1:
+            key_mask = torch.cat([torch.ones((bs, t5_embed.shape[1]), dtype=torch.bool), *token_mask], dim=1)
+        else:
+            key_mask = torch.ones((bs, 0), dtype=torch.bool)
 
-        return (x_t, t5_embed, clip_embed, t, img_ids, txt_ids, guidance_vec, img_seq_len), (target, mask)
+        return (x_t, t5_embed, clip_embed, t, img_ids, txt_ids, guidance_vec, img_seq_len, key_mask), (target, mask)
 
     def to_layers(self):
         transformer = self.transformer
         layers = [EmbeddingWrapper(transformer.x_embedder, transformer.time_text_embed, transformer.context_embedder, transformer.pos_embed)]
         for i, block in enumerate(transformer.transformer_blocks):
             layers.append(TransformerWrapper(block, i, self.offloader_double))
+        num_single_blocks = len(transformer.single_transformer_blocks)
         for i, block in enumerate(transformer.single_transformer_blocks):
-            layers.append(SingleTransformerWrapper(block, i, self.offloader_single))
+            layers.append(SingleTransformerWrapper(block, i, self.offloader_single, is_last=i == num_single_blocks - 1))
         layers.append(OutputWrapper(transformer.norm_out, transformer.proj_out))
         return layers
 
@@ -453,6 +616,13 @@ class FluxPipeline(BasePipeline):
         self.offloader_single.prepare_block_devices_before_forward()
 
 
+def attention_kwargs(key_mask):
+    # key_mask: [B, text + image tokens], False for padded reference tokens; empty if there are none.
+    if key_mask.shape[1] == 0:
+        return None
+    return {'attention_mask': key_mask[:, None, None, :]}
+
+
 class EmbeddingWrapper(nn.Module):
     def __init__(self, x_embedder, time_text_embed, context_embedder, pos_embed):
         super().__init__()
@@ -468,7 +638,7 @@ class EmbeddingWrapper(nn.Module):
         for item in inputs:
             if torch.is_floating_point(item):
                 item.requires_grad_(True)
-        hidden_states, encoder_hidden_states, pooled_projections, timestep, img_ids, txt_ids, guidance, img_seq_len = inputs
+        hidden_states, encoder_hidden_states, pooled_projections, timestep, img_ids, txt_ids, guidance, img_seq_len, key_mask = inputs
         hidden_states = self.x_embedder(hidden_states)
         timestep = timestep.to(hidden_states.dtype) * 1000
         guidance = guidance.to(hidden_states.dtype) * 1000
@@ -484,7 +654,7 @@ class EmbeddingWrapper(nn.Module):
             img_ids = img_ids[0]
         ids = torch.cat((txt_ids, img_ids), dim=0)
         freqs_cos, freqs_sin = self.pos_embed(ids)
-        return make_contiguous(hidden_states, encoder_hidden_states, temb, freqs_cos, freqs_sin, img_seq_len)
+        return make_contiguous(hidden_states, encoder_hidden_states, temb, freqs_cos, freqs_sin, img_seq_len, key_mask)
 
 
 class TransformerWrapper(nn.Module):
@@ -496,7 +666,7 @@ class TransformerWrapper(nn.Module):
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        hidden_states, encoder_hidden_states, temb, freqs_cos, freqs_sin, img_seq_len = inputs
+        hidden_states, encoder_hidden_states, temb, freqs_cos, freqs_sin, img_seq_len, key_mask = inputs
 
         self.offloader.wait_for_block(self.block_idx)
         encoder_hidden_states, hidden_states = self.block(
@@ -504,22 +674,26 @@ class TransformerWrapper(nn.Module):
             encoder_hidden_states=encoder_hidden_states,
             temb=temb,
             image_rotary_emb=(freqs_cos, freqs_sin),
+            joint_attention_kwargs=attention_kwargs(key_mask),
         )
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
-        return make_contiguous(hidden_states, encoder_hidden_states, temb, freqs_cos, freqs_sin, img_seq_len)
+        return make_contiguous(hidden_states, encoder_hidden_states, temb, freqs_cos, freqs_sin, img_seq_len, key_mask)
 
 
 class SingleTransformerWrapper(nn.Module):
-    def __init__(self, block, block_idx, offloader):
+    def __init__(self, block, block_idx, offloader, is_last=False):
         super().__init__()
         self.block = block
         self.block_idx = block_idx
         self.offloader = offloader
+        # The last block sends only what OutputWrapper uses: with pipeline parallelism, every float tensor sent to the
+        # next stage must get a gradient from it.
+        self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        hidden_states, encoder_hidden_states, temb, freqs_cos, freqs_sin, img_seq_len = inputs
+        hidden_states, encoder_hidden_states, temb, freqs_cos, freqs_sin, img_seq_len, key_mask = inputs
 
         self.offloader.wait_for_block(self.block_idx)
         encoder_hidden_states, hidden_states = self.block(
@@ -527,10 +701,13 @@ class SingleTransformerWrapper(nn.Module):
             encoder_hidden_states=encoder_hidden_states,
             temb=temb,
             image_rotary_emb=(freqs_cos, freqs_sin),
+            joint_attention_kwargs=attention_kwargs(key_mask),
         )
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
-        return make_contiguous(hidden_states, encoder_hidden_states, temb, freqs_cos, freqs_sin, img_seq_len)
+        if self.is_last:
+            return make_contiguous(hidden_states, temb, img_seq_len)
+        return make_contiguous(hidden_states, encoder_hidden_states, temb, freqs_cos, freqs_sin, img_seq_len, key_mask)
 
 
 class OutputWrapper(nn.Module):
@@ -541,7 +718,7 @@ class OutputWrapper(nn.Module):
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        hidden_states, encoder_hidden_states, temb, freqs_cos, freqs_sin, img_seq_len = inputs
+        hidden_states, temb, img_seq_len = inputs
         img_seq_len = img_seq_len[0].item()
         hidden_states = hidden_states[:, :img_seq_len, ...]
         hidden_states = self.norm_out(hidden_states, temb)

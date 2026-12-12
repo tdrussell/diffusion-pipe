@@ -43,8 +43,10 @@ def _single_safetensors(save_dir):
     return files[0], safetensors.torch.load_file(files[0])
 
 
-def check_adapter_saving(model, tmp_path, key_prefix, save_dtype=torch.float16, peft_config=True):
-    """Save the model's adapter (configure_adapter must have run) and load it back with load_adapter_weights.
+def check_adapter_saving(model, tmp_path, key_prefix, save_dtype=torch.float16, peft_config=True, load_back=None):
+    """Save the model's adapter (configure_adapter must have run) and load it back with load_adapter_weights; or with
+    load_back(save_dir), which returns a model with the adapter loaded (for models that load adapters into a fresh
+    model only).
 
     Checks: one .safetensors file plus PEFT's adapter_config.json (if peft_config; Diffusers' save_lora_weights doesn't
     write it); one key per trainable parameter, named
@@ -72,14 +74,27 @@ def check_adapter_saving(model, tmp_path, key_prefix, save_dtype=torch.float16, 
         assert saved[key].dtype == save_dtype, f'{key}: {saved[key].dtype}, expected {save_dtype}'
         assert torch.equal(saved[key], snapshot[name].cpu().to(save_dtype)), key
 
-    with torch.no_grad():
-        for p in trainable:
-            p.zero_()
-    model.load_adapter_weights(save_dir)
-    for p in trainable:
-        key = key_prefix + p.original_name.replace('.default', '')
-        assert torch.equal(p.detach().cpu(), saved[key].to(p.dtype)), f'{p.original_name} not loaded back'
+    if load_back is None:
+        with torch.no_grad():
+            for p in trainable:
+                p.zero_()
+        model.load_adapter_weights(save_dir)
+        loaded = model
+    else:
+        loaded = load_back(save_dir)
+    params = {p.original_name: p for p in _layer_modules(loaded).parameters()}
+    for key, name in expected.items():
+        assert name in params, f'{name} not in the model the adapter was loaded into'
+        assert torch.equal(params[name].detach().cpu(), saved[key].to(params[name].dtype)), f'{name} not loaded back'
     return saved
+
+
+def save_full_model(model, tmp_path, save_dtype=torch.bfloat16):
+    """Save the full diffusion model, as a full fine-tune does, into one .safetensors file. Returns its path, its state
+    dict and the pipeline layers. For models that save in another format than their parameter names."""
+    save_dir, pipeline_model = _save(model, tmp_path, is_adapter=False, save_dtype=save_dtype)
+    path, saved = _single_safetensors(save_dir)
+    return path, saved, pipeline_model
 
 
 def check_full_model_saving(model, tmp_path, key_prefix, save_dtype=torch.bfloat16):
@@ -89,8 +104,7 @@ def check_full_model_saving(model, tmp_path, key_prefix, save_dtype=torch.bfloat
     its name in the diffusion model; values in save_dtype. Returns the saved file's path and state dict, to load it back the
     model's own way.
     """
-    save_dir, pipeline_model = _save(model, tmp_path, is_adapter=False, save_dtype=save_dtype)
-    path, saved = _single_safetensors(save_dir)
+    path, saved, pipeline_model = save_full_model(model, tmp_path, save_dtype)
 
     # Parameters without original_name are not the diffusion model's (e.g. a text encoder run inside a layer).
     params = {p.original_name: p for p in pipeline_model.parameters() if hasattr(p, 'original_name')}

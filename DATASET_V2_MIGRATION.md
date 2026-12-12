@@ -432,7 +432,7 @@ what they cover.
 | `hunyuan-video` | Video | not started |
 | `hunyuan_video_15` | Video | not started |
 | `wan` | Video | not started |
-| `flux` | Edit / reference images | not started |
+| `flux` | Edit / reference images | done |
 | `qwen_image` | Edit / reference images | not started |
 | `flux2` | Edit / reference images | not started |
 | `ltx2` | Audio/video | not started |
@@ -628,6 +628,39 @@ Done, on the generic spec; `test_chroma.py`. What came up:
 - Random init: the modulation layout is fixed (344 rows for 19 double and 38 single blocks), so a tiny model works
   with at most that many blocks.
 - Test harness: `test_dataset_path` checks only the batch size of the first model input (Chroma packs latents).
+
+### Flux / Flux Kontext (2026-12-12)
+
+Done, on the generic spec with its own `_spec_encode_latents` for references; `test_flux.py`. What came up:
+- **Lazy components**, as for Chroma: the constructor loaded the transformer and the whole Diffusers pipeline. Now
+  the VAE, CLIP-L and T5 (each with its tokenizer) load on first access, and the transformer (with
+  `bypass_guidance_embedding`, `fuse_adapters` and the dtype casts) in `load_diffusion_model()`. The same
+  `__getattr__` unpickling guard and `__getstate__` without the offloaders. `get_call_text_encoder_fn` compares with
+  the Diffusers pipeline's attributes (`self.text_encoder` would load CLIP), and T5 gets its dtype passed: Diffusers'
+  `_get_t5_prompt_embeds` otherwise reads CLIP's dtype, and CLIP is unloaded while T5 caches (crashed caching).
+- **References (control_path)**: `RefSizing('match_target')`, as the legacy code resized the control image to the
+  target. The latent record always has `ref_latents`, a list per item (`[]` without references), so directories with
+  and without `control_path` collate together. `prepare_inputs` still accepts the legacy `control_latents` (stacked,
+  one per item) while the legacy path exists. The differential test checks reference preprocessing and encoding
+  against the legacy code.
+- **New: several references per item** (`control_path` as a list in dataset_v2). Positions as ComfyUI's default
+  ("offset") method, which chained ReferenceLatent nodes use: index 1, side by side along the shorter side. One
+  reference gets the same positions as before (index 1, no offset).
+- **New: mixed reference counts in a micro-batch.** The legacy code built every batch from one directory; dataset_v2
+  batches are bucket-pure but mix directories, so the documented setup (an edit directory next to a t2i directory)
+  can put items with and without a reference in one micro-batch. Missing references are zero latents masked out as
+  attention keys (`key_mask`, a bool tensor through the layers; zero-width when nothing is masked, so the common case
+  runs attention without a mask). `test_missing_references_are_invisible`: differences ~0.05 with the mask (bfloat16
+  rounding; outputs ~5), ~0.6-1 without. Not verified with real pipeline parallelism over DeepSpeed (the stage
+  boundary test passes; NCCL sends a zero-width bool tensor fine).
+- **Bug fixed: pipeline parallelism would crash.** The last single block sent the text states and RoPE tensors, which
+  `OutputWrapper` ignores. It now sends only what `OutputWrapper` uses.
+- `load_adapter_weights` accepts a `Path`. It creates the LoRA itself (Diffusers' `load_lora_weights`, which
+  `configure_adapter` skips for `init_from_existing`), so the saving test loads the adapter into a fresh model
+  (`check_adapter_saving(load_back=...)`). Full models are saved in the BFL format: the test loads the saved state dict
+  strictly into ComfyUI's Flux module of the same size (after ComfyUI's key renaming; built, never run).
+- **Text vs ComfyUI (noted, not changed):** T5 is padded and truncated to 512 tokens (Diffusers' default) and the DiT
+  has no text mask, so it attends to the padding. ComfyUI pads T5 to at least 256 and doesn't truncate. As for SD3.
 
 ## Phase 3: remove the legacy path
 
