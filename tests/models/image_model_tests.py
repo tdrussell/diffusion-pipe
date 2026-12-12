@@ -39,11 +39,13 @@ class ImageModelTests:
     # 1 for an image model with a video VAE: latents [B, C, 1, H, W].
     latent_frames = None
     text_dim = None                   # the tiny text encoder's hidden size
-    # The text encoder function's output keys: embeddings and attention mask.
+    # The text encoder function's output keys: embeddings and attention mask. text_mask_key None: no mask, the
+    # padding (zeros) is part of the input, as at inference; needs text_seq_len.
     text_embeds_key, text_mask_key = 'text_embeds_0', 'attention_mask_0'
     # None: the text encoder pads to the longest caption of the batch it encodes, so cached embeddings differ in length.
     # An int: it pads every caption to this length.
     text_seq_len = None
+    supports_full_fine_tune_saving = True
     unused_params = set()             # diffusion model parameters the model knowingly never uses in training
     # test_text_padding_is_invisible_to_diffusion_model's tolerance. bfloat16 rounding differs between sequence
     # lengths, more so for tiny random models with large activations.
@@ -51,6 +53,7 @@ class ImageModelTests:
     float32_vae = False               # the VAE runs in float32 (see test_v2_encoding_matches_legacy)
     # Saved key prefixes. The defaults are ComfyUI's format.
     adapter_key_prefix = 'diffusion_model.'
+    adapter_peft_config = True        # PEFT's adapter_config.json is saved next to the adapter
     full_model_key_prefix = ''
 
     def init_random_diffusion_model(self, model):
@@ -126,7 +129,15 @@ class ImageModelTests:
         masks = torch.zeros(len(lengths), self.text_seq_len, dtype=torch.int64)
         for i, n in enumerate(lengths):
             masks[i, :n] = 1
+        if self.text_mask_key is None:
+            return {self.text_embeds_key: embeds * masks[..., None]}   # zeros at the padding
         return {self.text_embeds_key: embeds, self.text_mask_key: masks}
+
+    def text_mask(self, out):
+        """The text attention mask in a text encoder output or batch: without text_mask_key, the nonzero rows."""
+        if self.text_mask_key is None:
+            return (out[self.text_embeds_key] != 0).any(-1).long()
+        return out[self.text_mask_key]
 
     def make_batch(self, with_mask, lengths=(5, 40)):
         """A hand-built collated batch in the format the dataset produces from cache."""
@@ -194,7 +205,7 @@ class ImageModelTests:
         assert batch['mask'].shape == (BATCH_SIZE, pixel_h, pixel_w) and batch['mask'].dtype == torch.float32
         assert batch['mask'][0].min() == 0 and (batch['mask'][1] == 1).all()
         # Encoded together, so padded to the same length and stacked.
-        text_embeds, attention_mask = batch[self.text_embeds_key], batch[self.text_mask_key]
+        text_embeds, attention_mask = batch[self.text_embeds_key], self.text_mask(batch)
         assert text_embeds.shape[0] == BATCH_SIZE and text_embeds.shape[2] == self.text_dim
         assert attention_mask.shape == text_embeds.shape[:2]
         lengths = attention_mask.sum(1)
@@ -218,16 +229,16 @@ class ImageModelTests:
         torch.manual_seed(0)
         model = self.make_model('lora', with_encoders=True)
         call_text_encoder = model.get_call_text_encoder_fn(model.get_text_encoders()[0])
-        embeds_key, mask_key = self.text_embeds_key, self.text_mask_key
+        embeds_key = self.text_embeds_key
 
         together = call_text_encoder(CAPTIONS, [False] * len(CAPTIONS))
         for i, caption in enumerate(CAPTIONS):
             out = call_text_encoder([caption], [False])
-            alone_mask = out[mask_key][0].bool()
+            alone_mask = self.text_mask(out)[0].bool()
             alone = out[embeds_key][0][alone_mask.to(out[embeds_key].device)]
             if self.text_seq_len is None:
                 assert alone_mask.all(), 'a caption encoded alone has no padding'
-            mask = together[mask_key][i].bool().to(alone.device)
+            mask = self.text_mask(together)[i].bool().to(alone.device)
             assert mask.sum() == len(alone), f'caption {i}: {mask.sum()} unmasked tokens, {len(alone)} alone'
             torch.testing.assert_close(together[embeds_key][i].to(alone.device)[mask], alone, atol=1e-2, rtol=1e-2)
 
@@ -236,6 +247,8 @@ class ImageModelTests:
         # Batch A: item 0's caption is padded to item 1's length (or to text_seq_len). Batch B: every caption is cut to
         # item 0's length (item 1 keeps its first tokens), so item 0 has no padding, as at inference. Same latents and
         # seed, so the same noise and timesteps.
+        if self.text_mask_key is None:
+            pytest.skip('no text mask: the padding is part of the input, as at inference')
         torch.manual_seed(0)
         model = self.make_model('lora')
         padded = self.make_batch(with_mask=False)
@@ -313,10 +326,13 @@ class ImageModelTests:
     def test_adapter_saving(self, tmp_path):
         torch.manual_seed(0)
         model = self.make_model('lora')
-        saved = check_adapter_saving(model, tmp_path, key_prefix=self.adapter_key_prefix)
+        saved = check_adapter_saving(model, tmp_path, key_prefix=self.adapter_key_prefix,
+                                     peft_config=self.adapter_peft_config)
         assert any('lora_A' in k for k in saved) and any('lora_B' in k for k in saved)
 
     def test_full_model_saving(self, tmp_path):
+        if not self.supports_full_fine_tune_saving:
+            pytest.skip('the model has no save_model')
         torch.manual_seed(0)
         model = self.make_model('full')
         # Not loaded back: ComfyUI recognizes models by their real sizes.

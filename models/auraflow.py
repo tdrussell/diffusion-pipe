@@ -8,7 +8,7 @@ import diffusers
 from accelerate import init_empty_weights
 from accelerate.utils import set_module_tensor_to_device
 
-from models.base import BasePipeline, make_contiguous
+from models.base import BasePipeline, make_contiguous, randomize_parameters
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, iterate_safetensors, load_state_dict
 from utils.offloading import ModelOffloader
 
@@ -26,34 +26,103 @@ class AuraFlowPipeline(BasePipeline):
         self.model_config = self.config['model']
         self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
         self.max_sequence_length = self.model_config['max_sequence_length']
-        dtype = self.model_config['dtype']
-
-        with open('configs/auraflow/vae_config.json') as f:
-            vae_config = json.load(f)
-        with init_empty_weights():
-            vae = diffusers.AutoencoderKL.from_config(vae_config)
-        for key, tensor in iterate_safetensors(self.model_config['vae_path']):
-            set_module_tensor_to_device(vae, key, device='cpu', dtype=dtype, value=tensor)
 
         tokenizer = transformers.AutoTokenizer.from_pretrained('configs/auraflow/tokenizer', local_files_only=True)
 
-        text_encoder_config = transformers.UMT5Config.from_pretrained('configs/auraflow/text_encoder', local_files_only=True)
-        with init_empty_weights():
-            text_encoder = transformers.UMT5EncoderModel(text_encoder_config)
-        for key, tensor in iterate_safetensors(self.model_config['text_encoder_path']):
-            set_module_tensor_to_device(text_encoder, key, device='cpu', dtype=dtype, value=tensor)
-        text_encoder.requires_grad_(False)
-
+        # The VAE and text encoder load lazily, on first access of self.vae / self.text_encoder: cache_dataset.py builds
+        # this object only for its dataset spec, and pickles it into one process per GPU. Training from cache never
+        # loads them.
         self.diffusers_pipeline = diffusers.AuraFlowPipeline(
             scheduler=None,
-            vae=vae,
-            text_encoder=text_encoder,
+            vae=None,
+            text_encoder=None,
             tokenizer=tokenizer,
             transformer=None,
         )
 
     def __getattr__(self, name):
+        # Only for attributes this object lacks. Not dunders, and not before __init__ / unpickling has set
+        # diffusers_pipeline (pickle looks up __setstate__ on an empty instance).
+        if name.startswith('__') or 'diffusers_pipeline' not in self.__dict__:
+            raise AttributeError(name)
         return getattr(self.diffusers_pipeline, name)
+
+    @property
+    def vae(self):
+        if self.diffusers_pipeline.vae is None:
+            with open('configs/auraflow/vae_config.json') as f:
+                vae_config = json.load(f)
+            with init_empty_weights():
+                vae = diffusers.AutoencoderKL.from_config(vae_config)
+            for key, tensor in iterate_safetensors(self.model_config['vae_path']):
+                set_module_tensor_to_device(vae, key, device='cpu', dtype=self.model_config['dtype'], value=tensor)
+            self.diffusers_pipeline.register_modules(vae=vae.requires_grad_(False))
+        return self.diffusers_pipeline.vae
+
+    @property
+    def text_encoder(self):
+        if self.diffusers_pipeline.text_encoder is None:
+            text_encoder_config = transformers.UMT5Config.from_pretrained('configs/auraflow/text_encoder', local_files_only=True)
+            with init_empty_weights():
+                text_encoder = transformers.UMT5EncoderModel(text_encoder_config)
+            for key, tensor in iterate_safetensors(self.model_config['text_encoder_path']):
+                set_module_tensor_to_device(text_encoder, key, device='cpu', dtype=self.model_config['dtype'], value=tensor)
+            self.diffusers_pipeline.register_modules(text_encoder=text_encoder.requires_grad_(False))
+        return self.diffusers_pipeline.text_encoder
+
+    def free_vae_and_te(self):
+        self.diffusers_pipeline.register_modules(vae=None, text_encoder=None)
+
+    # Randomly initialized components for tests, in place of loading weight files. Weights come from torch's global
+    # RNG.
+
+    def init_random_diffusion_model(self, **overrides):
+        """overrides change the transformer config (configs/auraflow/transformer_config.json); the defaults are the
+        real sizes. caption_projection_dim = num_attention_heads * attention_head_dim, joint_attention_dim = the
+        text encoder's d_model."""
+        with open('configs/auraflow/transformer_config.json') as f:
+            config = {**json.load(f), **overrides}
+        transformer = diffusers.AuraFlowTransformer2DModel.from_config(config)
+        randomize_parameters(transformer)
+        self._setup_transformer(transformer.to(self.model_config['dtype']))
+
+    def init_random_vae(self, **overrides):
+        """overrides change the SDXL VAE's config (configs/auraflow/vae_config.json), e.g. block_out_channels."""
+        with open('configs/auraflow/vae_config.json') as f:
+            config = {**json.load(f), **overrides}
+        vae = diffusers.AutoencoderKL.from_config(config).to(self.model_config['dtype'])
+        self.diffusers_pipeline.register_modules(vae=vae.eval().requires_grad_(False))
+
+    def init_random_text_encoder(self, **overrides):
+        """overrides change the UMT5 config (configs/auraflow/text_encoder), e.g. d_model."""
+        config = transformers.UMT5Config.from_pretrained('configs/auraflow/text_encoder', local_files_only=True, **overrides)
+        text_encoder = transformers.UMT5EncoderModel(config).to(self.model_config['dtype'])
+        self.diffusers_pipeline.register_modules(text_encoder=text_encoder.eval().requires_grad_(False))
+
+    # dataset_v2.
+
+    def get_dataset_spec(self):
+        return self.default_dataset_spec()
+
+    def num_text_encoders(self):
+        return 1
+
+    def cache_fingerprint_options(self, component):
+        if component == 'vae':
+            return {'weights': self.model_config['vae_path']}
+        return {'weights': self.model_config['text_encoder_path'], 'max_sequence_length': self.max_sequence_length}
+
+    def _spec_load_vae(self, device):
+        self.vae.to(device)
+
+    def _spec_unload_vae(self):
+        self.diffusers_pipeline.register_modules(vae=None)
+
+    def _spec_load_text_encoder(self, i, device):
+        self.text_encoder.to(device)
+
+    def _spec_unload_text_encoder(self, i):
+        self.diffusers_pipeline.register_modules(text_encoder=None)
 
     def load_diffusion_model(self):
         dtype = self.model_config['dtype']
@@ -72,6 +141,9 @@ class AuraFlowPipeline(BasePipeline):
             dtype_to_use = dtype if any(keyword in key for keyword in KEEP_IN_HIGH_PRECISION) or tensor.ndim == 1 else transformer_dtype
             set_module_tensor_to_device(transformer, key, device='cpu', dtype=dtype_to_use, value=tensor)
 
+        self._setup_transformer(transformer)
+
+    def _setup_transformer(self, transformer):
         transformer.train()
         self.diffusers_pipeline.transformer = transformer
 
@@ -104,6 +176,7 @@ class AuraFlowPipeline(BasePipeline):
         return fn
 
     def prepare_inputs(self, inputs, timestep_quantile=None):
+        self.check_same_size_latents(inputs)
         latents = inputs['latents'].float()
         mask = inputs['mask']
         prompt_embeds = inputs['prompt_embeds']

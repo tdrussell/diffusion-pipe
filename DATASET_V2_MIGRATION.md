@@ -424,7 +424,7 @@ what they cover.
 | `qwen_image21` | ComfyPipeline image | done |
 | `moss_image` | ComfyPipeline image | done |
 | `krea2` | ComfyPipeline image | done |
-| `auraflow` | BasePipeline image | not started |
+| `auraflow` | BasePipeline image | done |
 | `chroma` | BasePipeline image | not started |
 | `hunyuan_image` | BasePipeline image | not started |
 | `lumina_2` | BasePipeline image | done |
@@ -547,6 +547,30 @@ Done, on the generic spec; `test_lumina_2.py`. The first BasePipeline model. Wha
   through `randomize_parameters`. `norm_final` is unused (kept only so saved models have the key ComfyUI expects).
 - **Needs flash-attn**: the vendored Lumina 2 code imports it. `test_lumina_2.py` skips without it. The venv here
   doesn't have it; the tests ran with a build in a scratch directory on `PYTHONPATH`.
+
+### AuraFlow (2026-12-12)
+
+Done, on the generic spec; `test_auraflow.py`. What came up:
+- **Lazy VAE and text encoder**, as for Lumina 2: the constructor loaded both. They now load on first access of
+  `self.vae` / `self.text_encoder` (properties that fill the Diffusers pipeline's slots), and caching drops them after
+  use. The transformer already loaded in `load_diffusion_model()`.
+- **Bug fixed (dataset_v2 only): the spec couldn't be unpickled.** `__getattr__` forwards to `self.diffusers_pipeline`;
+  on an empty instance (pickle looks up `__setstate__` before restoring `__dict__`) that recursed forever, so
+  `cache_dataset.py` would have crashed. It now raises `AttributeError` for dunders and before `diffusers_pipeline`
+  is set. `test_spec_pickles` fails without it. (`sd3` has the same `__getattr__`.)
+- Text: matches ComfyUI inference for base AuraFlow. Every caption is padded to `max_sequence_length` with zeroed
+  embeddings and the model has no text mask, so the padding is part of the input; ComfyUI also pads to at least 256
+  tokens and zeroes the padding. Token IDs are the same as ComfyUI's tokenizer (EOS 2, pad 1), except a leading
+  double space. No micro-batch padding to get wrong (fixed length), so the diffusion padding test is skipped.
+- **Open question (not changed): Pony V7 with `max_sequence_length = 768`** (as the docs suggest) trains on 768
+  tokens of padding, but ComfyUI inference pads to 256 (or the caption length if longer), and the model attends to
+  the padding. Captions over `max_sequence_length` are truncated in training; ComfyUI doesn't truncate.
+- Timestep (t in [0, 1], times 1000, cos first) and output (noise - x0, no sign flip) match ComfyUI.
+- The fingerprint of the text embeddings includes `max_sequence_length`.
+- Test harness: `text_mask_key = None` for text without a mask (the padding tests derive it from the nonzero rows,
+  the diffusion one is skipped); `supports_full_fine_tune_saving = False` (AuraFlow has no `save_model`);
+  `adapter_peft_config = False` (Diffusers' `save_lora_weights` writes no `adapter_config.json`); the saving helpers
+  skip plain functions in `to_layers()`.
 
 ## Phase 3: remove the legacy path
 

@@ -19,10 +19,15 @@ from utils.saver import Saver
 _ENGINE = SimpleNamespace(grid=SimpleNamespace(get_data_parallel_rank=lambda: 0, get_pipe_parallel_rank=lambda: 0))
 
 
+def _layer_modules(model):
+    # to_layers() can include plain functions (PipelineModule takes them); they have no parameters.
+    return nn.ModuleList([layer for layer in model.to_layers() if isinstance(layer, nn.Module)])
+
+
 def _save(model, tmp_path, is_adapter, save_dtype):
     config_path = tmp_path / 'train.toml'   # Saver copies the training config next to the saved model
     config_path.write_text('# training config\n')
-    pipeline_model = nn.ModuleList(model.to_layers())
+    pipeline_model = _layer_modules(model)
     saver = Saver(SimpleNamespace(config=str(config_path)), {'save_dtype': save_dtype}, is_adapter, tmp_path / 'saved',
                   model, train_dataloader=None, model_engine=_ENGINE, pipeline_model=pipeline_model)
     saver.save_model('test')
@@ -38,15 +43,16 @@ def _single_safetensors(save_dir):
     return files[0], safetensors.torch.load_file(files[0])
 
 
-def check_adapter_saving(model, tmp_path, key_prefix, save_dtype=torch.float16):
+def check_adapter_saving(model, tmp_path, key_prefix, save_dtype=torch.float16, peft_config=True):
     """Save the model's adapter (configure_adapter must have run) and load it back with load_adapter_weights.
 
-    Checks: one .safetensors file plus PEFT's adapter_config.json; one key per trainable parameter, named
+    Checks: one .safetensors file plus PEFT's adapter_config.json (if peft_config; Diffusers' save_lora_weights doesn't
+    write it); one key per trainable parameter, named
     key_prefix + its name in the diffusion model with PEFT's '.default' removed (what ComfyUI loads); values in
     save_dtype; and load_adapter_weights puts the saved values back into the same parameters.
     Returns the saved state dict.
     """
-    pipeline_model = nn.ModuleList(model.to_layers())
+    pipeline_model = _layer_modules(model)
     trainable = [p for p in pipeline_model.parameters() if p.requires_grad]
     assert trainable, 'no trainable parameters'
     # LoRA B starts at zero; give every adapter weight a distinct nonzero value so the round trip means something.
@@ -56,7 +62,7 @@ def check_adapter_saving(model, tmp_path, key_prefix, save_dtype=torch.float16):
     snapshot = {p.original_name: p.detach().clone() for p in trainable}
 
     save_dir, _ = _save(model, tmp_path, is_adapter=True, save_dtype=save_dtype)
-    assert (save_dir / 'adapter_config.json').exists()
+    assert (save_dir / 'adapter_config.json').exists() == peft_config
     _, saved = _single_safetensors(save_dir)
 
     expected = {key_prefix + name.replace('.default', ''): name for name in snapshot}
