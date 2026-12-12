@@ -21,11 +21,6 @@ class TestZImage(ComfyImageModelTests):
     latent_channels = 16
     spatial_compression = 8
     text_dim = TEXT_DIM
-    # Pads captions to a multiple of 32 tokens, which ZImagePipeline disables (shapes must not vary between
-    # micro-batches for pipeline parallelism).
-    unused_params = {'cap_pad_token'}
-    # Image positions start after the padded caption length (DATASET_V2_MIGRATION.md, Z-Image).
-    known_text_padding_deviation = 'image positions start after the longest caption of the micro-batch'
 
     def init_random_diffusion_model(self, model):
         # ComfyUI's Z-Image final layer needs dim >= 256. Head size dim / n_heads = sum(axes_dims) = 128.

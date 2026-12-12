@@ -219,25 +219,22 @@ class InitialLayer(nn.Module):
         pH = pW = self.patch_size
         device = x.device
 
-        # The dynamic padding breaks pipeline parallelism because tensor shapes are different between micro batches. So just
-        # disable it. It has no measureable effect on validation loss so I think this is okay to do.
-
-        # if self.pad_tokens_multiple is not None:
-        #     cap_feats_list = []
-        #     for cap_feats_single, cap_mask_single in zip(cap_feats, cap_mask):
-        #         cap_feats_single = cap_feats_single[cap_mask_single]
-        #         pad_extra = (-cap_feats_single.shape[0]) % self.pad_tokens_multiple
-        #         cap_feats_single = torch.cat((cap_feats_single, self.cap_pad_token.to(device=device, dtype=cap_feats.dtype, copy=True).repeat(pad_extra, 1)), dim=0)
-        #         cap_feats_list.append(cap_feats_single)
-
-        #     cap_item_seqlens = [len(_) for _ in cap_feats_list]
-        #     assert all(_ % self.pad_tokens_multiple == 0 for _ in cap_item_seqlens)
-        #     cap_max_item_seqlen = max(cap_item_seqlens)
-        #     cap_feats = pad_sequence(cap_feats_list, batch_first=True, padding_value=0.0)
-        #     cap_mask = torch.zeros((bsz, cap_max_item_seqlen), dtype=torch.bool, device=device)
-        #     for i, seq_len in enumerate(cap_item_seqlens):
-        #         cap_mask[i, :seq_len] = 1
-
+        # As ComfyUI inference, which encodes one caption at a time: each caption is padded with the learned
+        # cap_pad_token to a multiple of pad_tokens_multiple, attended to like text, and the image positions start
+        # after that. Captions of the micro-batch are then padded with zeros to the longest, masked out. So a sample's
+        # result doesn't depend on the other captions of its micro-batch. (Shapes vary between micro-batches;
+        # train.py's pipeline has dynamic_shape=True.)
+        cap_feats_list = []
+        for cap_feats_single, cap_mask_single in zip(cap_feats, cap_mask):
+            cap_feats_single = cap_feats_single[cap_mask_single]
+            if self.pad_tokens_multiple is not None:
+                pad_extra = (-cap_feats_single.shape[0]) % self.pad_tokens_multiple
+                pad = self.cap_pad_token.to(device=device, dtype=cap_feats_single.dtype, copy=True).repeat(pad_extra, 1)
+                cap_feats_single = torch.cat((cap_feats_single, pad), dim=0)
+            cap_feats_list.append(cap_feats_single)
+        cap_lens = torch.tensor([len(f) for f in cap_feats_list], dtype=torch.float32, device=device)
+        cap_feats = pad_sequence(cap_feats_list, batch_first=True, padding_value=0.0)
+        cap_mask = torch.arange(cap_feats.shape[1], device=device).view(1, -1) < cap_lens.view(-1, 1)
         cap_mask = cap_mask.view(bsz, 1, 1, -1)  # for PyTorch SDPA
 
         cap_pos_ids = torch.zeros(bsz, cap_feats.shape[1], 3, dtype=torch.float32, device=device)
@@ -248,7 +245,7 @@ class InitialLayer(nn.Module):
 
         H_tokens, W_tokens = H // pH, W // pW
         x_pos_ids = torch.zeros((bsz, x.shape[1], 3), dtype=torch.float32, device=device)
-        x_pos_ids[:, :, 0] = cap_feats.shape[1] + 1
+        x_pos_ids[:, :, 0] = cap_lens.view(bsz, 1) + 1
         x_pos_ids[:, :, 1] = torch.arange(H_tokens, dtype=torch.float32, device=device).view(-1, 1).repeat(1, W_tokens).flatten()
         x_pos_ids[:, :, 2] = torch.arange(W_tokens, dtype=torch.float32, device=device).view(1, -1).repeat(H_tokens, 1).flatten()
 

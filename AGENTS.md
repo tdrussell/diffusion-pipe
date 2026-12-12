@@ -39,7 +39,7 @@ Notes for AI agents working in diffusion-pipe: a DeepSpeed pipeline-parallel tra
 - `prepare_inputs(inputs, timestep_quantile=None)` returns `(model_inputs_tuple, (target, mask))`. `timestep_quantile` is used by eval to get deterministic timesteps.
 - `to_layers()` returns a list of `nn.Module`s that each take and return a **tuple of tensors** (wrap outputs in `make_contiguous`). These tuples are sent between GPUs by pipeline parallelism, so:
   - only tensors, no Python objects (convert sizes etc. to tensors and back, as `z_image.py` does);
-  - shapes must be consistent across micro-batches (dynamic padding is deliberately disabled in some models for this reason);
+  - shapes may differ between micro-batches: `train.py` builds the `PipelineModule` with `dynamic_shape=True` (since `1912d5e`), and dataset_v2 relies on it (`prepare_inputs` runs per micro-batch, so e.g. caption lengths differ). Some models still disable dynamic padding from before that; Z-Image no longer does;
   - floating-point inputs to the first layer get `requires_grad_(True)` so activation checkpointing works;
   - with `pipeline_stages > 1`, every floating-point tensor in a layer's output must require grad and must get a gradient from the layers after it. A float that later layers only pass along, or that the next layer ignores, crashes DeepSpeed (`assert buffer.grad is not None` in `_exec_send_grads`). So pass only what later layers use. `tests/models/training_step.py:check_pipeline_stage_boundaries` checks this on one GPU.
 - Block swapping: implement `enable_block_swap`, `prepare_block_swap_training`, `prepare_block_swap_inference` using `ModelOffloader`.

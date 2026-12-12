@@ -337,18 +337,21 @@ Done, as the first `ComfyPipeline` model: `get_dataset_spec()` returns `default_
 - Bug fixed: with pipeline parallelism, a stage boundary right before `FinalLayer` would crash DeepSpeed:
   `freqs_cis` requires grad and `FinalLayer` ignores it. The last `TransformerLayer` now passes only what
   `FinalLayer` uses.
-- `cap_pad_token` never gets a gradient in a full fine-tune (Z-Image's caption padding is disabled for pipeline
-  parallelism). Left trainable: freezing it would change the optimizer's parameter groups of existing checkpoints.
-  `check_gradients(params, unused=...)` lists it.
+- `cap_pad_token` never got a gradient in a full fine-tune, because Z-Image's caption padding was disabled. That
+  padding is back now (see the padding bullet below), so it does.
 - Latents match the legacy code exactly (the VAE function casts pixels to bfloat16 first).
 - A saved full Z-Image model can't be loaded back in the test (ComfyUI recognizes Z-Image by its real width).
 - Not verified with real weights: needs a real caching and training run.
-- **Open, needs a decision (found with the Ernie port's padding test): padding a caption changes Z-Image's
-  prediction.** Image positions start after the micro-batch's longest caption (`cap_feats.shape[1] + 1`), not the
-  sample's own. On top of that, training already departs from inference on purpose: inference pads each caption
-  with the learned `cap_pad_token` to a multiple of 32, unmasked, and starts the image after that; training has
-  that padding disabled for pipeline parallelism (fixed shapes), which was judged to make no measurable difference
-  to validation loss. The test records it as an expected failure (`known_text_padding_deviation`).
+- **Fixed (found with the Ernie port's padding test; the user's rule: train as ComfyUI inference runs): Z-Image's
+  caption padding.** ComfyUI inference pads each caption with the learned `cap_pad_token` to a multiple of 32,
+  attends to it, and starts the image positions after it (L32 + 1). Training had that padding disabled (`82a4688`,
+  2026-01: shapes differing between micro-batches broke pipeline parallelism) and started every sample's image
+  positions after the micro-batch's longest caption. The reason is gone: `train.py` has built the pipeline with
+  `dynamic_shape=True` since `1912d5e` (2026-08). `patchify_and_embed` now does what inference does per caption,
+  then pads to the micro-batch's longest with masked zeros, and starts each image at its own L32 + 1. Changes
+  training for existing Z-Image users (also on the legacy path); no cache change. The test captions are 5 and 40
+  tokens, so the padding test sees the image offset (5 and 9 round to the same 32), and the full fine-tune tests
+  fail if the learned tokens go unused.
 
 ### Ernie-Image (2026-12-12)
 
@@ -383,7 +386,7 @@ Done, the second `ComfyPipeline` model. The tests of `test_z_image.py` moved int
   - `test_text_padding_is_invisible_to_diffusion_model`: a sample's prediction doesn't change when other samples
     pad its caption.
 
-  Both fail without the Ernie fixes. Z-Image fails the second (see Z-Image, padding).
+  Both fail without the Ernie fixes. Z-Image failed the second until its padding was fixed too (see Z-Image).
 - For the Flux2 port: its 32B padding fix replaces the text encoder loader with a closure, which doesn't pickle.
 - The Ministral tokenizer's vocabulary lives in the text encoder weight file; the test builds a byte-level one.
 - Random Flux and Flux2 VAEs (`random_flux_vae_state_dict`, `random_flux2_vae_state_dict`) are in `models/base.py`

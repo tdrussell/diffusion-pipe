@@ -39,9 +39,6 @@ class ComfyImageModelTests:
     latent_h, latent_w = 8, 6
     text_dim = None                   # the tiny text encoder's hidden size
     unused_params = set()             # diffusion model parameters the model knowingly never uses in training
-    # Why padding a caption knowingly changes the model's prediction (test_text_padding_is_invisible_to_diffusion_model
-    # is then an expected failure), or None.
-    known_text_padding_deviation = None
 
     def init_random_diffusion_model(self, model):
         raise NotImplementedError()
@@ -94,7 +91,7 @@ class ComfyImageModelTests:
         """A hand-built collated batch in the format the dataset produces from cache (ComfyPipeline's text encoder
         function). Text embeddings are padded to the longest caption of the batch they were cached in, so their
         lengths differ between items."""
-        lengths = [5, 9]
+        lengths = [5, 40]   # not within one multiple of 32 (Z-Image pads captions to multiples of 32)
         pixel_h, pixel_w = self.latent_h * self.spatial_compression, self.latent_w * self.spatial_compression
         if with_mask:
             # Masks are in pixel space; prepare_inputs resizes them to the latent size.
@@ -207,13 +204,7 @@ class ComfyImageModelTests:
         for batch in (padded, unpadded):
             torch.manual_seed(1)
             outputs.append(run_forward(model, batch)[0][0].float())
-        try:
-            torch.testing.assert_close(outputs[0], outputs[1], atol=2e-2, rtol=2e-2)
-        except AssertionError:
-            if self.known_text_padding_deviation:
-                pytest.xfail(self.known_text_padding_deviation)
-            raise
-        assert not self.known_text_padding_deviation, 'padding no longer changes the prediction: remove known_text_padding_deviation'
+        torch.testing.assert_close(outputs[0], outputs[1], atol=2e-2, rtol=2e-2)
 
     @torch.no_grad()
     def test_v2_encoding_matches_legacy(self, tmp_path):
