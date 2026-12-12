@@ -26,8 +26,6 @@ class HunyuanVideo15Pipeline(ComfyPipeline):
     checkpointable_layers = ['TransformerLayer']
     adapter_target_modules = ['DoubleStreamBlock']
     keep_in_high_precision = ['img_in', 'time_in', 'txt_in', 'byt5_in', 'final_layer', 'vision_in', 'cond_type_embedding']
-    # The VAE encodes [B, C, F, H, W]; a 4D batch would be read as the frames of one video.
-    is_video_vae = True
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

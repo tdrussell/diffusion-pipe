@@ -52,8 +52,8 @@ class Krea2Pipeline(ComfyPipeline):
         )
 
     def get_dataset_spec(self):
-        # An image model with a video VAE: latents are [C, 1, H, W] (the base class keeps the frame axis for
-        # is_video_vae).
+        # An image model with a video VAE: latents are [C, 1, H, W] (the base class keeps the frame axis for video
+        # VAEs).
         return self.default_dataset_spec()
 
     # Randomly initialized components for tests (see ComfyPipeline._init_random_diffusion_model).

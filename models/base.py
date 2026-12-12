@@ -447,13 +447,17 @@ class CommonPipeline:
         _unload_component(self.get_vae())
 
     def _spec_encode_latents(self, batch: LatentEncodeBatch):
-        # uint8 [B, 3, 1, H, W] -> float [B, 3, H, W] in [0, 1], as the legacy preprocessing (ToTensor()) made them.
-        # A video VAE keeps the frame axis (as the legacy preprocessing with support_video): ComfyUI reads a 4D batch
-        # as the frames of one video.
+        # uint8 [B, 3, F, H, W] -> float in [0, 1], as the legacy preprocessing (ToTensor()) made them. A VAE that
+        # takes frames gets them [B, 3, F, H, W] (images as one frame), as the legacy preprocessing with support_video
+        # made them; others get images [B, 3, H, W].
         pixels = batch.pixels.float() / 255
-        if not self.is_video_vae:
+        if not self.vae_takes_frames():
             pixels = pixels.squeeze(2)
         return self.get_call_vae_fn(self.get_vae())(pixels)
+
+    def vae_takes_frames(self):
+        """Whether the (loaded) VAE encodes [B, C, F, H, W] batches."""
+        return self.is_video_vae
 
     def _spec_load_text_encoder(self, i, device):
         _load_component(self.get_text_encoders()[i], device)
@@ -947,6 +951,11 @@ class ComfyPipeline(CommonPipeline):
         clip = comfy.sd.CLIP(target, model_options=model_options, tokenizer_data=tokenizer_data, disable_dynamic=True)
         randomize_parameters(clip.cond_stage_model)
         self.text_encoders[i].set_model(clip)
+
+    def vae_takes_frames(self):
+        # ComfyUI's video VAEs (3D latents) take [B, C, F, H, W] (patch_comfy_vae); some read a 4D batch as the frames
+        # of one video. Image VAEs take [B, C, H, W].
+        return self.get_vae().latent_dim == 3
 
     def free_vae_and_te(self):
         del self.vae

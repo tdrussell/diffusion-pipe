@@ -502,7 +502,8 @@ latents are `[C, 1, H, W]`. What came up:
 - **Bug fixed (would have hit any video-VAE image model): `_spec_encode_latents` squeezed the frame axis.**
   ComfyUI's video VAEs read a 4D batch as the frames of one video, so a caching batch of several images would have
   been encoded as one video (temporally compressed). It now keeps the frame axis for `is_video_vae` models, as the
-  legacy preprocessing (`support_video=True`) did. dataset_v2 skips video files for Krea 2 (`supports_video` is
+  legacy preprocessing (`support_video=True`) did. (Superseded 2026-12-12: decided from the loaded VAE, see
+  HunyuanVideo 1.5.) dataset_v2 skips video files for Krea 2 (`supports_video` is
   off; the legacy path would have tried them).
 - **Bug fixed: the text fusion transformer attended to the padding** of a micro-batch's shorter captions (ComfyUI
   passes `mask=None`, never padding). The text mask now goes to its refiner blocks, as in Diffusers' Krea 2. Image
@@ -772,7 +773,14 @@ as before (image-to-video files train as text-to-video, with ComfyUI's empty ima
   unpadded tokens and `min_length` is restored. Captions without quotes get no ByT5 tokens (as ComfyUI).
 - **Cache keys:** `text_embeds_0`, `attention_mask_0`, `byt5_embeds_0`, `byt5_attention_mask_0` (were without `_0`);
   `prepare_inputs` cuts each to its caption and pads to the micro-batch's longest (`repad_text`, shared).
-- **VAE:** `is_video_vae` (ComfyUI reads a 4D batch as one video's frames for this VAE). The tests' random VAE is
+- **VAE batch shape, now automatic for every ComfyPipeline model.** The legacy preprocessing made pixels 5D for
+  models with `support_video` (images as one frame) and `patch_comfy_vae` lets ComfyUI's VAE take them. dataset_v2's
+  pixels are always 5D, and `_spec_encode_latents` squeezed the frame axis unless `is_video_vae` was set: a flag for
+  `--test_sample` (Krea 2, MiniMax H3), not the same as `support_video` (HunyuanVideo 1.5 and Qwen-Image had
+  `support_video` without it; Wan and HunyuanVideo had it added in their ports). For this VAE a 4D batch is one
+  video's frames. Now `ComfyPipeline.vae_takes_frames()` decides from the loaded VAE: 5D when its `latent_dim` is 3
+  (video VAEs), 4D otherwise; `is_video_vae` is back to only sampling (removed from Wan and both HunyuanVideos, which
+  don't sample). BasePipeline models still use `is_video_vae` (none sets it). The tests' random VAE is
   the HunyuanVideo 1.5 one (`decoder.conv_in.conv.weight`, causal, handles videos), full width, built once per module;
   the Qwen2.5-VL vision tower is full size too (ComfyUI fixes it).
 - **Pipeline parallelism:** the last block now passes on only what the final layer uses. Its text branch

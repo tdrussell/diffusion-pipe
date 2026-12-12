@@ -99,7 +99,6 @@ class WanPipeline(ComfyPipeline):
     adapter_target_modules = ['WanAttentionBlock']
     keep_in_high_precision = ['patch_embedding', 'text_embedding', 'time_embedding', 'time_projection', 'head',
                               'modulation', 'img_emb']
-    is_video_vae = True
 
     def __init__(self, config):
         model_config = config['model']
