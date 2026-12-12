@@ -11,6 +11,11 @@ No weight files are needed. Both are image models, so latents always have 1 fram
 - test_v2_encoding_matches_legacy: dataset_v2 preprocessing and the spec's encoders give the same pixels, latents,
   masks and text embeddings as the legacy dataset code. Temporary: delete with the legacy code
   (DATASET_V2_MIGRATION.md phase 3).
+- test_spec_pickles: the spec of a freshly built model pickles, as cache_dataset.py needs.
+- test_dataset_path: a two-image dataset cached with the spec, loaded by TrainingDataset and TrainerDataLoader as
+  train.py does, then a training step on each micro-batch. Everything but DeepSpeed and the spawned processes.
+- test_adapter_saving / test_full_model_saving: saving through utils.saver.Saver gives the expected keys, values and
+  dtype; a saved adapter loads back with load_adapter_weights.
 """
 
 from types import SimpleNamespace
@@ -32,7 +37,11 @@ from models import cosmos_predict2  # noqa: E402
 from tests.models.cosmos_predict2_tiny import (  # noqa: E402
     TEXT_DIM, TINY_DIT, TINY_LLM_ADAPTER, TINY_QWEN3, TINY_T5, TINY_VAE,
 )
-from tests.models.training_step import check_gradients, check_pipeline_stage_boundaries, run_training_step  # noqa: E402
+from tests.models.dataset_path import cache_and_load, check_spec_pickles, write_image_dataset  # noqa: E402
+from tests.models.saving import check_adapter_saving, check_full_model_saving  # noqa: E402
+from tests.models.training_step import (  # noqa: E402
+    check_gradients, check_pipeline_stage_boundaries, run_micro_batch, run_training_step,
+)
 from utils.pipeline import get_activation_checkpoint_func  # noqa: E402
 
 pytestmark = pytest.mark.gpu
@@ -313,3 +322,65 @@ def test_v2_encoding_matches_legacy(tmp_path, variant):
     assert set(v2_te) == set(legacy_te)
     for key in legacy_te:
         assert torch.equal(v2_te[key].cpu(), legacy_te[key].cpu()), key
+
+
+@pytest.mark.parametrize('cache_text_embeddings', [True, False], ids=['cached_te', 'uncached_te'])
+@pytest.mark.parametrize('variant', ['cosmos_predict2', 'anima'])
+def test_spec_pickles(variant, cache_text_embeddings):
+    # Built as cache_dataset.py builds it: no diffusion model, VAE or text encoder loaded.
+    model = cosmos_predict2.CosmosPredict2Pipeline(make_config(variant, 'lora', cache_text_embeddings=cache_text_embeddings))
+    check_spec_pickles(model)
+
+
+@pytest.mark.parametrize('cache_text_embeddings', [True, False], ids=['cached_te', 'uncached_te'])
+@pytest.mark.parametrize('variant', ['cosmos_predict2', 'anima'])
+def test_dataset_path(tmp_path, variant, cache_text_embeddings):
+    torch.manual_seed(0)
+    model = make_model(variant, 'lora', cache_text_embeddings=cache_text_embeddings)
+    model.init_random_vae(**TINY_VAE)
+    model.init_random_text_encoder(**(TINY_QWEN3 if variant == 'anima' else TINY_T5))
+    # Both 3:2, so they share an aspect-ratio bucket; a mask on the first.
+    directory = write_image_dataset(tmp_path / 'data', [(96, 64), (120, 80)], CAPTIONS)
+    top = {'resolutions': [64], 'min_ar': 0.5, 'max_ar': 2.0, 'num_ar_buckets': 3}
+
+    # Micro-batch size 1 and 2 accumulation steps: one step holds both images, as two micro-batches.
+    loader = cache_and_load(model, tmp_path, top, directory, micro_batch_size=1, gradient_accumulation_steps=2)
+    assert len(loader.dataset) == 1 and len(loader) == 2   # steps, micro-batches
+    # Caching unloads the VAE and the cached text encoder; training doesn't need them.
+    assert model._vae is None
+    assert (model._text_encoder is None) == cache_text_embeddings
+    if not cache_text_embeddings:
+        model.text_encoder.to('cuda')   # runs inside the first layer; DeepSpeed would move it with the PipelineModule
+
+    masked = []
+    for _ in range(2):
+        micro_batch = next(loader)
+        (latents, *_), (_, mask) = micro_batch
+        assert latents.shape[:3] == (1, LATENT_CHANNELS, 1) and torch.isfinite(latents).all()
+        # The step is collated before it is split into micro-batches, so the image without a mask gets all ones.
+        masked.append(bool((mask < 1).any()))
+        loss = run_micro_batch(model, micro_batch)
+        assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
+    assert sorted(masked) == [False, True]
+    check_trainable(model, 'lora')
+
+
+@pytest.mark.parametrize('variant', ['cosmos_predict2', 'anima'])
+def test_adapter_saving(tmp_path, variant):
+    torch.manual_seed(0)
+    model = make_model(variant, 'lora')
+    saved = check_adapter_saving(model, tmp_path, key_prefix='diffusion_model.')   # ComfyUI format
+    assert any('lora_A' in k for k in saved) and any('lora_B' in k for k in saved)
+    if variant == 'anima':
+        assert any(k.startswith('diffusion_model.llm_adapter.') for k in saved)
+
+
+@pytest.mark.parametrize('variant', ['cosmos_predict2', 'anima'])
+def test_full_model_saving(tmp_path, variant):
+    torch.manual_seed(0)
+    model = make_model(variant, 'full')
+    # Nvidia's checkpoint format; load_diffusion_model strips the prefix again. Loading the file back through it
+    # doesn't work for the tiny model: it infers the head count and text embedding width from the real model sizes.
+    _, saved = check_full_model_saving(model, tmp_path, key_prefix='net.')
+    if variant == 'anima':
+        assert any(k.startswith('net.llm_adapter.') for k in saved)

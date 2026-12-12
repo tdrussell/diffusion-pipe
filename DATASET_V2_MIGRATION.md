@@ -296,6 +296,17 @@ Before the first phase 2 model, add the spec-pickles, in-process dataset path an
 `test_cosmos_predict2.py` first, with shared helpers in `tests/models/` like `training_step.py`, so later models only
 call them.
 
+Done (2026-12-12): `test_spec_pickles`, `test_dataset_path`, `test_adapter_saving`, `test_full_model_saving` in
+`test_cosmos_predict2.py`, with helpers in `tests/models/dataset_path.py` (`check_spec_pickles`, `write_image_dataset`,
+`cache_and_load`), `tests/models/saving.py` (`check_adapter_saving`, `check_full_model_saving`, both through
+`utils.saver.Saver`) and `training_step.run_micro_batch` (a micro-batch as `TrainerDataLoader` yields it). What came up:
+- A step is collated before it is split into micro-batches, so with micro-batch size 1 an item without a mask still
+  gets an all-ones mask when another item in the step has one.
+- A saved full Cosmos model can't be loaded back through `load_diffusion_model` in the test: it infers the head count
+  and text embedding width from a table of the real model sizes. The test checks the keys and values instead.
+  Other models may have the same limit; the helper returns the saved state dict for a model-specific reload where it
+  works.
+
 Not covered by any test: loading real weight files (paths, key names in real checkpoints), and block swapping. Real
 weights need a real training run.
 

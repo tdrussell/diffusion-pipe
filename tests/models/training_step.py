@@ -12,10 +12,15 @@ def _check_layer_output(i, layer, output):
         assert torch.is_tensor(x), f'layer {i} ({type(layer).__name__}) output[{j}] is {type(x).__name__}, expected a tensor'
 
 
-def _load_micro_batch(model, batch, device):
-    # model.prepare_inputs(), then utils.pipeline.split_pipeline_batch() (which turns None into empty tensors), then the
-    # clone/detach/move PipelineEngine._exec_load_micro_batch does.
-    features, label = split_pipeline_batch(model.prepare_inputs(batch), 1)[0]
+def _prepare_micro_batch(model, batch):
+    # model.prepare_inputs(), then utils.pipeline.split_pipeline_batch() (which turns None into empty tensors), as
+    # utils.dataloader.TrainerDataLoader does.
+    return split_pipeline_batch(model.prepare_inputs(batch), 1)[0]
+
+
+def _load_micro_batch(micro_batch, device):
+    # The clone/detach/move PipelineEngine._exec_load_micro_batch does.
+    features, label = micro_batch
     x = tuple(t.clone().detach().to(device) for t in features)
     label = tuple(t.to(device).detach() for t in label)
     return x, label
@@ -39,12 +44,21 @@ def run_training_step(model, batch, device='cuda', checkpoint_func=None):
     then model.get_loss_fn(), then backward(). Every intermediate layer output is checked to be a tuple of tensors,
     and the final output must have the target's shape. Returns the loss.
 
+    See run_micro_batch for checkpoint_func.
+    """
+    return run_micro_batch(model, _prepare_micro_batch(model, batch), device=device, checkpoint_func=checkpoint_func)
+
+
+def run_micro_batch(model, micro_batch, device='cuda', checkpoint_func=None):
+    """run_training_step on a micro-batch that has been through prepare_inputs already: a (features, label) pair of
+    tuples of tensors, as utils.dataloader.TrainerDataLoader yields them.
+
     With checkpoint_func (utils.pipeline.get_activation_checkpoint_func(config)), layers run the way PipelineModule
     runs them with activation checkpointing: those whose class name is in model.checkpointable_layers under
     checkpoint_func, the others directly. At least one layer must be checkpointed; otherwise checkpointable_layers
     names no layer class and checkpointing silently does nothing.
     """
-    x, label = _load_micro_batch(model, batch, device)
+    x, label = _load_micro_batch(micro_batch, device)
 
     layers = model.to_layers()
     num_checkpointed = 0
@@ -88,7 +102,7 @@ def check_pipeline_stage_boundaries(model, batch, device='cuda'):
       layers pass along but never use fails this.
     Leaves gradients on the model's parameters.
     """
-    x, label = _load_micro_batch(model, batch, device)
+    x, label = _load_micro_batch(_prepare_micro_batch(model, batch), device)
     layers = model.to_layers()
     loss_fn = model.get_loss_fn()
     problems = []
