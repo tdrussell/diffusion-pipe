@@ -1,9 +1,6 @@
 [submodule "submodules/HunyuanVideo"]
 	path = submodules/HunyuanVideo
 	url = https://github.com/Tencent/HunyuanVideo
-[submodule "submodules/Lumina_2"]
-	path = submodules/Lumina_2
-	url = https://github.com/Alpha-VLLM/Lumina-Image-2.0
 [submodule "submodules/flow"]
 	path = submodules/flow
 	url = https://github.com/lodestone-rock/flow

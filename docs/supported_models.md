@@ -5,7 +5,7 @@
 |SDXL            |✅    |✅              |❌                |
 |Flux            |✅    |✅              |✅                |
 |HunyuanVideo    |✅    |❌              |✅                |
-|Lumina Image 2.0|✅    |✅              |❌                |
+|Lumina Image 2.0|✅    |✅              |✅                |
 |Wan2.1          |✅    |✅              |✅                |
 |Chroma          |✅    |✅              |✅                |
 |SD3             |✅    |❌              |✅                |
@@ -95,13 +95,18 @@ HunyuanVideo LoRAs are saved in a Diffusers-style format. The keys are named acc
 ```
 [model]
 type = 'lumina_2'
-# Point these paths at the ComfyUI files.
-transformer_path = '/data2/imagegen_models/lumina-2-single-files/lumina_2_model_bf16.safetensors'
-llm_path = '/data2/imagegen_models/lumina-2-single-files/gemma_2_2b_fp16.safetensors'
-vae_path = '/data2/imagegen_models/lumina-2-single-files/flux_vae.safetensors'
+diffusion_model = '/data2/imagegen_models/lumina-2-single-files/lumina_2_model_bf16.safetensors'
+vae = '/data2/imagegen_models/lumina-2-single-files/flux_vae.safetensors'
+text_encoders = [
+    {path = '/data2/imagegen_models/lumina-2-single-files/gemma_2_2b_fp16.safetensors', type = 'lumina2'}
+]
 dtype = 'bfloat16'
 lumina_shift = true
+# You can reduce VRAM by having most weights in fp8 (small quality loss).
+#diffusion_model_dtype = 'float8'
 ```
+All model files should be the [ComfyUI versions](https://huggingface.co/Comfy-Org/Lumina_Image_2.0_Repackaged). Lumina 2 runs on ComfyUI's model code (as Z-Image does) and doesn't need flash-attn. The `transformer_path`, `llm_path` and `vae_path` keys of earlier versions are now `diffusion_model`, `text_encoders` and `vae`.
+
 See the [Lumina 2 example dataset config](../examples/recommended_lumina_dataset_config.toml) which shows how to add a caption prefix and contains the recommended resolution settings.
 
 In addition to LoRA, Lumina 2 supports full fine tuning. It can be fine tuned at 1024x1024 resolution on a single 24GB GPU. For FFT, delete or comment out the [adapter] block in the config. If doing FFT with 24GB VRAM, you will need to use an alternative optimizer to lower VRAM use:

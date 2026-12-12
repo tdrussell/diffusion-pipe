@@ -398,7 +398,7 @@ base-class implementation in `models/base.py`:
 | Group | Models | What needs care |
 |---|---|---|
 | ComfyPipeline image models | `z_image`, `ernie_image`, `ideogram4`, `qwen_image21`, `moss_image`, `krea2` | Inherit VAE and TE fns from `ComfyPipeline`/`CommonPipeline`; one shared implementation should cover most. `krea2` overrides preprocessing and supports video. |
-| BasePipeline image models | `auraflow`, `chroma`, `lumina_2`, `sd3` (`hunyuan_image` removed 2026-12-12) | Own VAE and TE fns, no special dataset features. |
+| BasePipeline image models | `auraflow`, `chroma`, `sd3` (`lumina_2` moved to ComfyPipeline, `hunyuan_image` removed; both 2026-12-12) | Own VAE and TE fns, no special dataset features. |
 | Video models | `hunyuan_video`, `hunyuan_video_15`, `wan` | `framerate`, `round_frames` (legacy `PreprocessMediaFile(round_frames=...)`), `video_clip_mode` (now per directory in the dataset config). `wan` has `cache_text_embeddings` (uncached TE). |
 | Edit / reference-image models | `flux` (Kontext), `qwen_image` (edit), `flux2` | Legacy passes `control_file` to the TE fn and a control tensor to the VAE fn. Map to `LatentEncodeBatch.refs`, `TextEncoderSpec(uses_refs=True, ref_sizing=...)` (design §10 has a Qwen-Image-Edit example). |
 | Audio/video models | `ltx2`, `minimax_h3` | `audio_sample_rate`, `LatentEncodeBatch.audio`. `minimax_h3` also reads `model.uncond_dict`: switch to `TrainingDataset.get_uncond_record`. |
@@ -427,7 +427,7 @@ what they cover.
 | `auraflow` | BasePipeline image | done |
 | `chroma` | BasePipeline image | done |
 | `hunyuan_image` | BasePipeline image | removed (2026-12-12, by the user: unused) |
-| `lumina_2` | BasePipeline image | done |
+| `lumina_2` | ComfyPipeline image (was BasePipeline) | done |
 | `sd3` | BasePipeline image | done |
 | `hunyuan-video` | Video | not started |
 | `hunyuan_video_15` | Video | not started |
@@ -546,7 +546,27 @@ Done, on the generic spec; `test_lumina_2.py`. The first BasePipeline model. Wha
 - Random init: NextDiT zero-initializes its output layers, which leaves every gradient zero, so the tiny model goes
   through `randomize_parameters`. `norm_final` is unused (kept only so saved models have the key ComfyUI expects).
 - **Needs flash-attn**: the vendored Lumina 2 code imports it. `test_lumina_2.py` skips without it. The venv here
-  doesn't have it; the tests ran with a build in a scratch directory on `PYTHONPATH`.
+  doesn't have it; the tests ran with a build in a scratch directory on `PYTHONPATH`. (Superseded: see below.)
+
+**Moved to ComfyPipeline (2026-12-12, decided by the user)**, to drop the flash-attn requirement. ComfyUI's NextDiT is
+the same model Z-Image trains (identical parameter names and shapes, except the unused `norm_final`), so
+`Lumina2Pipeline` subclasses `ZImagePipeline`: ComfyUI's model, VAE and Gemma 2 2B text encoder (`lumina2` type),
+SDPA attention, and quantized-weight training (`diffusion_model_dtype`). The `Lumina_2` submodule and
+`configs/gemma_2_2b` are gone. What came up:
+- **Config break (decided by the user: error, no mapping):** `transformer_path` / `llm_path` / `vae_path` became
+  `diffusion_model` / `text_encoders` / `vae`; the old keys raise an error naming the new ones. The weight files are
+  the same ComfyUI files. `lumina_shift` is kept (`resolution_shift_option`; Z-Image's is `flux_shift`). Saved LoRAs
+  have the same keys; full saves no longer contain `norm_final.weight`, which ComfyUI doesn't have.
+- Text: ComfyUI's encoder, as at inference: captions unpadded (variable length in the cache, like Z-Image), no
+  truncation at 256 tokens any more. Z-Image's input code strips each caption's padding, and Lumina 2 has no pad tokens.
+- **Matches ComfyUI's forward exactly** (one sample, a throwaway comparison: difference 0.0) with the RoPE frequencies
+  in float32, as ComfyUI and the previous Lumina code have them. Z-Image's `InitialLayer` casts them to bfloat16
+  (0.4% output differences vs ComfyUI); that cast came with "Fix pipeline parallelism for real this time" (82a4688)
+  for a hang with `pipeline_stages >= 3`, most likely the DeepSpeed recv-buffer dtype bug fixed later in
+  `utils/patches.py` (27eab43). Now a class attribute, `rope_in_activation_dtype`: True for Z-Image (unchanged), False
+  for Lumina 2. Z-Image also differs from ComfyUI's forward by ~0.016 without the cast: not investigated.
+- Tests on `ComfyImageModelTests`. The tiny Gemma's tokenizer is AuraFlow's SentencePiece model (ComfyUI takes Gemma's
+  from the weight file; T5's has no BOS, which Gemma's tokenizer adds).
 
 ### AuraFlow (2026-12-12)
 

@@ -1,6 +1,6 @@
 """The per-model tests for image models on the generic dataset spec (CommonPipeline.default_dataset_spec), as a
 class to subclass per model: ComfyImageModelTests (comfy_image_model_tests.py) for ComfyPipeline models (see
-test_z_image.py), ImageModelTests with the hooks below for BasePipeline models (see test_lumina_2.py).
+test_z_image.py), ImageModelTests with the hooks below for BasePipeline models (see test_auraflow.py).
 
 Tiny randomly initialized models, no weight files: the model's init_random_* methods build them from a tiny config.
 test_cosmos_predict2.py describes each test.
