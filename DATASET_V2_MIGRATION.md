@@ -401,7 +401,7 @@ base-class implementation in `models/base.py`:
 | BasePipeline image models | `auraflow`, `chroma`, `hunyuan_image`, `lumina_2`, `sd3` | Own VAE and TE fns, no special dataset features. |
 | Video models | `hunyuan_video`, `hunyuan_video_15`, `wan` | `framerate`, `round_frames` (legacy `PreprocessMediaFile(round_frames=...)`), `video_clip_mode` (now per directory in the dataset config). `wan` has `cache_text_embeddings` (uncached TE). |
 | Edit / reference-image models | `flux` (Kontext), `qwen_image` (edit), `flux2` | Legacy passes `control_file` to the TE fn and a control tensor to the VAE fn. Map to `LatentEncodeBatch.refs`, `TextEncoderSpec(uses_refs=True, ref_sizing=...)` (design §10 has a Qwen-Image-Edit example). |
-| Audio models | `ltx2`, `minimax_h3` | `audio_sample_rate`, `LatentEncodeBatch.audio`. `minimax_h3` also reads `model.uncond_dict`: switch to `TrainingDataset.get_uncond_record`. |
+| Audio/video models | `ltx2`, `minimax_h3` | `audio_sample_rate`, `LatentEncodeBatch.audio`. `minimax_h3` also reads `model.uncond_dict`: switch to `TrainingDataset.get_uncond_record`. |
 | SDXL | `sdxl` | Trains its text encoders (`text_encoder_1_lr` etc.), so its TEs are `cached=False` when trained. Legacy `DatasetManager` keeps the SDXL VAE on CPU after caching because full fine-tune saving needs it (`utils/dataset.py:1209`); keep that behaviour. |
 
 Order: Cosmos-Predict2 (phase 1), then one model per group, starting with the simplest groups, then the rest.
@@ -423,7 +423,7 @@ what they cover.
 | `ideogram4` | ComfyPipeline image | done |
 | `qwen_image21` | ComfyPipeline image | done |
 | `moss_image` | ComfyPipeline image | done |
-| `krea2` | ComfyPipeline image | not started |
+| `krea2` | ComfyPipeline image | done |
 | `auraflow` | BasePipeline image | not started |
 | `chroma` | BasePipeline image | not started |
 | `hunyuan_image` | BasePipeline image | not started |
@@ -435,8 +435,8 @@ what they cover.
 | `flux` | Edit / reference images | not started |
 | `qwen_image` | Edit / reference images | not started |
 | `flux2` | Edit / reference images | not started |
-| `ltx2` | Audio | not started |
-| `minimax_h3`, `minimax_h3_image` | Audio | not started |
+| `ltx2` | Audio/video | not started |
+| `minimax_h3`, `minimax_h3_image` | Audio/video | not started |
 | `sdxl` | SDXL | not started |
 
 ### Ideogram 4 (2026-12-12)
@@ -493,6 +493,31 @@ Done, on the generic spec; `test_qwen_image21.py`. What came up:
 - Random init: Qwen3-VL's vision tower sizes come from a table (`QWEN3VL_VISION`), swapped while building, as for
   MOSS; its DeepStack layer indexes must be below the tiny depth. The VAE is a Wan 2.2-layout VAE with RGBA
   channels (ComfyUI pads RGB with an opaque alpha); its widths come from the weights, so it can be narrow.
+- Timestep and output convention checked against ComfyUI's model.
+
+### Krea 2 (2026-12-12)
+
+Done, on the generic spec; `test_krea2.py`. An image model with a video VAE (the Qwen-Image VAE, Wan 2.1 layout):
+latents are `[C, 1, H, W]`. What came up:
+- **Bug fixed (would have hit any video-VAE image model): `_spec_encode_latents` squeezed the frame axis.**
+  ComfyUI's video VAEs read a 4D batch as the frames of one video, so a caching batch of several images would have
+  been encoded as one video (temporally compressed). It now keeps the frame axis for `is_video_vae` models, as the
+  legacy preprocessing (`support_video=True`) did. dataset_v2 skips video files for Krea 2 (`supports_video` is
+  off; the legacy path would have tried them).
+- **Bug fixed: the text fusion transformer attended to the padding** of a micro-batch's shorter captions (ComfyUI
+  passes `mask=None`, never padding). The text mask now goes to its refiner blocks, as in Diffusers' Krea 2. Image
+  positions don't depend on text length (text at 0, image at (0, h, w)), so nothing else to fix there.
+- **Bug fixed: pipeline parallelism would crash** at the boundary before `FinalLayer` (it ignores `tvec` and the
+  RoPE tensor). The last block sends only what `FinalLayer` uses.
+- Text encoder: ComfyUI's Krea 2 encoder strips the template prefix from the hidden states and the attention mask
+  together, and pads on the right, so captions come out as encoded alone. (Diffusers pads in the middle,
+  `[prefix | prompt | PAD | suffix]`, masked with positions counting real tokens only: the same result.)
+- Test harness: `latent_frames = 1` in the shared class for latents with a frame axis; `padding_atol` per model,
+  because Krea 2's tiny random text fusion has large activations (largest difference 0.13 masked vs 1.4 unmasked;
+  the default 0.02 stays for the others, where it catches the reverted position fixes and a relative-norm check
+  didn't).
+- Random init: Qwen3-VL-4B's vision table swapped while building (as Qwen-Image 2.1), 36 layers (taps up to the
+  35th); the VAE's width comes from the weights.
 - Timestep and output convention checked against ComfyUI's model.
 
 ## Phase 3: remove the legacy path

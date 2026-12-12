@@ -437,7 +437,11 @@ class CommonPipeline:
 
     def _spec_encode_latents(self, batch: LatentEncodeBatch):
         # uint8 [B, 3, 1, H, W] -> float [B, 3, H, W] in [0, 1], as the legacy preprocessing (ToTensor()) made them.
-        pixels = batch.pixels.float().squeeze(2) / 255
+        # A video VAE keeps the frame axis (as the legacy preprocessing with support_video): ComfyUI reads a 4D batch
+        # as the frames of one video.
+        pixels = batch.pixels.float() / 255
+        if not self.is_video_vae:
+            pixels = pixels.squeeze(2)
         return self.get_call_vae_fn(self.get_vae())(pixels)
 
     def _spec_load_text_encoder(self, i, device):

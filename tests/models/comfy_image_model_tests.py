@@ -37,8 +37,13 @@ class ComfyImageModelTests:
     spatial_compression = None
     # Non-square, to catch height/width mix-ups. Must be a multiple of the model's patch size.
     latent_h, latent_w = 8, 6
+    # 1 for an image model with a video VAE: latents [B, C, 1, H, W].
+    latent_frames = None
     text_dim = None                   # the tiny text encoder's hidden size
     unused_params = set()             # diffusion model parameters the model knowingly never uses in training
+    # test_text_padding_is_invisible_to_diffusion_model's tolerance. bfloat16 rounding differs between sequence
+    # lengths, more so for tiny random models with large activations.
+    padding_atol = 2e-2
 
     def init_random_diffusion_model(self, model):
         raise NotImplementedError()
@@ -87,6 +92,10 @@ class ComfyImageModelTests:
         else:
             assert len(trainable) == len(params)
 
+    def latent_shape(self, batch_size):
+        frames = () if self.latent_frames is None else (self.latent_frames,)
+        return (batch_size, self.latent_channels, *frames, self.latent_h, self.latent_w)
+
     def make_batch(self, with_mask):
         """A hand-built collated batch in the format the dataset produces from cache (ComfyPipeline's text encoder
         function). Text embeddings are padded to the longest caption of the batch they were cached in, so their
@@ -100,7 +109,7 @@ class ComfyImageModelTests:
         else:
             mask = None
         return {
-            'latents': torch.randn(BATCH_SIZE, self.latent_channels, self.latent_h, self.latent_w),
+            'latents': torch.randn(self.latent_shape(BATCH_SIZE)),
             'mask': mask,
             'text_embeds_0': [torch.randn(n, self.text_dim, dtype=torch.bfloat16) for n in lengths],
             'attention_mask_0': [torch.ones(n, dtype=torch.int64) for n in lengths],
@@ -152,7 +161,7 @@ class ComfyImageModelTests:
         mask[:, : pixel_w // 2] = 0
         batch = encode_like_dataset_v2(model, pixels, CAPTIONS, [mask] + [None] * (BATCH_SIZE - 1))
 
-        assert batch['latents'].shape == (BATCH_SIZE, self.latent_channels, self.latent_h, self.latent_w)
+        assert batch['latents'].shape == self.latent_shape(BATCH_SIZE)
         assert torch.isfinite(batch['latents']).all()
         assert batch['mask'].shape == (BATCH_SIZE, pixel_h, pixel_w) and batch['mask'].dtype == torch.float32
         assert batch['mask'][0].min() == 0 and (batch['mask'][1] == 1).all()
@@ -204,7 +213,7 @@ class ComfyImageModelTests:
         for batch in (padded, unpadded):
             torch.manual_seed(1)
             outputs.append(run_forward(model, batch)[0][0].float())
-        torch.testing.assert_close(outputs[0], outputs[1], atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(outputs[0], outputs[1], atol=self.padding_atol, rtol=2e-2)
 
     @torch.no_grad()
     def test_v2_encoding_matches_legacy(self, tmp_path):

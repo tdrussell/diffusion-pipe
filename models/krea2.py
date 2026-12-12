@@ -7,10 +7,13 @@ import torch.nn.functional as F
 from einops import rearrange
 import peft
 
-from models.base import ComfyPipeline, make_contiguous, PreprocessMediaFile
+from models.base import ComfyPipeline, make_contiguous, PreprocessMediaFile, randomize_parameters
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, is_main_process
 from utils.offloading import ModelOffloader
 import comfy.latent_formats
+import comfy.supported_models
+import comfy.text_encoders.krea2
+import comfy.text_encoders.qwen3vl
 from comfy.ldm.flux.layers import timestep_embedding
 
 
@@ -48,11 +51,52 @@ class Krea2Pipeline(ComfyPipeline):
             framerate=16,  # doesn't matter but has to be set
         )
 
+    def get_dataset_spec(self):
+        # An image model with a video VAE: latents are [C, 1, H, W] (the base class keeps the frame axis for
+        # is_video_vae).
+        return self.default_dataset_spec()
+
+    # Randomly initialized components for tests (see ComfyPipeline._init_random_diffusion_model).
+
+    def init_random_diffusion_model(self, **unet_config_overrides):
+        """unet_config_overrides are comfy.ldm.krea2.model.SingleStreamDiT arguments, e.g. features, heads, kvheads
+        (head size features / heads = 128, as ComfyUI's model detection assumes), layers, txtdim (= the text encoder's
+        hidden size), txtheads, txtkvheads. The defaults are the real sizes."""
+        unet_config = {'image_model': 'krea2', 'features': 6144, 'channels': 16, 'patch': 2, 'layers': 28, 'heads': 48,
+                       'kvheads': 12, 'txtlayers': 12, 'txtdim': 2560, **unet_config_overrides}
+        self._init_random_diffusion_model(comfy.supported_models.Krea2(unet_config))
+
+    def init_random_vae(self, dim=96):
+        """The Qwen-Image VAE (Wan 2.1 layout, 16 channels), with width dim."""
+        import comfy.ldm.wan.vae
+        vae = comfy.ldm.wan.vae.WanVAE(dim=dim, z_dim=16, dim_mult=[1, 2, 4, 4], num_res_blocks=2, attn_scales=[],
+                                       temperal_downsample=[False, True, True], dropout=0.0)
+        randomize_parameters(vae)
+        self._init_random_vae(vae.state_dict())
+
+    def init_random_text_encoder(self, vision_config, **config_overrides):
+        """Qwen3-VL-4B; config_overrides change its config (comfy.text_encoders.llama.Qwen3VL_4BConfig), e.g.
+        hidden_size. It taps 12 layers up to the 35th, so it needs num_hidden_layers=36. vision_config: the vision
+        tower's sizes (hidden_size, intermediate_size, depth, deepstack_visual_indexes < depth), which ComfyUI takes
+        from a table rather than the config; the vision tower is built but unused for text."""
+        table = comfy.text_encoders.qwen3vl.QWEN3VL_VISION
+        real_vision = table['qwen3vl_4b']
+        table['qwen3vl_4b'] = vision_config
+        try:
+            # dtype_llama: what comfy.sd.load_clip detects from the (bf16) weight file.
+            self._init_random_text_encoder(
+                0, comfy.text_encoders.krea2.te(dtype_llama=torch.bfloat16), comfy.text_encoders.krea2.Krea2Tokenizer,
+                {'qwen3vl_4b_model_config': config_overrides},
+            )
+        finally:
+            table['qwen3vl_4b'] = real_vision
+
     def to_layers(self):
         diffusion_model = self.diffusion_model
         layers = [InitialLayer(diffusion_model)]
+        num_blocks = len(diffusion_model.blocks)
         for i, block in enumerate(diffusion_model.blocks):
-            layers.append(TransformerLayer(block, i, self.offloader))
+            layers.append(TransformerLayer(block, i, self.offloader, is_last=(i == num_blocks - 1)))
         layers.append(FinalLayer(diffusion_model))
         return layers
 
@@ -75,6 +119,7 @@ class Krea2Pipeline(ComfyPipeline):
         return text_embeds, attention_mask
 
     def prepare_inputs(self, inputs, timestep_quantile=None):
+        self.check_same_size_latents(inputs)
         latents = inputs['latents'].float()
         mask = inputs['mask']
 
@@ -183,7 +228,9 @@ class InitialLayer(nn.Module):
         t = self.tmlp(timestep_embedding(timesteps, self.tdim).unsqueeze(1).to(img.dtype))
         tvec = self.tproj(t)
 
-        context = self.txtfusion(context, mask=None)
+        # Different from ComfyUI, which never pads text: mask the padding of the micro-batch's shorter captions, as
+        # Diffusers does (the layerwise blocks attend across tap layers of one token and need none).
+        context = self.txtfusion(context, mask=attention_mask.view(bs, 1, 1, -1))
         context = self.txtmlp(context)
 
         txtlen, imglen = context.shape[1], img.shape[1]
@@ -215,11 +262,12 @@ class InitialLayer(nn.Module):
 
 
 class TransformerLayer(nn.Module):
-    def __init__(self, layer, block_idx, offloader):
+    def __init__(self, layer, block_idx, offloader, is_last=False):
         super().__init__()
         self.layer = layer
         self.block_idx = block_idx
         self.offloader = offloader
+        self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
@@ -229,6 +277,10 @@ class TransformerLayer(nn.Module):
         combined = self.layer(combined, tvec, freqs, attention_mask)
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
+        if self.is_last:
+            # Only what FinalLayer uses. With pipeline parallelism, a float tensor the next stage ignores (tvec,
+            # freqs) gets no gradient, which crashes DeepSpeed.
+            return make_contiguous(combined, t, sizes)
         return make_contiguous(combined, t, tvec, freqs, attention_mask, sizes)
 
 
@@ -244,7 +296,7 @@ class FinalLayer(nn.Module):
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     @torch.compiler.disable
     def forward(self, inputs):
-        combined, t, tvec, freqs, attention_mask, sizes = inputs
+        combined, t, sizes = inputs
         txtlen, imglen, h_, w_, H_orig, W_orig, b5, t5 = sizes
         final = self.last(combined, t)
         out = final[:, txtlen:txtlen + imglen, :]
