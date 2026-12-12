@@ -421,7 +421,7 @@ what they cover.
 | `z_image` | ComfyPipeline image | done |
 | `ernie_image` | ComfyPipeline image | done |
 | `ideogram4` | ComfyPipeline image | done |
-| `qwen_image21` | ComfyPipeline image | not started |
+| `qwen_image21` | ComfyPipeline image | done |
 | `moss_image` | ComfyPipeline image | done |
 | `krea2` | ComfyPipeline image | not started |
 | `auraflow` | BasePipeline image | not started |
@@ -474,6 +474,26 @@ Done, on the generic spec; `test_moss_image.py`. What came up:
   (linear / full attention), and the full-attention `head_dim` (256) stays: its rotary part must match
   `mrope_section`. Qwen-Image-2.1's text encoder (Qwen3-VL, `QWEN3VL_VISION`) has the same vision table.
 - Timestep and output convention checked against ComfyUI's model (flow, timestep in [0, 1], no sign flip).
+
+### Qwen-Image 2.1 (2026-12-12)
+
+Done, on the generic spec; `test_qwen_image21.py`. What came up:
+- **Bug fixed: the target image's position depended on the other captions of the micro-batch** (as MOSS): its
+  frame position was the padded text length. Now each sample's own text length, as in ComfyUI inference; the RoPE
+  tensor is built per sample. Diffusers' `QwenImage21Pipeline` does what we did before for a batch of prompts
+  (one position table for the batch, image after the padded text), so ComfyUI and Diffusers only agree at batch
+  size 1; we follow ComfyUI (the rule: train as ComfyUI inference runs).
+- **Bug fixed: pipeline parallelism would crash** at every stage boundary: the RoPE tensor didn't require grad,
+  `mod_zeros` (a constant) can never get a gradient, and the last block sent `FinalLayer` tensors it ignores. RoPE
+  requires grad, each block builds the zeros itself, and the last block sends only what `FinalLayer` uses.
+- Text encoder: ComfyUI's Qwen3-VL pads on the right with the token the encoder masks, so real tokens come out as
+  encoded alone; Diffusers pads on the left with position ids from the mask, the same result. ComfyUI drops the
+  system turn by the first caption's tokens for the whole batch, which is right only because padding is on the
+  right (same template prefix for every caption).
+- Random init: Qwen3-VL's vision tower sizes come from a table (`QWEN3VL_VISION`), swapped while building, as for
+  MOSS; its DeepStack layer indexes must be below the tiny depth. The VAE is a Wan 2.2-layout VAE with RGBA
+  channels (ComfyUI pads RGB with an opaque alpha); its widths come from the weights, so it can be narrow.
+- Timestep and output convention checked against ComfyUI's model.
 
 ## Phase 3: remove the legacy path
 

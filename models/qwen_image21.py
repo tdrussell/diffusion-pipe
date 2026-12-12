@@ -5,10 +5,13 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from models.base import ComfyPipeline, make_contiguous
+from models.base import ComfyPipeline, make_contiguous, randomize_parameters
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift
 from utils.offloading import ModelOffloader
 import comfy.latent_formats
+import comfy.supported_models
+import comfy.text_encoders.qwen3vl
+import comfy.text_encoders.qwen_image21
 from comfy.ldm.qwen_image21.model import block_causal_attention
 
 
@@ -58,6 +61,46 @@ class QwenImage21Pipeline(ComfyPipeline):
         self.latent_format = comfy.latent_formats.QwenImage21()
         self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
 
+    def get_dataset_spec(self):
+        return self.default_dataset_spec()
+
+    # Randomly initialized components for tests (see ComfyPipeline._init_random_diffusion_model).
+
+    def init_random_diffusion_model(self, **unet_config_overrides):
+        """unet_config_overrides are comfy.ldm.qwen_image21.model.QwenImage21Transformer2DModel arguments, e.g.
+        num_layers, num_attention_heads, attention_head_dim (= sum(axes_dims_rope)), context_in_dim (= the text
+        encoder's hidden size). The defaults are the real sizes."""
+        unet_config = {'image_model': 'qwen_image21', 'in_channels': 64, 'out_channels': 64, 'num_layers': 32,
+                       'attention_head_dim': 128, 'num_attention_heads': 32, 'context_in_dim': 4096, **unet_config_overrides}
+        self._init_random_diffusion_model(comfy.supported_models.QwenImage21(unet_config))
+
+    def init_random_vae(self, dim=96, dec_dim=96):
+        """The Qwen-Image 2.1 VAE (Wan 2.2 layout, 64 channels, RGBA), with encoder / decoder width dim / dec_dim."""
+        import comfy.ldm.wan.vae2_2
+        vae = comfy.ldm.wan.vae2_2.WanVAE(
+            dim=dim, dec_dim=dec_dim, z_dim=64, dim_mult=[1, 2, 4, 8, 8], num_res_blocks=2, attn_scales=[],
+            temperal_downsample=[False, True, True, True], dropout=0.0, image_channels=4, patch_size=1, temporal_kernel=1,
+        )
+        randomize_parameters(vae)
+        self._init_random_vae(vae.state_dict())
+
+    def init_random_text_encoder(self, vision_config, **config_overrides):
+        """Qwen3-VL-8B; config_overrides change its config (comfy.text_encoders.llama.Qwen3VL_8BConfig), e.g.
+        hidden_size, num_hidden_layers. vision_config: the vision tower's sizes (hidden_size, intermediate_size, depth,
+        deepstack_visual_indexes < depth), which ComfyUI takes from a table rather than the config; the vision tower
+        is built but unused for text-to-image."""
+        table = comfy.text_encoders.qwen3vl.QWEN3VL_VISION
+        real_vision = table['qwen3vl_8b']
+        table['qwen3vl_8b'] = vision_config
+        try:
+            # dtype_llama: what comfy.sd.load_clip detects from the (bf16) weight file.
+            self._init_random_text_encoder(
+                0, comfy.text_encoders.qwen_image21.te(dtype_llama=torch.bfloat16),
+                comfy.text_encoders.qwen_image21.QwenImage21Tokenizer, {'qwen3vl_8b_model_config': config_overrides},
+            )
+        finally:
+            table['qwen3vl_8b'] = real_vision
+
     def to_layers(self):
         diffusion_model = self.diffusion_model
         transformer_options = {
@@ -65,8 +108,9 @@ class QwenImage21Pipeline(ComfyPipeline):
             'block_type': 'single',
         }
         layers = [InitialLayer(diffusion_model)]
+        num_blocks = len(diffusion_model.transformer_blocks)
         for i, block in enumerate(diffusion_model.transformer_blocks):
-            layers.append(TransformerLayer(block, i, transformer_options, self.offloader))
+            layers.append(TransformerLayer(block, i, transformer_options, self.offloader, is_last=(i == num_blocks - 1)))
         layers.append(FinalLayer(diffusion_model))
         return layers
 
@@ -86,6 +130,7 @@ class QwenImage21Pipeline(ComfyPipeline):
         return text_embeds, attention_mask
 
     def prepare_inputs(self, inputs, timestep_quantile=None):
+        self.check_same_size_latents(inputs)
         latents = inputs['latents'].float()
         mask = inputs['mask']
 
@@ -204,8 +249,17 @@ class InitialLayer(nn.Module):
             pos += max(h, w)
             length += h * w
 
-        # (1, N, 1, ...): the layout the fused rms_rope wants for (B, N, H, D) queries
-        pe = self.pe_embedder(torch.cat(ids, dim=0).unsqueeze(0)).transpose(1, 2).contiguous()
+        # Different from source. Text is padded on the right to the longest caption of the micro-batch; as in
+        # ComfyUI inference, which never pads, the target image's frame position is each sample's own text length
+        # (text_len - n_padding), not text_len. So one pe per sample: (B, N, 1, ...).
+        ids = torch.cat(ids, dim=0)
+        pad_lens = (txt_len - context_mask.sum(dim=1)).tolist()
+        pe_by_pad = {}
+        for n_pad in set(pad_lens):
+            sample_ids = ids.clone()
+            sample_ids[txt_len:, 0] -= n_pad
+            pe_by_pad[n_pad] = self.pe_embedder(sample_ids.unsqueeze(0)).transpose(1, 2)
+        pe = torch.cat([pe_by_pad[n_pad] for n_pad in pad_lens]).contiguous()
         return torch.cat(parts, dim=1), pe, segments
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
@@ -227,30 +281,34 @@ class InitialLayer(nn.Module):
         t = ((timesteps * 1000).to(dtype) / 1000).to(dtype)
         temb = self.time_text_embed(torch.cat([t, t.new_zeros(1)]), dtype)
         scale1, gate1, scale2, gate2 = self.modulation(temb).chunk(4, dim=-1)
+        # Sent between pipeline stages: floats must require grad (pe gets one through RoPE).
+        pe.requires_grad_(True)
 
         mod_scale1_a, mod_scale1_b = _split_rows(scale1)
         mod_gate1_a, mod_gate1_b = _split_rows(gate1.tanh())
         mod_scale2_a, mod_scale2_b = _split_rows(scale2)
         mod_gate2_a, mod_gate2_b = _split_rows(gate2.tanh())
-        mod_zeros = torch.zeros_like(scale1[:1, None])
 
         endpoints, masks = pack_segments(segments)
 
-        return make_contiguous(hidden_states, temb, pe, mod_scale1_a, mod_scale1_b, mod_gate1_a, mod_gate1_b, mod_scale2_a, mod_scale2_b, mod_gate2_a, mod_gate2_b, mod_zeros, sizes, endpoints, *masks)
+        return make_contiguous(hidden_states, temb, pe, mod_scale1_a, mod_scale1_b, mod_gate1_a, mod_gate1_b, mod_scale2_a, mod_scale2_b, mod_gate2_a, mod_gate2_b, sizes, endpoints, *masks)
 
 
 class TransformerLayer(nn.Module):
-    def __init__(self, layer, block_idx, transformer_options, offloader):
+    def __init__(self, layer, block_idx, transformer_options, offloader, is_last=False):
         super().__init__()
         self.layer = layer
         self.block_idx = block_idx
         transformer_options['block_index'] = block_idx
         self.transformer_options = transformer_options
         self.offloader = offloader
+        self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        hidden_states, temb, pe, mod_scale1_a, mod_scale1_b, mod_gate1_a, mod_gate1_b, mod_scale2_a, mod_scale2_b, mod_gate2_a, mod_gate2_b, mod_zeros, sizes, endpoints, *masks = inputs
+        hidden_states, temb, pe, mod_scale1_a, mod_scale1_b, mod_gate1_a, mod_gate1_b, mod_scale2_a, mod_scale2_b, mod_gate2_a, mod_gate2_b, sizes, endpoints, *masks = inputs
+        # A constant, so built here rather than sent between pipeline stages (it would get no gradient).
+        mod_zeros = torch.zeros_like(mod_scale1_a)
         mod = ((mod_scale1_a, mod_scale1_b), (mod_gate1_a, mod_gate1_b), (mod_scale2_a, mod_scale2_b), (mod_gate2_a, mod_gate2_b), mod_zeros)
         seq_len, H, W = sizes
         prefix_len = seq_len - H*W
@@ -262,7 +320,11 @@ class TransformerLayer(nn.Module):
         hidden_states = self.layer(hidden_states, mod, pe, attn_fn, prefix_len, self.transformer_options)
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
-        return make_contiguous(hidden_states, temb, pe, mod_scale1_a, mod_scale1_b, mod_gate1_a, mod_gate1_b, mod_scale2_a, mod_scale2_b, mod_gate2_a, mod_gate2_b, mod_zeros, sizes, endpoints, *masks)
+        if self.is_last:
+            # Only what FinalLayer uses. With pipeline parallelism, a float tensor the next stage ignores gets no
+            # gradient, which crashes DeepSpeed.
+            return make_contiguous(hidden_states, temb, sizes)
+        return make_contiguous(hidden_states, temb, pe, mod_scale1_a, mod_scale1_b, mod_gate1_a, mod_gate1_b, mod_scale2_a, mod_scale2_b, mod_gate2_a, mod_gate2_b, sizes, endpoints, *masks)
 
 
 class FinalLayer(nn.Module):
@@ -278,7 +340,7 @@ class FinalLayer(nn.Module):
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     @torch.compiler.disable
     def forward(self, inputs):
-        hidden_states, temb, pe, mod_scale1_a, mod_scale1_b, mod_gate1_a, mod_gate1_b, mod_scale2_a, mod_scale2_b, mod_gate2_a, mod_gate2_b, mod_zeros, sizes, endpoints, *masks = inputs
+        hidden_states, temb, sizes = inputs
         seq_len, H, W = sizes
         prefix_len = seq_len - H*W
         B = hidden_states.shape[0]
