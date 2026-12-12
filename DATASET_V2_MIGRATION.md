@@ -437,7 +437,7 @@ what they cover.
 | `flux2` | Edit / reference images | done |
 | `ltx2` | Audio/video | not started |
 | `minimax_h3`, `minimax_h3_image` | Audio/video | not started |
-| `sdxl` | SDXL | not started |
+| `sdxl` | SDXL | done |
 
 ### Ideogram 4 (2026-12-12)
 
@@ -866,6 +866,45 @@ earlier LoRAs load. What changed in training, by the user's choices (all ComfyUI
   2511 full fine-tuning on 2 stages x 2 data parallel (the saved model has the 2511 marker).
 - The legacy dataset path (`legacy_dataset = true`, test-only) still works for text-to-image, not for edit datasets.
 - Not tested: real weight files; the vision-language model's image tokens against Diffusers.
+
+### SDXL (2026-12-12)
+
+Done, still on Diffusers (it trains its text encoders, and saves Kohya LoRAs and original-format checkpoints);
+`test_sdxl.py` (its own tests, not `ImageModelTests`, which assume cached text). What came up:
+- **Nothing loads at construction any more**, so the pipeline pickles: `load_diffusion_model()` loads the UNet and
+  both text encoders, `get_vae()` the VAE (float32, lazily: caching, and full fine-tune saving, which writes it into
+  the checkpoint). The spec caches latents only (no text encoders, as `get_text_encoders()` was already empty);
+  captions reach the first layer through `batch['caption']`, so caption dropout works as before.
+- **Text as ComfyUI gives it to the UNet** (by the user's rule; Diffusers' inference pads the same way, but truncates
+  at 77). The legacy code padded every caption to the batch's longest plus one, with the end token for both text
+  encoders (`tokenizer_2` was replaced by `tokenizer`), so the UNet saw a varying number of padding positions, and
+  CLIP-G padding that inference never gives it. Now ComfyUI's own SDXL tokenizers: chunks of 75 tokens with start and
+  end tokens, padded to 77 (CLIP-L with the end token, CLIP-G with 0), each chunk encoded alone, pooled output of
+  CLIP-G's first chunk. A caption with fewer chunks than the batch's most gets empty chunks, masked in
+  cross-attention, so its prediction is what it is alone. Parentheses are text: the caption is tokenized as ComfyUI
+  tokenizes it with escaped parentheses (the escapes also move ComfyUI's chunk boundaries, so this matters for
+  captions over 75 tokens).
+- **Bug fixed: the mid block ran in the wrong order, since `be404ce` (2025-02-17).** It ran resnet, resnet,
+  attention; Diffusers and ComfyUI run resnet, attention, resnet. `test_layers_match_diffusers_unet` checks the layers
+  against Diffusers' UNet (equal; the wrong order is 3% off on the tiny model).
+- **Bug fixed: transformers 5's `CLIPTextModel` has no `text_model` submodule** (`CLIPTextModelWithProjection` still
+  does), so CLIP-L's parameter names lost the `text_model.` prefix: Kohya LoRA keys (`lora_te1_encoder_...`) and full
+  checkpoints would have had CLIP-L keys nothing loads. Parameters are named as before (`_key_prefixes`).
+- **Bug fixed: full fine-tunes saved a VAE rounded to the training dtype.** `from_single_file(torch_dtype=bfloat16)`
+  loaded the VAE in bfloat16 before `upcast_vae()`, and the legacy code also cached with it. Now the float32 VAE from
+  `get_vae()` is passed in; the saved VAE equals the original.
+- LoRA leaves out CLIP-L's last layer (unused: SDXL takes the penultimate hidden states); full fine-tuning lists it as
+  unused in the gradient check.
+- Size conditioning unchanged: the latent's pixel size, crop 0, as ComfyUI's sampling does by default.
+- Pipeline parallelism: the text and the time embedding stop after the last layer that uses them.
+- `tests/models/training_step.py`: the final layer may return a tuple starting with the prediction (SDXL returns the
+  timesteps too, for SNR weighting).
+- Throwaway checks on the real SDXL base checkpoint against ComfyUI: text conditioning 0.4% off for a short prompt
+  (bfloat16), 0.3% (CLIP-L) / 2% (CLIP-G) for a 3-chunk prompt with parentheses, same token ids; the UNet 0.2% off.
+- **`deepspeed train.py` with the real checkpoint** (throwaway harness, after `cache_dataset.py`): LoRA on 1 GPU and
+  on 2 pipeline stages x 2 data parallel, full fine-tuning on 4 stages, and the legacy dataset path. ComfyUI loads all
+  keys of the saved LoRA (UNet, CLIP-L, CLIP-G); ComfyUI and `from_single_file` load the saved checkpoint, which has
+  the original's keys except `position_ids` and `logit_scale` (buffers; never saved).
 
 ## Phase 3: remove the legacy path
 

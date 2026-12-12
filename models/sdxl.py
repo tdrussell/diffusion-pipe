@@ -355,6 +355,28 @@ def apply_debiased_estimation(loss, timesteps, noise_scheduler, v_prediction=Fal
     return loss
 
 
+# ComfyUI's SDXL text encoding (comfy/sdxl_clip.py), as its CLIP Text Encode node gives it to the UNet: the caption in
+# chunks of 75 tokens, each with start and end tokens and padded to 77 (CLIP-L pads with the end token, CLIP-G with 0);
+# the penultimate hidden states of both, concatenated; CLIP-G's pooled output of the first chunk.
+CHUNK_LENGTH = 77
+
+
+def comfy_sdxl_tokenizers():
+    import comfy.sd1_clip
+    import comfy.sdxl_clip
+    return comfy.sd1_clip.SDTokenizer(), comfy.sdxl_clip.SDXLClipGTokenizer()
+
+
+def _chunk_ids(tokenizer, caption):
+    # Captions are text: tokenized as ComfyUI tokenizes the caption with its parentheses escaped (which is how
+    # literal parentheses are written there), not as prompt weighting. The escapes also decide where ComfyUI breaks
+    # chunks, so tokenizing the escaped text gives the same chunks.
+    escaped = caption.replace('(', r'\(').replace(')', r'\)')
+    chunks = tokenizer.tokenize_with_weights(escaped)
+    assert all(w == 1.0 for chunk in chunks for _, w, *_ in chunk), caption
+    return [[t for t, *_ in chunk] for chunk in chunks]
+
+
 class SDXLPipeline(BasePipeline):
     # Unique name, used to make the cache_dir path.
     name = 'sdxl'
@@ -369,6 +391,8 @@ class SDXLPipeline(BasePipeline):
     ]
 
     def __init__(self, config):
+        # Nothing is loaded here: the dataset spec's callables are methods of this object, which is pickled into the
+        # caching processes. load_diffusion_model() loads the UNet and the text encoders (trained), get_vae() the VAE.
         self.config = config
         self.model_config = self.config['model']
         self.v_pred = self.model_config.get('v_pred', False)
@@ -382,69 +406,121 @@ class SDXLPipeline(BasePipeline):
         if self.debiased_estimation_loss:
             logger.info('Using debiased_estimation_loss')
 
-        self.diffusers_pipeline = diffusers.StableDiffusionXLPipeline.from_single_file(
-            self.model_config['checkpoint_path'],
-            torch_dtype=self.model_config['dtype'],
-            add_watermarker=False,
-        )
-        # The two tokenizers should be the same. After all, the two sets of text embeddings are concatenated token-by-token.
-        # But in rare cases, the token count can differ (I've only seen off by 1), and this causes a failure. So work around it
-        # by forcing the tokenizers to be the same object.
-        self.diffusers_pipeline.tokenizer_2 = self.diffusers_pipeline.tokenizer
-        self.diffusers_pipeline.scheduler = diffusers.DDPMScheduler(
+        self.scheduler = diffusers.DDPMScheduler(
             beta_start=0.00085, beta_end=0.012, beta_schedule="scaled_linear", num_train_timesteps=1000, clip_sample=False
         )
-
         # TODO: sd-scripts has this come first. But that's technically wrong I think. You would want to change the scheduler
         # parameters to enforce ZTSNR before calculating the SNRs. Leaving it like this for now to match sd-scripts.
         prepare_scheduler_for_custom_training(self.scheduler)
         if self.v_pred:
             fix_noise_scheduler_betas_for_zero_terminal_snr(self.scheduler)
 
-        # Probably good to always do this for SDXL.
-        self.diffusers_pipeline.upcast_vae()
+        self.diffusers_pipeline = None
+        self._vae = None
+        self._tokenizers = None
+
+    def __getattr__(self, name):
+        # unet, text_encoder, text_encoder_2, ... of the loaded Diffusers pipeline. Private names are never forwarded
+        # (pickle looks some up before __dict__ is restored).
+        if name.startswith('_') or name == 'diffusers_pipeline':
+            raise AttributeError(name)
+        pipeline = self.__dict__.get('diffusers_pipeline')
+        if pipeline is None:
+            raise AttributeError(f'{name}: the SDXL pipeline is not loaded')
+        return getattr(pipeline, name)
+
+    def __getstate__(self):
+        state = super().__getstate__()
+        state['_tokenizers'] = None
+        return state
+
+    def load_diffusion_model(self):
+        pipeline = diffusers.StableDiffusionXLPipeline.from_single_file(
+            self.model_config['checkpoint_path'],
+            torch_dtype=self.model_config['dtype'],
+            # Loaded in float32 by get_vae(): loading it in the training dtype rounds the weights, and full fine-tune
+            # saving writes them into the checkpoint.
+            vae=self.get_vae(),
+            add_watermarker=False,
+        )
+        self._setup_pipeline(pipeline)
+
+    def _setup_pipeline(self, pipeline):
+        pipeline.scheduler = self.scheduler
+        self.diffusers_pipeline = pipeline
         self.unet.train()
         self.text_encoder.train()
         self.text_encoder_2.train()
         self._set_param_original_name()
 
-    def __getattr__(self, name):
-        return getattr(self.diffusers_pipeline, name)
+    def _key_prefixes(self):
+        # transformers 5's CLIPTextModel has no text_model submodule (CLIPTextModelWithProjection still does): name
+        # its parameters as before, as in the checkpoint and in Kohya LoRAs.
+        te1_prefix = 'text_encoder.' if hasattr(self.text_encoder, 'text_model') else 'text_encoder.text_model.'
+        return (('unet.', self.unet), (te1_prefix, self.text_encoder), ('text_encoder_2.', self.text_encoder_2))
 
     def _set_param_original_name(self):
-        for state_dict_key_prefix, module in (
-            ('unet.', self.unet),
-            ('text_encoder.', self.text_encoder),
-            ('text_encoder_2.', self.text_encoder_2),
-        ):
+        for state_dict_key_prefix, module in self._key_prefixes():
             for name, p in module.named_parameters():
                 p.original_name = state_dict_key_prefix + name
 
     def get_vae(self):
-        return self.vae
+        # Caching, and full fine-tune saving, which writes it into the checkpoint. float32 (SDXL's VAE overflows in
+        # half precision).
+        if self._vae is None:
+            self._vae = diffusers.AutoencoderKL.from_single_file(self.model_config['checkpoint_path'], torch_dtype=torch.float32)
+        return self._vae
 
     def get_text_encoders(self):
-        # TODO: support training with cached text embeddings.
+        # Trained, so not cached: they run in the first layer, on the captions.
         return []
+
+    # ---------------------------------------------------------------- caching
+
+    def get_dataset_spec(self):
+        return self.default_dataset_spec()
+
+    def num_text_encoders(self):
+        return 0
+
+    def cache_fingerprint_options(self, component):
+        return {'weights': self.model_config['checkpoint_path']}
+
+    def get_call_vae_fn(self, vae):
+        def fn(tensor):
+            tensor = tensor.to(vae.device, vae.dtype)
+            tensor = tensor*2 - 1
+            latents = vae.encode(tensor).latent_dist.sample()
+            if hasattr(vae.config, 'shift_factor') and vae.config.shift_factor is not None:
+                latents = latents - vae.config.shift_factor
+            latents = latents * vae.config.scaling_factor
+            return {'latents': latents}
+        return fn
+
+    # ---------------------------------------------------------------- adapters and saving
 
     def configure_adapter(self, adapter_config):
         if 'init_from_existing' in adapter_config:
             # For this model, load_adapter_weights() both creates the LoRA and loads its weights.
             return
 
+        (_, unet), (te1_prefix, te1), (_, te2) = self._key_prefixes()
         # Target all linear layers in the main blocks.
-        self._add_adapter(adapter_config, self.unet, [self.unet.down_blocks, self.unet.mid_block, self.unet.up_blocks], state_dict_key_prefix='unet.')
-        # Target all linear layers in the text encoder.
-        self._add_adapter(adapter_config, self.text_encoder, [self.text_encoder], state_dict_key_prefix='text_encoder.')
-        self._add_adapter(adapter_config, self.text_encoder_2, [self.text_encoder_2], state_dict_key_prefix='text_encoder_2.')
+        self._add_adapter(adapter_config, unet, [unet.down_blocks, unet.mid_block, unet.up_blocks], 'unet.')
+        # Target all linear layers in the text encoders, except CLIP-L's last layer: SDXL takes its penultimate hidden
+        # states (and CLIP-G's pooled output, which uses all of CLIP-G).
+        last_l = getattr(te1, 'text_model', te1).encoder.layers[-1]
+        self._add_adapter(adapter_config, te1, [te1], te1_prefix, exclude=set(last_l.modules()))
+        self._add_adapter(adapter_config, te2, [te2], 'text_encoder_2.')
 
-    def _add_adapter(self, adapter_config, top_level_module, target_modules, state_dict_key_prefix=''):
+    def _add_adapter(self, adapter_config, top_level_module, target_modules, state_dict_key_prefix, exclude=()):
         adapter_type = adapter_config['type']
+        module_names = {module: name for name, module in top_level_module.named_modules()}
         target_linear_modules = []
         for target_module in target_modules:
-            for name, submodule in target_module.named_modules():
-                if isinstance(submodule, nn.Linear):
-                    target_linear_modules.append(name)
+            for submodule in target_module.modules():
+                if isinstance(submodule, nn.Linear) and submodule not in exclude:
+                    target_linear_modules.append(module_names[submodule])
 
         if adapter_type == 'lora':
             peft_config = peft.LoraConfig(
@@ -496,7 +572,7 @@ class SDXLPipeline(BasePipeline):
             else:
                 raise RuntimeError(f'Unexpected parameter: {name}')
 
-        vae_state_dict = self.vae.state_dict()
+        vae_state_dict = self.get_vae().state_dict()
 
         # Convert the UNet model
         unet_state_dict = convert_unet_state_dict(unet_state_dict)
@@ -524,23 +600,38 @@ class SDXLPipeline(BasePipeline):
 
         save_file(state_dict, save_dir / 'model.safetensors', metadata={"format": "pt"})
 
-    def get_call_vae_fn(self, vae):
-        def fn(tensor):
-            tensor = tensor.to(vae.device, vae.dtype)
-            tensor = tensor*2 - 1
-            latents = vae.encode(tensor).latent_dist.sample()
-            if hasattr(vae.config, 'shift_factor') and vae.config.shift_factor is not None:
-                latents = latents - vae.config.shift_factor
-            latents = latents * vae.config.scaling_factor
-            return {'latents': latents}
-        return fn
+    # ---------------------------------------------------------------- training
+
+    def tokenize(self, captions):
+        """Token ids for CLIP-L and CLIP-G, [B, chunks * 77] each, as ComfyUI tokenizes each caption (see CHUNK_LENGTH),
+        and which tokens are the caption's [B, chunks * 77]: a caption with fewer chunks than the batch's longest is
+        followed by empty chunks, masked in cross-attention, so the UNet sees what it sees for the caption alone."""
+        if self._tokenizers is None:
+            self._tokenizers = comfy_sdxl_tokenizers()
+        tokenizer_l, tokenizer_g = self._tokenizers
+        ids_l = [_chunk_ids(tokenizer_l, caption) for caption in captions]
+        ids_g = [_chunk_ids(tokenizer_g, caption) for caption in captions]
+        empty_l, empty_g = _chunk_ids(tokenizer_l, '')[0], _chunk_ids(tokenizer_g, '')[0]
+        assert [len(c) for c in ids_l] == [len(c) for c in ids_g]
+        num_chunks = max(len(c) for c in ids_l)
+        mask = torch.zeros((len(captions), num_chunks * CHUNK_LENGTH), dtype=torch.bool)
+        for i, chunks in enumerate(ids_l):
+            mask[i, :len(chunks) * CHUNK_LENGTH] = True
+        ids_l = [c + [empty_l] * (num_chunks - len(c)) for c in ids_l]
+        ids_g = [c + [empty_g] * (num_chunks - len(c)) for c in ids_g]
+        ids_l = torch.tensor(ids_l, dtype=torch.int64).flatten(1)
+        ids_g = torch.tensor(ids_g, dtype=torch.int64).flatten(1)
+        assert ids_l.shape[1] == num_chunks * CHUNK_LENGTH, 'ComfyUI tokenizer chunks are not 77 tokens'
+        return ids_l, ids_g, mask
 
     def prepare_inputs(self, inputs, timestep_quantile=None):
+        self.check_same_size_latents(inputs)
         latents = inputs['latents'].float()
         caption = inputs['caption']
         mask = inputs['mask']
-        input_ids = self._get_input_ids(caption, self.tokenizer)
-        input_ids_2 = self._get_input_ids(caption, self.tokenizer_2)
+        input_ids, input_ids_2, text_mask = self.tokenize(caption)
+        if text_mask.all():
+            text_mask = torch.ones((text_mask.shape[0], 0), dtype=torch.bool)   # nothing masked
 
         bs, channels, h, w = latents.shape
         device = latents.device
@@ -564,33 +655,18 @@ class SDXLPipeline(BasePipeline):
         else:
             target = noise
 
-        pixel_height = latents.shape[-2] * self.vae_scale_factor
-        pixel_width = latents.shape[-1] * self.vae_scale_factor
-        # TODO: set original size based on actual source image? Not sure what other trainers do here.
-        original_size = target_size = (pixel_height, pixel_width)
-        add_time_ids = self._get_add_time_ids(
-            original_size,
-            (0, 0),
-            target_size,
-            dtype=torch.float32,
-            text_encoder_projection_dim=self.text_encoder_2.config.projection_dim,
-        ).expand(bs, -1)
+        # Size conditioning: original size, crop top-left, target size. ComfyUI's sampling gives the image size for
+        # both, crop 0.
+        pixel_height = h * self.spatial_compression
+        pixel_width = w * self.spatial_compression
+        add_time_ids = torch.tensor([[pixel_height, pixel_width, 0, 0, pixel_height, pixel_width]],
+                                    dtype=torch.float32).expand(bs, -1)
 
-        return (noisy_latents, timesteps, input_ids, input_ids_2, add_time_ids), (target, mask)
-
-    def _get_input_ids(self, prompt, tokenizer):
-        input_ids = tokenizer(
-            prompt,
-            padding="longest",
-            truncation=False,
-            add_special_tokens=False,
-            return_tensors="pt",
-        ).input_ids.to(torch.int64)
-        return input_ids
+        return (noisy_latents, timesteps, input_ids, input_ids_2, add_time_ids, text_mask), (target, mask)
 
     def to_layers(self):
-        layers = [InitialLayer(self.diffusers_pipeline)]
         unet = self.diffusers_pipeline.unet
+        layers = [InitialLayer(self.diffusers_pipeline)]
         for block in unet.down_blocks:
             layers.extend(UnetDownBlockLayer(block).to_layers())
         if unet.mid_block is not None:
@@ -598,7 +674,18 @@ class SDXLPipeline(BasePipeline):
         for i, block in enumerate(unet.up_blocks):
             is_final_block = i == len(unet.up_blocks) - 1
             layers.extend(UnetUpBlockLayer(block, is_final_block).to_layers())
+        # With pipeline parallelism, every float tensor sent to the next stage must get a gradient back: stop passing
+        # the text after the last cross-attention, and the time embedding after the last resnet (the final layer uses
+        # neither).
+        inner = layers[1:]
+        last_attn = max(i for i, layer in enumerate(inner) if getattr(layer, 'attn', None) is not None)
+        last_resnet = max(i for i, layer in enumerate(inner) if getattr(layer, 'resnet', None) is not None)
+        for i, layer in enumerate(inner):
+            layer.has_text = (i <= last_attn, i < last_attn)
+            layer.has_emb = (i <= last_resnet, i < last_resnet)
         layers.append(FinalLayer(unet, self))
+        layers[-1].has_text = (False, False)
+        layers[-1].has_emb = (False, False)
         return layers
 
     def get_param_groups(self, parameters):
@@ -650,16 +737,75 @@ class SDXLPipeline(BasePipeline):
             return loss
         return loss_fn
 
+    # ---------------------------------------------------------------- random components for tests
 
-class InitialLayer(nn.Module):
+    def init_random_diffusion_model(self, unet_config, text_encoder_config, text_encoder_2_config):
+        """A UNet and the two text encoders (what training loads) with random weights, from their configs:
+        diffusers.UNet2DConditionModel arguments and transformers.CLIPTextConfig arguments (CLIP-L, CLIP-G; vocab_size
+        49408, ComfyUI's tokenizer's)."""
+        import transformers
+        dtype = self.model_config['dtype']
+        unet = diffusers.UNet2DConditionModel(**unet_config).to(dtype)
+        text_encoder = transformers.CLIPTextModel(transformers.CLIPTextConfig(**text_encoder_config)).to(dtype)
+        text_encoder_2 = transformers.CLIPTextModelWithProjection(transformers.CLIPTextConfig(**text_encoder_2_config)).to(dtype)
+        pipeline = diffusers.StableDiffusionXLPipeline(
+            vae=None, text_encoder=text_encoder, text_encoder_2=text_encoder_2, tokenizer=None, tokenizer_2=None,
+            unet=unet, scheduler=self.scheduler, add_watermarker=False,
+        )
+        self._setup_pipeline(pipeline)
+
+    def init_random_vae(self, **config):
+        """diffusers.AutoencoderKL(**config), float32."""
+        self._vae = diffusers.AutoencoderKL(**config).to(torch.float32)
+
+
+# Layer inputs and outputs: (hidden_states, timesteps[, emb][, encoder_hidden_states, text_mask], forward_upsample_size,
+# *res_hidden_states). Each layer's has_emb / has_text are (in its input, in its output); see SDXLPipeline.to_layers.
+
+def unpack(inputs, has_emb, has_text):
+    hidden_states, timesteps, *rest = inputs
+    emb = rest.pop(0) if has_emb else None
+    text = (rest.pop(0), rest.pop(0)) if has_text else None
+    forward_upsample_size, *res_hidden_states = rest
+    return hidden_states, timesteps, emb, text, forward_upsample_size, tuple(res_hidden_states)
+
+
+def pack(hidden_states, timesteps, emb, text, forward_upsample_size, res_hidden_states, has_emb, has_text):
+    out = [hidden_states, timesteps]
+    if has_emb:
+        out.append(emb)
+    if has_text:
+        out.extend(text)
+    return make_contiguous(*out, forward_upsample_size, *res_hidden_states)
+
+
+def cross_attention(attn, hidden_states, text):
+    encoder_hidden_states, text_mask = text
+    # text_mask: empty if nothing is masked.
+    encoder_attention_mask = text_mask if text_mask.shape[1] > 0 else None
+    return attn(hidden_states, encoder_hidden_states=encoder_hidden_states, encoder_attention_mask=encoder_attention_mask,
+                return_dict=False)[0]
+
+
+class LayerIO(nn.Module):
+    has_emb = (True, True)
+    has_text = (True, True)
+
+    def unpack(self, inputs):
+        return unpack(inputs, self.has_emb[0], self.has_text[0])
+
+    def pack(self, hidden_states, timesteps, emb, text, forward_upsample_size, res_hidden_states):
+        return pack(hidden_states, timesteps, emb, text, forward_upsample_size, res_hidden_states, self.has_emb[1],
+                    self.has_text[1])
+
+
+class InitialLayer(LayerIO):
     def __init__(self, diffusers_pipeline):
         super().__init__()
         self.clip_skip = None
         self.diffusers_pipeline = diffusers_pipeline
         self.text_encoder = self.diffusers_pipeline.text_encoder
         self.text_encoder_2 = self.diffusers_pipeline.text_encoder_2
-        self.tokenizer = self.diffusers_pipeline.tokenizer
-        self.tokenizer_2 = self.diffusers_pipeline.tokenizer_2
         # Unet modules we need to register on the nn.Module
         self.time_proj = self.unet.time_proj
         self.time_embedding = self.unet.time_embedding
@@ -677,7 +823,7 @@ class InitialLayer(nn.Module):
         for tensor in inputs:
             if torch.is_floating_point(tensor):
                 tensor.requires_grad_(True)
-        sample, timestep, input_ids, input_ids_2, add_time_ids = inputs
+        sample, timestep, input_ids, input_ids_2, add_time_ids, text_mask = inputs
 
         # By default samples have to be AT least a multiple of the overall upsampling factor.
         # The overall upsampling factor is equal to 2 ** (# num of upsampling layers).
@@ -694,20 +840,6 @@ class InitialLayer(nn.Module):
                 break
         forward_upsample_size = torch.tensor(forward_upsample_size).to(sample.device)
 
-        # prompt_embeds_list = []
-        # for text_input_ids, text_encoder in [(input_ids, self.text_encoder), (input_ids_2, self.text_encoder_2)]:
-        #     prompt_embeds = text_encoder(text_input_ids, output_hidden_states=True)
-        #     # We are only ALWAYS interested in the pooled output of the final text encoder
-        #     if prompt_embeds[0].ndim == 2:
-        #         pooled_prompt_embeds = prompt_embeds[0]
-
-        #     if self.clip_skip is None:
-        #         prompt_embeds = prompt_embeds.hidden_states[-2]
-        #     else:
-        #         # "2" because SDXL always indexes from the penultimate layer.
-        #         prompt_embeds = prompt_embeds.hidden_states[-(self.clip_skip + 2)]
-        #     prompt_embeds_list.append(prompt_embeds)
-        # encoder_hidden_states = torch.concat(prompt_embeds_list, dim=-1)
         encoder_hidden_states, pooled_prompt_embeds = self.get_text_conditioning(input_ids, input_ids_2)
 
         add_time_ids = add_time_ids.to(pooled_prompt_embeds.dtype)
@@ -731,60 +863,31 @@ class InitialLayer(nn.Module):
         )
 
         sample = self.conv_in(sample)
-        down_block_res_samples = (sample,)
-
-        return make_contiguous(sample, timestep, emb, encoder_hidden_states, *down_block_res_samples, forward_upsample_size)
+        return self.pack(sample, timestep, emb, (encoder_hidden_states, text_mask), forward_upsample_size, (sample,))
 
     def get_text_conditioning(self, input_ids, input_ids_2):
-        prompt_embeds = self.get_prompt_embeds(input_ids, self.tokenizer, self.text_encoder)
-        prompt_embeds_2, pooled_prompt_embeds = self.get_prompt_embeds(input_ids_2, self.tokenizer_2, self.text_encoder_2, return_pooled_prompt_embeds=True)
+        """input_ids: [B, chunks * 77] (see SDXLPipeline.tokenize). Each chunk is encoded on its own, as ComfyUI does;
+        the hidden states are concatenated, and the pooled output is CLIP-G's of the first chunk."""
+        prompt_embeds, _ = self.get_prompt_embeds(input_ids, self.text_encoder)
+        prompt_embeds_2, pooled_prompt_embeds = self.get_prompt_embeds(input_ids_2, self.text_encoder_2)
         encoder_hidden_states = torch.concat([prompt_embeds, prompt_embeds_2], dim=-1)
         return encoder_hidden_states, pooled_prompt_embeds
 
-    # Supports arbitrary length input_ids by splitting into chunks of at most model_max_length.
-    def get_prompt_embeds(self, input_ids, tokenizer, text_encoder, return_pooled_prompt_embeds=False):
-        bos = tokenizer.bos_token_id
-        eos = tokenizer.eos_token_id
-        pad = tokenizer.pad_token_id
-        bs = input_ids.shape[0]
-        device = input_ids.device
-        chunks = torch.split(input_ids, tokenizer.model_max_length-2, dim=-1)
-        processed_chunks = []
-        # Add BOS and pad token, then replace the first pad token in each example with EOS.
-        for chunk in chunks:
-            chunk = torch.cat(
-                [
-                    torch.full((bs, 1), bos, device=device),
-                    chunk,
-                    torch.full((bs, 1), pad, device=device)
-                ],
-                dim=-1
-            )
-            first_pad_idx = torch.argmax((chunk == pad).to(torch.int32), dim=-1)
-            chunk[torch.arange(chunk.shape[0]), first_pad_idx] = eos
-            processed_chunks.append(chunk)
-
-        embed_chunks = []
-        for i, input_ids in enumerate(processed_chunks):
-            prompt_embeds = text_encoder(input_ids, output_hidden_states=True)
-            if i == 0 and return_pooled_prompt_embeds:
-                pooled_prompt_embeds = prompt_embeds[0]
-
-            if self.clip_skip is None:
-                prompt_embeds = prompt_embeds.hidden_states[-2]
-            else:
-                # "2" because SDXL always indexes from the penultimate layer.
-                prompt_embeds = prompt_embeds.hidden_states[-(self.clip_skip + 2)]
-
-            embed_chunks.append(prompt_embeds)
-
-        prompt_embeds = torch.cat(embed_chunks, dim=1)
-        if return_pooled_prompt_embeds:
-            return prompt_embeds, pooled_prompt_embeds
-        return prompt_embeds
+    def get_prompt_embeds(self, input_ids, text_encoder):
+        bs, length = input_ids.shape
+        num_chunks = length // CHUNK_LENGTH
+        output = text_encoder(input_ids.view(bs * num_chunks, CHUNK_LENGTH), output_hidden_states=True)
+        if self.clip_skip is None:
+            prompt_embeds = output.hidden_states[-2]
+        else:
+            # "2" because SDXL always indexes from the penultimate layer.
+            prompt_embeds = output.hidden_states[-(self.clip_skip + 2)]
+        prompt_embeds = prompt_embeds.reshape(bs, length, -1)
+        pooled = output[0].view(bs, num_chunks, -1)[:, 0] if output[0].ndim == 2 else None
+        return prompt_embeds, pooled
 
 
-class DownBlockInnerLayer(nn.Module):
+class DownBlockInnerLayer(LayerIO):
     def __init__(self, resnet, attn, append_residual_hidden_states=True):
         super().__init__()
         self.resnet = resnet
@@ -793,15 +896,15 @@ class DownBlockInnerLayer(nn.Module):
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        hidden_states, timesteps, emb, encoder_hidden_states, *res_hidden_states, forward_upsample_size = inputs
+        hidden_states, timesteps, emb, text, forward_upsample_size, res_hidden_states = self.unpack(inputs)
         hidden_states = self.resnet(hidden_states, emb)
         if self.attn is not None:
-            hidden_states = self.attn(hidden_states, encoder_hidden_states=encoder_hidden_states, return_dict=False)[0]
+            hidden_states = cross_attention(self.attn, hidden_states, text)
         res_hidden_states += (hidden_states,)
-        return make_contiguous(hidden_states, timesteps, emb, encoder_hidden_states, *res_hidden_states, forward_upsample_size)
+        return self.pack(hidden_states, timesteps, emb, text, forward_upsample_size, res_hidden_states)
 
 
-class MidBlockInnerLayer(nn.Module):
+class MidBlockInnerLayer(LayerIO):
     def __init__(self, resnet, attn):
         super().__init__()
         self.resnet = resnet
@@ -809,14 +912,14 @@ class MidBlockInnerLayer(nn.Module):
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        hidden_states, timesteps, emb, encoder_hidden_states, *res_hidden_states, forward_upsample_size = inputs
-        hidden_states = self.resnet(hidden_states, emb)
+        hidden_states, timesteps, emb, text, forward_upsample_size, res_hidden_states = self.unpack(inputs)
         if self.attn is not None:
-            hidden_states = self.attn(hidden_states, encoder_hidden_states=encoder_hidden_states, return_dict=False)[0]
-        return make_contiguous(hidden_states, timesteps, emb, encoder_hidden_states, *res_hidden_states, forward_upsample_size)
+            hidden_states = cross_attention(self.attn, hidden_states, text)
+        hidden_states = self.resnet(hidden_states, emb)
+        return self.pack(hidden_states, timesteps, emb, text, forward_upsample_size, res_hidden_states)
 
 
-class UpBlockInnerLayer(nn.Module):
+class UpBlockInnerLayer(LayerIO):
     def __init__(self, resnet, attn):
         super().__init__()
         self.resnet = resnet
@@ -824,31 +927,31 @@ class UpBlockInnerLayer(nn.Module):
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        hidden_states, timesteps, emb, encoder_hidden_states, *res_hidden_states, forward_upsample_size = inputs
+        hidden_states, timesteps, emb, text, forward_upsample_size, res_hidden_states = self.unpack(inputs)
         res_tmp = res_hidden_states[-1]
         res_hidden_states = res_hidden_states[:-1]
         hidden_states = torch.cat([hidden_states, res_tmp], dim=1)
         hidden_states = self.resnet(hidden_states, emb)
         if self.attn is not None:
-            hidden_states = self.attn(hidden_states, encoder_hidden_states=encoder_hidden_states, return_dict=False)[0]
-        return make_contiguous(hidden_states, timesteps, emb, encoder_hidden_states, *res_hidden_states, forward_upsample_size)
+            hidden_states = cross_attention(self.attn, hidden_states, text)
+        return self.pack(hidden_states, timesteps, emb, text, forward_upsample_size, res_hidden_states)
 
 
-class DownsamplerLayer(nn.Module):
+class DownsamplerLayer(LayerIO):
     def __init__(self, downsamplers):
         super().__init__()
         self.downsamplers = downsamplers
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        hidden_states, timesteps, emb, encoder_hidden_states, *res_hidden_states, forward_upsample_size = inputs
+        hidden_states, timesteps, emb, text, forward_upsample_size, res_hidden_states = self.unpack(inputs)
         for downsampler in self.downsamplers:
             hidden_states = downsampler(hidden_states)
         res_hidden_states += (hidden_states,)
-        return make_contiguous(hidden_states, timesteps, emb, encoder_hidden_states, *res_hidden_states, forward_upsample_size)
+        return self.pack(hidden_states, timesteps, emb, text, forward_upsample_size, res_hidden_states)
 
 
-class UpsamplerLayer(nn.Module):
+class UpsamplerLayer(LayerIO):
     def __init__(self, upsamplers, is_final_block):
         super().__init__()
         self.upsamplers = upsamplers
@@ -856,36 +959,19 @@ class UpsamplerLayer(nn.Module):
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        hidden_states, timesteps, emb, encoder_hidden_states, *res_hidden_states, forward_upsample_size = inputs
+        hidden_states, timesteps, emb, text, forward_upsample_size, res_hidden_states = self.unpack(inputs)
         if not self.is_final_block and forward_upsample_size:
             upsample_size = res_hidden_states[-1].shape[2:]
         else:
             upsample_size = None
         for upsampler in self.upsamplers:
             hidden_states = upsampler(hidden_states, upsample_size)
-        return make_contiguous(hidden_states, timesteps, emb, encoder_hidden_states, *res_hidden_states, forward_upsample_size)
+        return self.pack(hidden_states, timesteps, emb, text, forward_upsample_size, res_hidden_states)
 
 
-class UnetDownBlockLayer(nn.Module):
+class UnetDownBlockLayer:
     def __init__(self, block):
-        super().__init__()
         self.block = block
-
-    @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
-    def forward(self, inputs):
-        sample, timesteps, emb, encoder_hidden_states, *down_block_res_samples, forward_upsample_size = inputs
-
-        if hasattr(self.block, "has_cross_attention") and self.block.has_cross_attention:
-            sample, res_samples = self.block(
-                hidden_states=sample,
-                temb=emb,
-                encoder_hidden_states=encoder_hidden_states,
-            )
-        else:
-            sample, res_samples = self.block(hidden_states=sample, temb=emb)
-
-        down_block_res_samples += res_samples
-        return make_contiguous(sample, timesteps, emb, encoder_hidden_states, *down_block_res_samples, forward_upsample_size)
 
     def to_layers(self):
         layers = []
@@ -898,27 +984,12 @@ class UnetDownBlockLayer(nn.Module):
         return layers
 
 
-class UnetMidBlockLayer(nn.Module):
+class UnetMidBlockLayer:
     def __init__(self, block):
-        super().__init__()
         self.block = block
 
-    @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
-    def forward(self, inputs):
-        sample, timesteps, emb, encoder_hidden_states, *down_block_res_samples, forward_upsample_size = inputs
-
-        if hasattr(self.block, "has_cross_attention") and self.block.has_cross_attention:
-            sample = self.block(
-                sample,
-                emb,
-                encoder_hidden_states=encoder_hidden_states,
-            )
-        else:
-            sample = self.mid_block(sample, emb)
-
-        return make_contiguous(sample, timesteps, emb, encoder_hidden_states, *down_block_res_samples, forward_upsample_size)
-
     def to_layers(self):
+        # Diffusers' UNetMidBlock2DCrossAttn: a resnet, then (attention, resnet) pairs.
         layers = []
         resnets = self.block.resnets
         attentions = self.block.attentions
@@ -928,43 +999,10 @@ class UnetMidBlockLayer(nn.Module):
         return layers
 
 
-class UnetUpBlockLayer(nn.Module):
+class UnetUpBlockLayer:
     def __init__(self, block, is_final_block):
-        super().__init__()
         self.block = block
         self.is_final_block = is_final_block
-
-    @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
-    def forward(self, inputs):
-        sample, timesteps, emb, encoder_hidden_states, *down_block_res_samples, forward_upsample_size = inputs
-
-        res_samples = down_block_res_samples[-len(self.block.resnets) :]
-        down_block_res_samples = down_block_res_samples[: -len(self.block.resnets)]
-
-        # if we have not reached the final block and need to forward the
-        # upsample size, we do it here
-        if not self.is_final_block and forward_upsample_size:
-            upsample_size = down_block_res_samples[-1].shape[2:]
-        else:
-            upsample_size = None
-
-        if hasattr(self.block, "has_cross_attention") and self.block.has_cross_attention:
-            sample = self.block(
-                hidden_states=sample,
-                temb=emb,
-                res_hidden_states_tuple=res_samples,
-                encoder_hidden_states=encoder_hidden_states,
-                upsample_size=upsample_size,
-            )
-        else:
-            sample = self.block(
-                hidden_states=sample,
-                temb=emb,
-                res_hidden_states_tuple=res_samples,
-                upsample_size=upsample_size,
-            )
-
-        return make_contiguous(sample, timesteps, emb, encoder_hidden_states, *down_block_res_samples, forward_upsample_size)
 
     def to_layers(self):
         layers = []
@@ -977,17 +1015,16 @@ class UnetUpBlockLayer(nn.Module):
         return layers
 
 
-class FinalLayer(nn.Module):
+class FinalLayer(LayerIO):
     def __init__(self, unet, pipeline):
         super().__init__()
-        self.pipeline = pipeline
         self.conv_norm_out = unet.conv_norm_out
         self.conv_act = unet.conv_act
         self.conv_out = unet.conv_out
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        sample, timesteps, emb, encoder_hidden_states, *down_block_res_samples, forward_upsample_size = inputs
+        sample, timesteps, emb, text, forward_upsample_size, res_hidden_states = self.unpack(inputs)
 
         if self.conv_norm_out:
             sample = self.conv_norm_out(sample)

@@ -101,8 +101,10 @@ def run_micro_batch(model, micro_batch, device='cuda', checkpoint_func=None):
 
     output = x
     target = label[0]
-    assert torch.is_tensor(output), f'final layer returned {type(output).__name__}, expected a tensor'
-    assert output.shape == target.shape, f'model output shape {tuple(output.shape)} != target shape {tuple(target.shape)}'
+    # The prediction, or a tuple starting with it, with more for the loss function (SDXL: the timesteps).
+    prediction = output[0] if isinstance(output, tuple) else output
+    assert torch.is_tensor(prediction), f'final layer returned {type(prediction).__name__}, expected a tensor'
+    assert prediction.shape == target.shape, f'model output shape {tuple(prediction.shape)} != target shape {tuple(target.shape)}'
 
     loss = model.get_loss_fn()(output, label)
     loss.backward()

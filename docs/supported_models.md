@@ -45,7 +45,7 @@ unet_lr = 4e-5
 text_encoder_1_lr = 2e-5
 text_encoder_2_lr = 2e-5
 ```
-Unlike other models, for SDXL the text embeddings are not cached, and the text encoders are trained.
+Unlike other models, for SDXL the text embeddings are not cached, and the text encoders are trained. Captions are given to the text encoders as ComfyUI does at inference: in chunks of 75 tokens, each padded to 77, so captions can be longer than 77 tokens. Parentheses in captions are plain text (no prompt weighting), as escaped parentheses are in ComfyUI.
 
 SDXL can be full fine tuned. Just remove the [adapter] table in the config file. You will need 48GB VRAM. 2x24GB GPUs works with pipeline_stages=2.
 
