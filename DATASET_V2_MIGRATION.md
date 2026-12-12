@@ -356,8 +356,40 @@ base-class implementation in `models/base.py`:
 | Audio models | `ltx2`, `minimax_h3` | `audio_sample_rate`, `LatentEncodeBatch.audio`. `minimax_h3` also reads `model.uncond_dict`: switch to `TrainingDataset.get_uncond_record`. |
 | SDXL | `sdxl` | Trains its text encoders (`text_encoder_1_lr` etc.), so its TEs are `cached=False` when trained. Legacy `DatasetManager` keeps the SDXL VAE on CPU after caching because full fine-tune saving needs it (`utils/dataset.py:1209`); keep that behaviour. |
 
-Order: Cosmos-Predict2 (phase 1), then one model per group, starting with the simplest groups, then the rest. After each
-model, run the full suite.
+Order: Cosmos-Predict2 (phase 1), then one model per group, starting with the simplest groups, then the rest.
+
+**Which tests to run (decided by the user, 2026-12-12).** After each model, run the quick suite
+(`python -m pytest -m "not e2e"`, under a minute). Run the full suite (with e2e, about 9 min) only when the commit
+touches shared code: `models/base.py`, `train.py`, `cache_dataset.py`, or anything under `utils/` or `dataset_v2/`.
+The e2e tests only run Cosmos-Predict2 / Anima, so a commit that only adds a model file and its tests can't change
+what they cover.
+
+**Status per model** (`model.type` in `models/registry.py`). Done = implements `get_dataset_spec()` and has
+`tests/models/test_<model>.py`.
+
+| `model.type` | Group | Phase 2 |
+|---|---|---|
+| `cosmos_predict2`, `anima` | (phase 1) | done |
+| `z_image` | ComfyPipeline image | done |
+| `ernie_image` | ComfyPipeline image | not started |
+| `ideogram4` | ComfyPipeline image | not started |
+| `qwen_image21` | ComfyPipeline image | not started |
+| `moss_image` | ComfyPipeline image | not started |
+| `krea2` | ComfyPipeline image | not started |
+| `auraflow` | BasePipeline image | not started |
+| `chroma` | BasePipeline image | not started |
+| `hunyuan_image` | BasePipeline image | not started |
+| `lumina_2` | BasePipeline image | not started |
+| `sd3` | BasePipeline image | not started |
+| `hunyuan-video` | Video | not started |
+| `hunyuan_video_15` | Video | not started |
+| `wan` | Video | not started |
+| `flux` | Edit / reference images | not started |
+| `qwen_image` | Edit / reference images | not started |
+| `flux2` | Edit / reference images | not started |
+| `ltx2` | Audio | not started |
+| `minimax_h3`, `minimax_h3_image` | Audio | not started |
+| `sdxl` | SDXL | not started |
 
 ## Phase 3: remove the legacy path
 
