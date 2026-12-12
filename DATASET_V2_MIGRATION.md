@@ -420,7 +420,7 @@ what they cover.
 | `cosmos_predict2`, `anima` | (phase 1) | done |
 | `z_image` | ComfyPipeline image | done |
 | `ernie_image` | ComfyPipeline image | done |
-| `ideogram4` | ComfyPipeline image | not started |
+| `ideogram4` | ComfyPipeline image | done |
 | `qwen_image21` | ComfyPipeline image | not started |
 | `moss_image` | ComfyPipeline image | not started |
 | `krea2` | ComfyPipeline image | not started |
@@ -438,6 +438,25 @@ what they cover.
 | `ltx2` | Audio | not started |
 | `minimax_h3`, `minimax_h3_image` | Audio | not started |
 | `sdxl` | SDXL | not started |
+
+### Ideogram 4 (2026-12-12)
+
+Done, on the generic spec; `test_ideogram4.py` is the shared class with sizes. What came up:
+- **Bug fixed: Ideogram 4 training crashed at the first step, since `3d39e62` (2026-08-03).** That commit bumped
+  ComfyUI past `f966a2b38` (2026-07-25), after which ComfyUI's Ideogram 4 attention takes RoPE as a matrix
+  (`_split_half_rope_matrix`); `InitialLayer` still passed the `(cos, sin, neg_sin)` tuple.
+- **Bug fixed: pipeline parallelism would crash** at every stage boundary: the float attention mask and the RoPE
+  tensors didn't require grad, and the last block sent them to `FinalLayer`, which ignores them. The mask now
+  travels as bool (each block converts it), `freqs_cis` requires grad, and the last block sends only what
+  `FinalLayer` uses.
+- Matches ComfyUI inference for caption padding without changes: text positions start at 0, image positions at a
+  fixed offset, and padding is its own attention segment. Both padding tests pass.
+- Random init: `Ideogram4.unet_extra_config` (the real sizes) overrides the config the class is constructed
+  with, so `init_random_diffusion_model` updates `unet_config` afterwards. The text encoder taps 13 layers up to the
+  36th, so the tiny one has all 36 layers (text dim 13 x hidden).
+- Tested with the text-only Qwen3-8B text encoder. The full Qwen3-VL-8B variant (`te_qwen3vl`, picked by the weight
+  file) isn't covered.
+- `CommonPipeline.check_same_size_latents(inputs)`: the mixed-size error, now shared by Z-Image, Ernie and Ideogram 4.
 
 ## Phase 3: remove the legacy path
 

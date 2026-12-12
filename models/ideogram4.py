@@ -5,10 +5,13 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from models.base import ComfyPipeline, make_contiguous
+from models.base import ComfyPipeline, make_contiguous, random_flux2_vae_state_dict
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift
 from utils.offloading import ModelOffloader
 import comfy.latent_formats
+import comfy.supported_models
+import comfy.text_encoders.ideogram4
+from comfy.ldm.ideogram4.model import _split_half_rope_matrix
 from comfy.text_encoders.llama import precompute_freqs_cis
 
 
@@ -31,11 +34,40 @@ class Ideogram4Pipeline(ComfyPipeline):
         self.latent_format = comfy.latent_formats.Flux2()
         self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
 
+    def get_dataset_spec(self):
+        return self.default_dataset_spec()
+
+    # Randomly initialized components for tests (see ComfyPipeline._init_random_diffusion_model).
+
+    def init_random_diffusion_model(self, **unet_config_overrides):
+        """unet_config_overrides are comfy.ldm.ideogram4.model.Ideogram4Transformer2DModel arguments, e.g.
+        num_layers, num_attention_heads, attention_head_dim (sum(mrope_section) * 2 = head size), intermediate_size,
+        adaln_dim, llm_features_dim (= 13 x the text encoder's hidden size). The defaults are the real sizes."""
+        model_config = comfy.supported_models.Ideogram4({'image_model': 'ideogram4', 'in_channels': 128, 'num_layers': 34})
+        # The class's unet_extra_config (the real sizes) overrides what the constructor gets.
+        model_config.unet_config.update(unet_config_overrides)
+        self._init_random_diffusion_model(model_config)
+
+    def init_random_vae(self, decoder_ch=128):
+        """A Flux2 VAE (see random_flux2_vae_state_dict)."""
+        self._init_random_vae(random_flux2_vae_state_dict(decoder_ch))
+
+    def init_random_text_encoder(self, **config_overrides):
+        """The text-only Qwen3-8B text encoder (comfy.text_encoders.ideogram4.te); config_overrides change its config
+        (comfy.text_encoders.llama.Qwen3_8BConfig), e.g. hidden_size. It taps 13 layers up to the 36th, so it needs
+        num_hidden_layers=36."""
+        # dtype_llama: what comfy.sd.load_clip detects from the (bf16) weight file.
+        self._init_random_text_encoder(
+            0, comfy.text_encoders.ideogram4.te(dtype_llama=torch.bfloat16), comfy.text_encoders.ideogram4.Ideogram4Tokenizer,
+            {'qwen3vl_8b_model_config': config_overrides},
+        )
+
     def to_layers(self):
         diffusion_model = self.diffusion_model
         layers = [InitialLayer(diffusion_model)]
+        num_blocks = len(diffusion_model.layers)
         for i, block in enumerate(diffusion_model.layers):
-            layers.append(TransformerLayer(block, i, self.offloader))
+            layers.append(TransformerLayer(block, i, self.offloader, is_last=(i == num_blocks - 1)))
         layers.append(FinalLayer(diffusion_model))
         return layers
 
@@ -58,6 +90,7 @@ class Ideogram4Pipeline(ComfyPipeline):
         return text_embeds, attention_mask
 
     def prepare_inputs(self, inputs, timestep_quantile=None):
+        self.check_same_size_latents(inputs)
         latents = inputs['latents'].float()
         mask = inputs['mask']
 
@@ -205,38 +238,45 @@ class InitialLayer(nn.Module):
             llm = self.llm_cond_proj(llm) * text_mask
             h[:, :L_text] = h[:, :L_text] + llm
 
-        h = h + self.embed_image_indicator((indicator == OUTPUT_IMAGE_INDICATOR).to(torch.long))
+        h = h + self.embed_image_indicator((indicator == OUTPUT_IMAGE_INDICATOR).to(torch.long), out_dtype=h.dtype)
 
         # Qwen3-VL interleaved MRoPE; position_ids (B, L, 3) -> (3, L) (same across batch).
         freqs_cis = precompute_freqs_cis(
             self.head_dim, position_ids[0].transpose(0, 1), self.rope_theta,
             rope_dims=self.mrope_section, interleaved_mrope=True, device=position_ids.device,
         )
-
-        if attn_mask.dtype == torch.bool:
-            attn_mask = torch.zeros_like(attn_mask, dtype=h.dtype).masked_fill_(~attn_mask, -torch.finfo(h.dtype).max)
+        freqs_cis = _split_half_rope_matrix(freqs_cis)
+        # Sent between pipeline stages: floats must require grad (it gets one through RoPE); the attention mask stays
+        # bool, and each block converts it.
+        freqs_cis.requires_grad_(True)
 
         sizes = torch.tensor([L_text, gh, gw], device=h.device)
 
-        return make_contiguous(h, attn_mask, adaln_input, sizes, *freqs_cis)
+        return make_contiguous(h, attn_mask, adaln_input, sizes, freqs_cis)
 
 
 class TransformerLayer(nn.Module):
-    def __init__(self, layer, block_idx, offloader):
+    def __init__(self, layer, block_idx, offloader, is_last=False):
         super().__init__()
         self.layer = layer
         self.block_idx = block_idx
         self.offloader = offloader
+        self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        h, attn_mask, adaln_input, sizes, *freqs_cis = inputs
+        h, attn_mask, adaln_input, sizes, freqs_cis = inputs
 
         self.offloader.wait_for_block(self.block_idx)
-        h = self.layer(h, attn_mask, freqs_cis, adaln_input)
+        float_mask = torch.zeros_like(attn_mask, dtype=h.dtype).masked_fill_(~attn_mask, -torch.finfo(h.dtype).max)
+        h = self.layer(h, float_mask, freqs_cis, adaln_input)
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
-        return make_contiguous(h, attn_mask, adaln_input, sizes, *freqs_cis)
+        if self.is_last:
+            # Only what FinalLayer uses. With pipeline parallelism, a float tensor the next stage ignores (attn_mask,
+            # freqs_cis) gets no gradient, which crashes DeepSpeed.
+            return make_contiguous(h, adaln_input, sizes)
+        return make_contiguous(h, attn_mask, adaln_input, sizes, freqs_cis)
 
 
 class FinalLayer(nn.Module):
@@ -249,7 +289,7 @@ class FinalLayer(nn.Module):
         return getattr(self.model[0], name)
 
     def forward(self, inputs):
-        h, attn_mask, adaln_input, sizes, *freqs_cis = inputs
+        h, adaln_input, sizes = inputs
         out = self.final_layer(h, adaln_input)
         L_text, gh, gw = sizes
         out = -self._tokens_to_img(out[:, L_text:], gh, gw)

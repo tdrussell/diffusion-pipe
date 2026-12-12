@@ -375,6 +375,17 @@ class CommonPipeline:
     # embeddings), so existing caches are recomputed.
     cache_version = 1
 
+    def check_same_size_latents(self, inputs):
+        """For prepare_inputs of models that stack a micro-batch's latents. dataset_v2 collates differently shaped
+        items into lists, which happens only with aspect-ratio bucketing off."""
+        if isinstance(inputs['latents'], list):
+            raise ValueError(
+                f'{self.name} needs every item in a micro-batch to have the same size, but got '
+                f'{len(inputs["latents"])} items of different sizes. This happens when aspect-ratio bucketing is off '
+                '(no min_ar / max_ar / num_ar_buckets / ar_buckets at the top level of the dataset config): turn it on, '
+                'or set the micro-batch size to 1 (micro_batch_size_per_gpu, or image_micro_batch_size_per_gpu if set).'
+            )
+
     def default_dataset_spec(self):
         if self.framerate is not None:
             raise NotImplementedError(f'{type(self).__name__}: default_dataset_spec() is for image models')
