@@ -489,8 +489,11 @@ class MinimaxH3Pipeline(ComfyPipeline):
         if self.model_config.get('audio_vae'):
             audio_model = comfy.ldm.minimax.audio_vae.MiniMaxH3AudioVAE()
             randomize_parameters(audio_model)
-            audio_model.latents_mean.zero_()   # buffers, uninitialized until weights load
+            # Buffers, uninitialized until weights load. Garbage in zero_k_bias (the key bias between q_bias and
+            # v_bias) overflowed the attention logits of some frames: NaN in their latents.
+            audio_model.latents_mean.zero_()
             audio_model.latents_std.fill_(1)
+            audio_model.pre_block.attn.zero_k_bias.zero_()
             audio = comfy.sd.VAE(sd=audio_model.state_dict())
             audio.throw_exception_if_invalid()
         self.vae.set_model(MinimaxVAEs(video, audio))

@@ -1,5 +1,9 @@
+import contextlib
+import functools
 import os
 import socket
+import sys
+import warnings
 
 import pytest
 import torch
@@ -38,6 +42,55 @@ def _train_py_setup():
     torch.cuda.set_device(int(os.environ['LOCAL_RANK']))
     yield
     torch.distributed.destroy_process_group()
+
+
+@contextlib.contextmanager
+def uninitialized_memory_as_nan():
+    """Fill memory that torch.empty & co. allocate with NaN (integers with their max) instead of leaving whatever it
+    held. ComfyUI builds modules with empty parameters and buffers, and an init_random_* method that misses one leaves
+    garbage in it: a test that passes or fails depending on what earlier tests freed. With this it fails every time."""
+    enabled = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    fill = torch.utils.deterministic.fill_uninitialized_memory
+    # fill_uninitialized_memory takes effect only in deterministic mode; warn_only, so ops without a deterministic
+    # implementation still run (it only affects their warnings, which are of no interest here).
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    torch.utils.deterministic.fill_uninitialized_memory = True
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings('ignore', message='.*deterministic', category=UserWarning)
+            yield
+    finally:
+        torch.utils.deterministic.fill_uninitialized_memory = fill
+        torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
+
+
+def _with_uninitialized_memory_as_nan(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with uninitialized_memory_as_nan():
+            return fn(*args, **kwargs)
+    return wrapper
+
+
+@pytest.fixture(scope='session', autouse=True)
+def _random_init_without_uninitialized_memory():
+    """Run every model's init_random_* methods (and ComfyPipeline's _init_random_* helpers) under
+    uninitialized_memory_as_nan. The test modules import their models at collection, before this runs."""
+    patched = []
+    for module_name, module in list(sys.modules.items()):
+        if not module_name.startswith('models.'):
+            continue
+        for cls in list(vars(module).values()):
+            if not (isinstance(cls, type) and cls.__module__ == module_name):
+                continue
+            for name, fn in list(vars(cls).items()):
+                if name.startswith(('init_random_', '_init_random_')) and callable(fn):
+                    patched.append((cls, name, fn))
+                    setattr(cls, name, _with_uninitialized_memory_as_nan(fn))
+    yield
+    for cls, name, fn in patched:
+        setattr(cls, name, fn)
 
 
 @pytest.fixture(autouse=True)
