@@ -75,7 +75,8 @@ class _Dir:
 
 
 class TrainingDataset(torch.utils.data.Dataset):
-    """Map-style dataset indexed by the global batch counter s. Returns this DP rank's collated slice."""
+    """Map-style dataset indexed by the global batch counter s. Returns this DP rank's slice as a list of
+    `batch_cfg.grad_accum` micro-batches, each collated from its own examples."""
 
     def __init__(self, dataset_cfg: DatasetConfig, spec, batch_cfg: BatchConfig, dp_rank: int = 0, dp_world: int = 1,
                  barrier_fn=None, is_eval: bool = False, iteration_order_dir: str | None = None, storage=None):
@@ -91,6 +92,7 @@ class TrainingDataset(torch.utils.data.Dataset):
         self.batch_cfg = batch_cfg
         self.dp_rank, self.dp_world = dp_rank, dp_world
         self.is_eval = is_eval
+        self.grad_accum = batch_cfg.grad_accum
         self.mode = dataset_cfg.sampling
         self.seed = dataset_cfg.seed
         self.storage = storage or default_storage()
@@ -169,12 +171,14 @@ class TrainingDataset(torch.utils.data.Dataset):
         x, e = self.locate(g)
         return self.bucket_keys[self.media_bucket[self.media_off[x.k] + int(x.e_media[e])]]
 
-    def __getitem__(self, s: int) -> dict:
+    def __getitem__(self, s: int) -> list:
         ids, slot0 = self.rank_slice(s)
         exs = [self.load_example(int(g), s, slot0 + j) for j, g in enumerate(ids)]
-        batch = collate(exs)
-        batch['bucket'] = self.bucket_of_example(int(ids[0]))
-        return batch
+        bucket = self.bucket_of_example(int(ids[0]))
+        # Each micro-batch is collated from its own examples, so its tensors stack when its items share a shape, even
+        # if the step as a whole mixes shapes (free-AR mode; with micro-batch size 1, always).
+        m = len(exs) // self.grad_accum
+        return [{**collate(exs[i:i + m]), 'bucket': bucket} for i in range(0, len(exs), m)]
 
     # -------------------------------------------------- loading
     def _read(self, path, offset, length) -> dict:
@@ -249,7 +253,8 @@ _LIST_KEYS = ('caption', 'is_video', 'extra', 'audio_pixels', 'ref_pixels')
 
 
 def collate(examples: list) -> dict:
-    """Batch examples (design §12.4). Each example may carry '_hw' (pixel h, w) used to fill missing masks."""
+    """Batch the examples of one micro-batch (design §12.4). Each example may carry '_hw' (pixel h, w) used to fill
+    missing masks."""
     base = set(examples[0]) - {'mask', '_hw'}
     for ex in examples[1:]:
         diff = (set(ex) - {'mask', '_hw'}) ^ base
@@ -284,46 +289,6 @@ def collate(examples: list) -> dict:
     return out
 
 
-def split_batch(batch: dict, n: int) -> list:
-    """Default micro-batch split: tensors on dim 0, lists sliced, None kept, dicts recursively; tuples copied.
-
-    A value that collate left as a list because shapes differed (free-AR mode) is stacked again in each micro-batch
-    whose items all have the same shape, so a micro-batch looks as if collate had built it from its own items.
-    """
-    def size_of(b):
-        for v in b.values():
-            if torch.is_tensor(v) or isinstance(v, list):
-                return len(v)
-            if isinstance(v, dict):
-                s = size_of(v)
-                if s is not None:
-                    return s
-        return None
-
-    B = size_of(batch)
-    if B is None or n == 1:
-        return [batch] if n == 1 else [dict(batch) for _ in range(n)]
-    if B % n:
-        raise ValueError(f'batch of {B} cannot be split into {n} micro-batches')
-    m = B // n
-
-    def part(v, i):
-        if torch.is_tensor(v):
-            return v[i * m:(i + 1) * m]
-        if isinstance(v, list):
-            return v[i * m:(i + 1) * m]
-        if isinstance(v, dict):
-            return {k: part(x, i) for k, x in v.items()}
-        return v
-
-    def restack(k, v):
-        if k in _LIST_KEYS or not isinstance(v, list) or not v or not all(torch.is_tensor(x) for x in v):
-            return v
-        return _stack_or_list(v)
-
-    return [{k: restack(k, part(v, i)) for k, v in batch.items()} for i in range(n)]
-
-
 # ---------------------------------------------------------------- DataLoader wrapper
 
 
@@ -343,19 +308,22 @@ def _identity(x):
 
 
 class DataLoaderWrapper:
-    """Infinite iteration, gradient-accumulation micro-batches, epoch tracking, checkpoint state (design §12.6)."""
+    """Infinite iteration, gradient-accumulation micro-batches, epoch tracking, checkpoint state (design §12.6).
+
+    Yields one micro-batch per next(); `dataset.grad_accum` of them make one batch (one optimizer step). The optional
+    `prepare_fn(micro_batch)` runs in the main process on each micro-batch, for all of a batch's micro-batches as
+    soon as the batch is loaded, in order.
+    """
 
     WAIT_WARN_FRACTION = 0.10
     WAIT_WINDOW = 100
 
-    def __init__(self, dataset: TrainingDataset, gradient_accumulation_steps: int = 1, num_workers: int = 2,
-                 prepare_fn=None, split_fn=None):
+    def __init__(self, dataset: TrainingDataset, num_workers: int = 2, prepare_fn=None):
         if len(dataset) == 0:
             raise RuntimeError('dataset is empty')
         self.dataset = dataset
-        self.grad_accum = gradient_accumulation_steps
+        self.grad_accum = dataset.grad_accum
         self.prepare_fn = prepare_fn
-        self.split_fn = split_fn or split_batch
         self.sampler = _CounterSampler()
         kw = dict(batch_size=None, sampler=self.sampler, num_workers=num_workers, collate_fn=_identity,
                   persistent_workers=num_workers > 0)
@@ -400,14 +368,14 @@ class DataLoaderWrapper:
             t0 = time.monotonic()
             if self._last_return is not None:
                 self._busy += t0 - self._last_return
-            batch = next(self._it)
+            micro_batches = next(self._it)
             t1 = time.monotonic()
             self._wait += t1 - t0
             self._n_waited += 1
             self._check_wait()
             if self.prepare_fn is not None:
-                batch = self.prepare_fn(batch)
-            self._pending = list(self.split_fn(batch, self.grad_accum))
+                micro_batches = [self.prepare_fn(mb) for mb in micro_batches]
+            self._pending = list(micro_batches)
         mb = self._pending.pop(0)
         if not self._pending:
             self.batches_consumed += 1

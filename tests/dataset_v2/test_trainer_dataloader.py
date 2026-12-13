@@ -45,7 +45,7 @@ def make_loader(data, tmp_path, mode='ar', bs=2, ga=2):
     spec, cfgs = data
     ds = TrainingDataset(cfgs[mode], spec, BatchConfig(bs, None, ga, 1), iteration_order_dir=str(tmp_path / 'orders'))
     model = FakeModel()
-    return TrainerDataLoader(ds, model, ENGINE, ga, num_workers=0), model
+    return TrainerDataLoader(ds, model, ENGINE, num_workers=0), model
 
 
 def test_micro_batches_are_tuples_of_tensors(data, tmp_path):
@@ -58,11 +58,12 @@ def test_micro_batches_are_tuples_of_tensors(data, tmp_path):
     assert model.quantiles == [0.3, 0.3]   # one prepare_inputs call per micro-batch
 
 
-def test_free_ar_steps_are_split_before_prepare(data, tmp_path):
+def test_free_ar_steps_are_collated_per_micro_batch(data, tmp_path):
     # Micro-batch size 1, 2 accumulation steps: a step's 2 items often differ in shape, which prepare_inputs can't
-    # batch. Splitting first gives each micro-batch a single stacked item.
+    # batch. Collating per micro-batch gives each micro-batch a single stacked item.
     loader, _ = make_loader(data, tmp_path, mode='free', bs=1, ga=2)
-    assert any(isinstance(loader.dataset[s]['latents'], list) for s in range(len(loader.dataset)))
+    steps = [loader.dataset[s] for s in range(len(loader.dataset))]
+    assert any(a['latents'].shape != b['latents'].shape for a, b in steps)
     for _ in range(len(loader)):
         (latents, _), _ = next(loader)
         assert latents.shape[0] == 1

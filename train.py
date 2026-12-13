@@ -229,14 +229,15 @@ def build_dataloaders(tcfg, train_cfg, eval_cfgs, spec, model, model_engine):
         return TrainingDataset(ds_cfg, spec, batch_cfg, dp_rank=dp_rank, dp_world=dp_world, barrier_fn=dist.barrier,
                                is_eval=is_eval, iteration_order_dir=tcfg.iteration_order_dir)
 
+    train_batch_cfg = BatchConfig.from_training_config(tcfg, dp_world)
+    assert train_batch_cfg.grad_accum == model_engine.gradient_accumulation_steps()
     train_dataloader = TrainerDataLoader(
-        make(train_cfg, BatchConfig.from_training_config(tcfg, dp_world), False), model, model_engine,
-        model_engine.gradient_accumulation_steps(), num_workers=tcfg.num_dataloader_workers,
+        make(train_cfg, train_batch_cfg, False), model, model_engine, num_workers=tcfg.num_dataloader_workers,
     )
     # No workers for eval: reset() after each of the timestep quantiles would restart them.
     eval_dataloaders = {
         name: TrainerDataLoader(make(ds_cfg, BatchConfig.for_eval(tcfg, dp_world), True), model, model_engine,
-                                tcfg.eval_gradient_accumulation_steps, num_workers=0)
+                                num_workers=0)
         for name, ds_cfg in eval_cfgs.items()
     }
     return train_dataloader, eval_dataloaders

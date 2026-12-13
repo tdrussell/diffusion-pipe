@@ -624,7 +624,7 @@ No hashing happens at training startup.
 
 **Order per epoch**: `perm_e = default_rng([seed, 2, e]).permutation(n_batches)`. This is computed on demand and costs milliseconds even with millions of batches; each worker caches the last two.
 
-**Indexing**: the dataset is indexed by a *global batch counter* `s` (0, 1, 2, ... across epochs). `epoch = s // n_batches` (0-based internally, reported 1-based), `i = s % n_batches`, `batch = perm_epoch[i]`. `__len__` = `n_batches` (one epoch). `__getitem__(s)` takes this rank's slice of the global batch, `examples[start + r*per_rank : start + (r+1)*per_rank]` with `per_rank = GBS/dp_world`, loads it and collates it (§12.4). Splitting into gradient-accumulation micro-batches stays in the DataLoader wrapper, as in legacy.
+**Indexing**: the dataset is indexed by a *global batch counter* `s` (0, 1, 2, ... across epochs). `epoch = s // n_batches` (0-based internally, reported 1-based), `i = s % n_batches`, `batch = perm_epoch[i]`. `__len__` = `n_batches` (one epoch). `__getitem__(s)` takes this rank's slice of the global batch, `examples[start + r*per_rank : start + (r+1)*per_rank]` with `per_rank = GBS/dp_world`, loads it, splits it into its `grad_accum` gradient-accumulation micro-batches of consecutive examples, and collates each one on its own (§12.4), so it returns a list of micro-batches. Collating per micro-batch, in the worker, means a micro-batch is batched only with its own items: in free-AR mode one step mixes shapes even when the micro-batch size is 1.
 
 ### 12.3 Random sampling
 The thing sampled is the **image**. Per-image mass `m_i = sampling_weight(dir(i)) * weight_i`. This is a multiplier relative to uniform random sampling over images, so a directory's share is `Σ_{i∈d} m_i / Σ_all m_i`. The resolution of an image and its caption are each chosen uniformly.
@@ -641,22 +641,22 @@ No dataloader state is needed: step *s* fully determines the batch, so resuming 
 ### 12.4 Loading and collating a batch
 For each example: read the latent record (`Storage.read_bytes(pack, offset, length)` → `records.decode`), or for pixel-space models call `preprocess_item` on the source with the media entry's target. Then read the TE record(s) for each cached text encoder, applying caption dropout (§12.5), the caption text, `is_video`, and extra columns.
 
-`collate(examples) -> dict`:
+`collate(examples) -> dict`, for the examples of one micro-batch:
 - Tensor values: `torch.stack` if every shape matches, else a list (free-AR mode).
 - List values (from records): list. `None` stays `None` in the list.
 - `mask`: if no example has a mask, `None`. Otherwise `float32 [B, H, W]` (or a list in free mode), with missing masks filled with ones, as in legacy.
 - `pixels` (pixel-space models): `uint8 [B, 3, F, H, W]` or a list. `audio_pixels` likewise, as a list. `ref_pixels`: per item, a list of uint8 `[3, 1, h, w]` reference tensors.
-- `caption: list[str]`, `is_video: list[bool]`, `extra: dict[str, list]` (union of the columns in the batch; `None` where an item's directory lacks a column), `bucket: tuple`.
+- `caption: list[str]`, `is_video: list[bool]`, `extra: dict[str, list]` (union of the columns in the batch; `None` where an item's directory lacks a column). `__getitem__` adds `bucket: tuple`.
 - Values that were skipped or are unsupported for a key: error naming the key.
 
 ### 12.5 Caption dropout
 Per example: `drop = rng.random() < caption_dropout`. The RNG is derived from `(seed, 4, s, slot)` (fixed mode uses the global batch counter *s*), so it is reproducible and resumable. When `drop` is true, use `te{i}_uncond_row` for every cached text encoder and set `caption = ''`. Eval datasets force `caption_dropout = 0`. For text encoders with `uses_refs`, the uncond record is `('', same refs)`, precomputed per item during caching only when `caption_dropout > 0` (§9.5).
 
 ### 12.6 DataLoader wrapper and checkpoint state
-`DataLoaderWrapper` keeps the legacy `PipelineDataLoader` behavior: infinite iteration, splitting into micro-batches for gradient accumulation, epoch tracking, and `sync_epoch`. It is rebuilt around these pieces:
+`DataLoaderWrapper` keeps the legacy `PipelineDataLoader` behavior: infinite iteration, yielding gradient-accumulation micro-batches one at a time, epoch tracking, and `sync_epoch`. It is rebuilt around these pieces:
 - A sampler that yields global batch counters `s0, s0+1, ...` forever (the DataLoader is created **once**; no re-creation per epoch, no `SkipFirstNSampler`).
 - `num_workers = num_dataloader_workers`, persistent workers, prefetch 2. Model-specific `prepare_inputs` stays in the trainer, not in the workers.
-- Optional hooks `prepare_fn(batch)` (called in the main process on the full per-rank batch; the trainer plugs in `prepare_inputs` and the pipeline-parallel target broadcast here) and `split_fn(batch, n)`. The default split works on the collated dict: tensors split on dim 0, lists sliced, `None` kept.
+- Optional hook `prepare_fn(micro_batch)`, called in the main process on each micro-batch of a batch as soon as the batch is loaded; the trainer plugs in `prepare_inputs` and the pipeline-parallel target broadcast here. The number of micro-batches comes from the dataset's `BatchConfig.grad_accum`.
 - `state_dict() = {'mode', 'batches_consumed', 'order_fp', 'n_batches'}`, counting only batches *returned to the trainer* (not prefetched ones).
 - `load_state_dict`: in fixed mode, if `order_fp` matches, resume at `s = batches_consumed`. If it differs (dataset or batch size changed), keep the epoch and scale the position within it proportionally (`i_new = round(i_old / n_old * n_new)`), with a warning. In random mode, state is only `batches_consumed`, so the RNG continues from that step.
 - `epoch` is derived from *s*, so there is nothing to synchronize except across pipeline stages that don't load data (keep `sync_epoch`).
@@ -762,7 +762,7 @@ Tests run in CPU-only CI in under about 2 minutes. Mark video tests with `@pytes
 
 11. **Per-image `weight` is ignored in fixed mode**; it is only a sampling weight in random mode. A model can still read any extra metadata column, e.g. a `loss_weight`, from `batch['extra']`.
 12. **With repeats, the same example can land twice in one global batch** (fixed mode), as in legacy. This is intended; no constrained shuffling.
-13. **Implementation-time clarifications** (folded into the sections above): PyAV instead of torchaudio for audio resampling; library caching entry point taking a spec, with a CLI dispatch to `get_dataset_spec()`; uncond records for resolution-dependent text encoders are per shape and only when `caption_dropout > 0`; ref text encoders with `match_target` must be resolution-dependent; sized and AR modes may mix across directories but not with free mode; AR keys must be complete; `ref_pixels` batch key for pixel-space edit models; `DataLoaderWrapper` `prepare_fn`/`split_fn` hooks; `--gc --compact` deferred; `skip_empty_caption` applied at plan time; canonical directory order by `d_hash`.
+13. **Implementation-time clarifications** (folded into the sections above): PyAV instead of torchaudio for audio resampling; library caching entry point taking a spec, with a CLI dispatch to `get_dataset_spec()`; uncond records for resolution-dependent text encoders are per shape and only when `caption_dropout > 0`; ref text encoders with `match_target` must be resolution-dependent; sized and AR modes may mix across directories but not with free mode; AR keys must be complete; `ref_pixels` batch key for pixel-space edit models; `DataLoaderWrapper` `prepare_fn` hook (per micro-batch; batches are collated per micro-batch in `__getitem__`); `--gc --compact` deferred; `skip_empty_caption` applied at plan time; canonical directory order by `d_hash`.
 
 ## 18. Open items (not blocking implementation)
 

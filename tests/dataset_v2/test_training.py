@@ -7,7 +7,7 @@ import torch
 
 from dataset_v2.config import BatchConfig
 from dataset_v2.sampling import RandomSampler
-from dataset_v2.training_dataset import DataLoaderWrapper, TrainingDataset, collate, split_batch
+from dataset_v2.training_dataset import DataLoaderWrapper, TrainingDataset, collate
 from fake_specs import make_spec
 from helpers import cache, ds_config, make_synthetic
 
@@ -129,29 +129,29 @@ def batch_sig(mb):
 
 def test_resume_mid_epoch(synth, tmp_path):
     t = make_ds(synth, tmp_path, bs=2, ga=2)
-    w = DataLoaderWrapper(t, gradient_accumulation_steps=2, num_workers=0)
+    w = DataLoaderWrapper(t, num_workers=0)
     full = [batch_sig(mb) for mb in drain(w, 2 * (len(t) + 5))]
     assert w.epoch == 2
-    w1 = DataLoaderWrapper(t, gradient_accumulation_steps=2, num_workers=0)
+    w1 = DataLoaderWrapper(t, num_workers=0)
     first = [batch_sig(mb) for mb in drain(w1, 14)]
     st = w1.state_dict()
     assert st['batches_consumed'] == 7 and st['mode'] == 'fixed' and st['order_fp'] == t.order_fp
-    w2 = DataLoaderWrapper(t, gradient_accumulation_steps=2, num_workers=2)
+    w2 = DataLoaderWrapper(t, num_workers=2)
     w2.load_state_dict(st)
     rest = [batch_sig(mb) for mb in drain(w2, len(full) - 14)]
     assert first + rest == full
     # micro-batches have micro_bs examples
-    mb = next(DataLoaderWrapper(t, 2, 0))
+    mb = next(DataLoaderWrapper(t, num_workers=0))
     assert len(mb['caption']) == 2 and mb['te_emb'] is not None
 
 
 def test_resume_with_changed_batch_size(synth, tmp_path):
     t = make_ds(synth, tmp_path, bs=2)
-    w = DataLoaderWrapper(t, 1, 0)
+    w = DataLoaderWrapper(t, num_workers=0)
     drain(w, len(t) + len(t) // 2)
     st = w.state_dict()
     t2 = make_ds(synth, tmp_path, bs=1)
-    w2 = DataLoaderWrapper(t2, 1, 0)
+    w2 = DataLoaderWrapper(t2, num_workers=0)
     with pytest.warns(UserWarning, match='changed'):
         w2.load_state_dict(st)
     assert w2.epoch == 2
@@ -161,7 +161,7 @@ def test_resume_with_changed_batch_size(synth, tmp_path):
 @pytest.mark.parametrize('workers', [0, 2])
 def test_reset(synth, tmp_path, workers):
     t = make_ds(synth, tmp_path, bs=2, ga=2)
-    w = DataLoaderWrapper(t, 2, workers)
+    w = DataLoaderWrapper(t, num_workers=workers)
     first = [batch_sig(mb) for mb in drain(w, 6)]
     drain(w, 2 * len(t) + 1)   # into epoch 2, stopping between the micro-batches of one batch
     assert w.epoch == 2
@@ -170,13 +170,13 @@ def test_reset(synth, tmp_path, workers):
     assert [batch_sig(mb) for mb in drain(w, 6)] == first
 
 
-def test_prepare_and_split_hooks(synth, tmp_path):
+def test_prepare_hook(synth, tmp_path):
+    # prepare_fn runs on each micro-batch of a batch as soon as the batch is loaded.
     t = make_ds(synth, tmp_path, bs=2, ga=2)
     seen = []
-    w = DataLoaderWrapper(t, 2, 0, prepare_fn=lambda b: (seen.append(len(b['caption'])), b)[1],
-                          split_fn=lambda b, n: [b] * n)
-    mb = next(w)
-    assert seen == [4] and len(mb['caption']) == 4
+    w = DataLoaderWrapper(t, num_workers=0, prepare_fn=lambda mb: (seen.append(len(mb['caption'])), 'prepared')[1])
+    assert next(w) == 'prepared' and seen == [2, 2]
+    assert next(w) == 'prepared' and seen == [2, 2]
 
 
 # ---------------------------------------------------------------- random sampling
@@ -220,7 +220,7 @@ def test_random_reproducible_and_weighted(synth, tmp_path):
     # captions uniform within B
     assert abs(cap_counts[0] / (cap_counts[0] + cap_counts[1]) - 0.5) < 0.03
     assert len(t) > 0
-    w = DataLoaderWrapper(t, 1, 0)
+    w = DataLoaderWrapper(t, num_workers=0)
     drain(w, 3)
     assert w.state_dict()['batches_consumed'] == 3 and w.state_dict()['mode'] == 'random'
 
@@ -248,14 +248,13 @@ def test_caption_dropout(synth, tmp_path):
     t = make_ds(synth, tmp_path, top={'caption_dropout': 0.3}, bs=4)
     drops = [t.dropout_draw(s, slot, 0.3) for s in range(500) for slot in range(8)]
     assert abs(np.mean(drops) - 0.3) < 0.03
-    b1 = t[3]
-    b2 = t[3]
+    [b1], [b2] = t[3], t[3]
     assert b1['caption'] == b2['caption']
     dropped = 0
     total = 0
     from fake_specs import fake_te_embedding
     for s in range(len(t)):
-        b = t[s]
+        [b] = t[s]
         for j, c in enumerate(b['caption']):
             total += 1
             if c == '':
@@ -264,7 +263,7 @@ def test_caption_dropout(synth, tmp_path):
                 assert torch.equal(emb, fake_te_embedding(''))
     assert 0.15 < dropped / total < 0.45
     te = make_ds(synth, tmp_path, top={'caption_dropout': 0.3}, bs=4, is_eval=True)
-    assert all(c != '' for s in range(len(te)) for c in te[s]['caption'])
+    assert all(c != '' for s in range(len(te)) for c in te[s][0]['caption'])
 
 
 # ---------------------------------------------------------------- collate
@@ -295,30 +294,23 @@ def test_collate():
         collate([a, {k: v for k, v in a.items() if k != 'x'}])
 
 
-def test_split_batch():
-    b = {'x': torch.arange(4), 'l': [1, 2, 3, 4], 'mask': None, 'extra': {'k': [1, 2, 3, 4]}, 'bucket': (1, 2, 3)}
-    parts = split_batch(b, 2)
-    assert parts[1]['x'].tolist() == [2, 3] and parts[1]['l'] == [3, 4] and parts[1]['mask'] is None
-    assert parts[0]['extra'] == {'k': [1, 2]} and parts[0]['bucket'] == (1, 2, 3)
-
-
-def test_split_batch_restacks_same_shaped_items():
-    a, b = torch.zeros(2, 3), torch.ones(3, 2)
-    batch = {'x': [a, b, a, a], 'mask': [a, b, a, a], 'n': [1, 2, 3, 4], 'none': [a, None, a, a],
-             'audio_pixels': [a, a, a, a], 'caption': ['p', 'q', 'r', 's']}
-    mixed, same = split_batch(batch, 2)
-    assert isinstance(mixed['x'], list) and isinstance(mixed['mask'], list)
-    assert same['x'].shape == (2, 2, 3) and same['mask'].shape == (2, 2, 3)
-    assert same['n'] == [3, 4]   # not tensors: stays a list
-    assert mixed['none'][1] is None and same['none'].shape == (2, 2, 3)
-    assert isinstance(same['audio_pixels'], list)   # collate keeps these as lists
-    assert same['caption'] == ['r', 's']
-
-
 def test_full_batches_through_loader(synth, tmp_path):
     t = make_ds(synth, tmp_path, bs=2)
-    b = t[0]
+    [b] = t[0]
     assert b['latents'].dim() == 5 and b['latents'].shape[0] == 2
     assert isinstance(b['bucket'], tuple)
     assert set(b['extra']) <= {'idx', 'dir'}
     assert isinstance(b['te_emb'], (list, torch.Tensor))   # stacked only if every shape matches
+
+
+def test_batch_is_collated_per_micro_batch(synth, tmp_path):
+    # A batch of micro-batch size x gradient accumulation steps examples comes as consecutive micro-batches.
+    t = make_ds(synth, tmp_path, bs=2, ga=3)
+    for s in range(3):
+        mbs = t[s]
+        ids, slot0 = t.rank_slice(s)
+        exs = [t.load_example(int(g), s, slot0 + j) for j, g in enumerate(ids)]
+        assert len(mbs) == 3 and all(mb['latents'].shape[0] == 2 for mb in mbs)
+        assert [c for mb in mbs for c in mb['caption']] == [ex['caption'] for ex in exs]
+        assert torch.equal(torch.cat([mb['latents'] for mb in mbs]), torch.stack([ex['latents'] for ex in exs]))
+        assert all(mb['bucket'] == t.bucket_of_example(int(ids[0])) for mb in mbs)

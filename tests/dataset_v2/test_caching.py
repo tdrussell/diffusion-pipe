@@ -353,7 +353,7 @@ def test_pixel_space(testdata, tmp_path):
         assert ('mask' in ep) == ('mask' in ev)
         if 'mask' in ep:
             assert torch.equal(ep['mask'], ev['mask'])
-    b = tp[0]
+    [b] = tp[0]
     assert b['pixels'].dtype == torch.uint8 and b['pixels'].dim() == 5
 
 
@@ -394,7 +394,7 @@ def test_free_mode_and_sized_mode(testdata, tmp_path):
     p = load_plan(ds.directories[0], spec)
     assert set(p.media.column('bucket_kind').to_pylist()) == {1}
     t = tds(ds, spec, tmp_path, bs=2)
-    b = t[0]
+    [b] = t[0]
     assert isinstance(b['latents'], (list, torch.Tensor))
     assert b['bucket'][0] == 'free'
     ds = ds_config(testdata, {'size_buckets': [[64, 64, 1], [96, 48, 1]]}, [{'path': 'images'}])

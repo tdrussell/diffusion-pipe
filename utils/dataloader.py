@@ -3,7 +3,7 @@
 dataset_v2 stays model- and DeepSpeed-agnostic; this module connects its `DataLoaderWrapper` to the model's
 `prepare_inputs` and to the pipeline engine.
 """
-from dataset_v2.training_dataset import DataLoaderWrapper, split_batch
+from dataset_v2.training_dataset import DataLoaderWrapper
 from utils.pipeline import broadcast_target, split_pipeline_batch
 
 
@@ -14,18 +14,18 @@ class LegacyLoaderStateError(RuntimeError):
 class TrainerDataLoader(DataLoaderWrapper):
     """A `DataLoaderWrapper` that yields micro-batches ready for the DeepSpeed pipeline engine.
 
-    Each item the wrapper loads is a whole step for this data-parallel rank (micro-batch size x gradient accumulation
-    steps). It is split into micro-batches *before* `prepare_inputs`, so each micro-batch is batched on its own: in
-    free-AR mode one step mixes shapes even when the micro-batch size is 1. Then, per micro-batch: `prepare_inputs`,
-    the pipeline-parallel target broadcast, and the conversion to tuples of tensors.
+    Each item the wrapper loads is a whole step for this data-parallel rank, already collated per micro-batch by the
+    dataset (gradient accumulation steps come from its `BatchConfig`). Each micro-batch is batched on its own, which
+    free-AR mode needs: one step mixes shapes even when the micro-batch size is 1. Then, per micro-batch:
+    `prepare_inputs`, the pipeline-parallel target broadcast, and the conversion to tuples of tensors.
     """
 
-    def __init__(self, dataset, model, model_engine, gradient_accumulation_steps, num_workers=0):
+    def __init__(self, dataset, model, model_engine, num_workers=0):
         self.model = model
         self.model_engine = model_engine
         self.eval_quantile = None
         self._uncond_cache = {}
-        super().__init__(dataset, gradient_accumulation_steps, num_workers=num_workers, split_fn=self._split_and_prepare)
+        super().__init__(dataset, num_workers=num_workers, prepare_fn=self._prepare)
 
     def set_eval_quantile(self, quantile):
         self.eval_quantile = quantile
@@ -41,16 +41,13 @@ class TrainerDataLoader(DataLoaderWrapper):
             self._uncond_cache[key] = record
         return self._uncond_cache[key]
 
-    def _split_and_prepare(self, batch, n):
-        out = []
-        for micro_batch in split_batch(batch, n):
-            if getattr(self.model, 'uses_uncond_text', False):
-                micro_batch['uncond_text'] = self._uncond_text(micro_batch['is_video'][0])
-            features, label = self.model.prepare_inputs(micro_batch, timestep_quantile=self.eval_quantile)
-            *targets, mask = label
-            label = (*(broadcast_target(self.model_engine, t) for t in targets), mask)
-            out.append(split_pipeline_batch((features, label), 1)[0])
-        return out
+    def _prepare(self, micro_batch):
+        if getattr(self.model, 'uses_uncond_text', False):
+            micro_batch['uncond_text'] = self._uncond_text(micro_batch['is_video'][0])
+        features, label = self.model.prepare_inputs(micro_batch, timestep_quantile=self.eval_quantile)
+        *targets, mask = label
+        label = (*(broadcast_target(self.model_engine, t) for t in targets), mask)
+        return split_pipeline_batch((features, label), 1)[0]
 
     def load_checkpoint_state(self, state: dict, reset_dataloader: bool = False):
         """Restore the position saved in a checkpoint's `custom_loader` client state.

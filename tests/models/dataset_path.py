@@ -100,7 +100,7 @@ def cache_and_load(model, root, dataset_top, directory, micro_batch_size, gradie
     batch_cfg = BatchConfig(micro_batch_size, None, gradient_accumulation_steps, 1)
     dataset = TrainingDataset(ds_cfg, without_callables(spec), batch_cfg, iteration_order_dir=str(root / 'orders'))
     check_no_cached_text_padding(dataset, spec)
-    return TrainerDataLoader(dataset, model, NO_PIPELINE_ENGINE, gradient_accumulation_steps)
+    return TrainerDataLoader(dataset, model, NO_PIPELINE_ENGINE)
 
 
 def check_no_cached_text_padding(dataset, spec):
