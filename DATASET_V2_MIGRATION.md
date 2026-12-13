@@ -868,6 +868,27 @@ earlier LoRAs load. What changed in training, by the user's choices (all ComfyUI
 - The legacy dataset path (`legacy_dataset = true`, test-only) still works for text-to-image, not for edit datasets.
 - Not tested: real weight files; the vision-language model's image tokens against Diffusers.
 
+### `cache_dataset.py`: GPU 0 memory and failing ranks (2026-12-13)
+
+Found caching 3000 images of 1-5 MP with the real Anima weights on 4 GPUs (looking for a hang the user saw, which
+didn't reproduce):
+- **Every process held a CUDA context on GPU 0.** Importing a model imports ComfyUI's `model_management`, which
+  initializes CUDA on the current device. The main process built the model to get the spec, and each rank imported
+  the model while unpickling its arguments, before selecting its GPU: 4 x 386 MiB on GPU 0, and rank 0 ran out of
+  memory encoding 1024px batches. Now `run_caching` sends the spec as bytes and each rank unpickles it after
+  `set_device`; `cache_dataset.py` passes a spec factory (`functools.partial(spec_from_training_config, config)`),
+  which each rank calls, so the main process never imports the model. One context per GPU, checked with
+  `nvidia-smi`.
+- **A failed rank let the others work on.** After rank 0's out-of-memory error its process took 66 s to exit, shutting
+  down DataLoader workers (which abort on exit) while ranks 1-3 kept caching; `mp.spawn` stops the others only once
+  the failed process is gone, and a rank whose exit hung would have left the rest to block at the next barrier. Now
+  a spawned rank that raises prints its traceback and exits at once (`_fail_fast`, `os._exit`), before any cleanup
+  (the DataLoader iterators are named locals, so unwinding doesn't shut their workers down first); the store
+  writers' commits on the way out still run. `run_caching` raises `CachingError` with the first failure recorded
+  (not a knock-on error such as gloo's "Connection closed by peer" in a rank at a barrier), and `cache_dataset.py`
+  prints it. Checked with a real out-of-memory error on one of 4 GPUs (another process filling GPU 2): every rank
+  stopped within a second. CPU tests in `tests/dataset_v2/test_caching.py`.
+
 ### MiniMax H3 and MiniMax-H3-Image (2026-12-12)
 
 Done, text-to-video (with audio) and text-to-image only (by the user: no first/last-frame or reference conditioning).

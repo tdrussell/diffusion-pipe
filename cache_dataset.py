@@ -5,11 +5,12 @@
 See design_docs/dataset_v2_design_doc.md.
 """
 import argparse
+import functools
 import sys
 
 import torch
 
-from dataset_v2.caching import CacheOptions, run_caching, run_gc
+from dataset_v2.caching import CacheOptions, CachingError, run_caching, run_gc
 from dataset_v2.config import BatchConfig, load_dataset_config, load_training_config, with_eval_overrides
 from models.registry import check_model_type, get_model_class
 from utils import common
@@ -50,10 +51,14 @@ def main(argv=None, spec_factory=spec_from_training_config):
     datasets = [load_dataset_config(tcfg.dataset)]
     for _, path in tcfg.eval_datasets:
         datasets.append(with_eval_overrides(load_dataset_config(path)))
-    spec = spec_factory(config)
+    if spec_factory is spec_from_training_config:
+        check_model_type(config.get('model', {}).get('type'))     # here, rather than once per caching process
     if args.gc:
-        run_gc(datasets, spec, yes=args.yes)
+        run_gc(datasets, spec_factory(config), yes=args.yes)
         return 0
+    # Each caching process builds the model itself, after selecting its GPU. Building it here would import ComfyUI,
+    # which initializes CUDA on GPU 0 and keeps a context there for the whole run, taking memory from that GPU's rank.
+    spec = functools.partial(spec_factory, config)
     opts = CacheOptions.from_training_config(tcfg, regenerate_cache=args.regenerate_cache, rescan=args.rescan)
     # For the summary's dropped-by-rounding column: assume training uses every local GPU.
     n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 1
@@ -69,6 +74,9 @@ def main(argv=None, spec_factory=spec_from_training_config):
 if __name__ == '__main__':
     try:
         sys.exit(main())
+    except CachingError as e:
+        print(f'\n{e}', file=sys.stderr)
+        sys.exit(1)
     except KeyboardInterrupt:
         print('Interrupted. Run the same command again to resume.', file=sys.stderr)
         sys.exit(130)

@@ -1,11 +1,14 @@
 import json
 import os
+import shutil
+import time
 
 import numpy as np
 import pytest
 import torch
 
 import make_testdata
+from dataset_v2.caching import CachingError
 from dataset_v2.config import BatchConfig
 from dataset_v2.media import preprocess_item
 from dataset_v2.plan import DatasetNotCachedError, load_plan, latent_store_dir, te_store_dir
@@ -13,7 +16,7 @@ from dataset_v2.scan import SourceReader, load_manifest
 from dataset_v2.storage import LocalStorage
 from dataset_v2.store import KeyIndex, StoreLock, StoreLockedError
 from dataset_v2.training_dataset import TrainingDataset
-from fake_specs import CallLog, fake_latents, fake_te_embedding, make_spec
+from fake_specs import CallLog, SpecFactory, failing_spec, fake_latents, fake_te_embedding, make_spec
 from helpers import cache, ds_config
 
 AR = {'resolutions': [64, 96], 'min_ar': 0.5, 'max_ar': 2.0, 'num_ar_buckets': 3}
@@ -87,6 +90,53 @@ def test_two_ranks_same_plan(testdata, tmp_path):
     assert p2.captions.column('text').to_pylist() == c1
     assert p2.items.select(['item_idx', 'media_start', 'media_count']).equals(
         p1.items.select(['item_idx', 'media_start', 'media_count']))
+
+
+def test_failing_rank_stops_every_rank(testdata, tmp_path):
+    # Rank 1 fails at its first batch while rank 0 would take minutes: caching must stop at once with rank 1's error,
+    # not let rank 0 work on alone. Running again then finishes.
+    ds = ds_config(testdata, AR, [{'path': 'images'}])
+    start = time.monotonic()
+    with pytest.raises(CachingError, match='rank 1: RuntimeError: fake CUDA out of memory'):
+        cache(ds, failing_spec(str(tmp_path / 'calls'), fail_rank=1, slow_s=600), nprocs=2)
+    assert time.monotonic() - start < 120
+    cache(ds, make_spec(str(tmp_path / 'calls')), nprocs=2)
+    load_plan(ds.directories[0], make_spec(str(tmp_path / 'calls')))
+
+
+def test_failed_run_keeps_committed_work(testdata, tmp_path):
+    # Committing after every batch: what both ranks committed before rank 1 failed isn't encoded again.
+    log = CallLog(str(tmp_path / 'calls'))
+    ds = ds_config(testdata, AR, [{'path': 'images'}])
+    with pytest.raises(CachingError, match='fake CUDA out of memory'):
+        cache(ds, failing_spec(log.path, fail_rank=1, slow_s=0, fail_after=2), nprocs=2, commit_interval_s=0)
+    before = log.items('latent')
+    assert before >= 2 * 3     # rank 1's two batches of 3, at least
+    log.reset()
+    cache(ds, make_spec(log.path), nprocs=2)
+    fresh = CallLog(str(tmp_path / 'fresh'))
+    shutil.rmtree(os.path.join(ds.directories[0].cache_dir, 'fake'))
+    cache(ds, make_spec(fresh.path), nprocs=2)
+    assert log.items('latent') <= fresh.items('latent') - 2 * 3
+
+
+def test_rank0_step_failure_reports_rank_0(testdata, tmp_path):
+    # A setup step that fails on rank 0 (here: a legacy cache) is reported with rank 0's own error.
+    spec = make_spec(str(tmp_path / 'calls'))
+    ds = ds_config(testdata, AR, [{'path': 'images'}])
+    _make_legacy_cache(testdata / 'images' / 'cache', spec.model_name)
+    with pytest.raises(CachingError, match='(?s)rank 0: LegacyCacheError: .*regenerate_cache'):
+        cache(ds, spec, nprocs=2)
+
+
+def test_spec_factory_called_in_each_rank(testdata, tmp_path):
+    # With a spec factory, each caching process builds the spec itself (after selecting its GPU), never the caller.
+    log = str(tmp_path / 'calls')
+    ds = ds_config(testdata, AR, [{'path': 'images'}])
+    cache(ds, SpecFactory(log), nprocs=2)
+    pids = open(log + '.pids').read().split()
+    assert len(set(pids)) == 2 and str(os.getpid()) not in pids
+    load_plan(ds.directories[0], make_spec(log))
 
 
 def test_incremental(testdata, tmp_path):

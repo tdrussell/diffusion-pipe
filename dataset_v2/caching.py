@@ -5,8 +5,11 @@ Library entry point: run_caching(datasets, spec, opts). The CLI (cache_dataset.p
 import json
 import math
 import os
+import pickle
+import shutil
 import socket
 import sys
+import tempfile
 import time
 import traceback
 from collections import OrderedDict, defaultdict
@@ -31,6 +34,14 @@ from .store import (STATUS_OK, KeyIndex, StoreLock, StoreWriter, gc_plan, gc_sto
                     read_record_bytes)
 
 ITEM_CHUNK = 50_000
+
+
+class CachingError(RuntimeError):
+    """A caching process failed; every process was stopped."""
+
+
+class RankFailed(RuntimeError):
+    """Raised on the other ranks when a rank0_step fails on rank 0 (whose own error says what happened)."""
 
 
 @dataclass
@@ -97,7 +108,7 @@ class Dist:
         if err is not None:
             raise err
         if status is not None:
-            raise RuntimeError(f'rank 0 failed: {status}')
+            raise RankFailed(f'rank 0 failed: {status}')
         return result
 
     def close(self):
@@ -272,8 +283,10 @@ def _loader(dataset, num_workers):
 
 
 class RankRunner:
-    def __init__(self, rank, world, port, datasets, spec: DatasetSpec, opts: CacheOptions, device_type: str):
+    def __init__(self, rank, world, port, datasets, spec: DatasetSpec, opts: CacheOptions, device_type: str,
+                 error_dir: str | None = None):
         self.rank, self.world = rank, world
+        self.error_dir = error_dir      # set in spawned ranks: fail fast (_fail_fast)
         self.dist = Dist(rank, world, port)
         self.datasets = datasets
         self.spec = spec
@@ -441,7 +454,10 @@ class RankRunner:
             self._encode_latents(batch)
 
         loader = _loader(MediaWorkDataset(tasks, self.spec), o.caching_num_workers)
-        for results in loader:
+        # A named iterator: on an error, the traceback keeps it (and its workers) alive, so a failing spawned rank
+        # exits at once (_fail_fast) instead of first shutting the workers down, which can take a minute.
+        batches = iter(loader)
+        for results in batches:
             for r in results:
                 w = self.writer(r.store)
                 if isinstance(r, Skipped):
@@ -461,7 +477,7 @@ class RankRunner:
         for qk in list(queues):
             flush(qk)
         bar.close()
-        del loader
+        del batches, loader
 
     @torch.no_grad()
     def _encode_latents(self, batch: list):
@@ -577,7 +593,8 @@ class RankRunner:
             yield from _loader(RefWorkDataset(work, te, self.spec), o.caching_num_workers)
 
         buf = []
-        for w, refs, err in prepared():
+        items = prepared()      # named, as in _run_media: on an error, its DataLoader isn't shut down first
+        for w, refs, err in items:
             if err is not None:
                 self.writer(w[0]).append_skipped(w[1], err, {'caption': w[2]})
                 bar.update(1)
@@ -662,6 +679,10 @@ class RankRunner:
                 except Exception:
                     pass
             log(f'rank {self.rank}: interrupted; committed what was done. Run again to resume.')
+            raise
+        except BaseException as e:  # noqa
+            if self.error_dir is not None:
+                _fail_fast(self.rank, e, self.error_dir)     # before the cleanup below; does not return
             raise
         finally:
             for l in self.locks:
@@ -760,15 +781,87 @@ def print_summary(datasets, spec, batch_config: BatchConfig | None):
 # ---------------------------------------------------------------- entry points
 
 
-def _rank_entry(rank, world, port, datasets, spec, opts, device_type):
-    RankRunner(rank, world, port, datasets, spec, opts, device_type).run()
+def _fail_fast(rank, e, error_dir):
+    """Report a spawned rank's failure and exit right away, skipping the cleanup (the process group, DataLoader
+    workers), which can take a minute or hang while the other ranks keep working. mp.spawn stops them as soon as this
+    process is gone. Only the first failure is recorded: a rank records before its process exits, so before the others
+    notice it is gone (e.g. gloo's "Connection closed by peer" in a rank waiting at a barrier)."""
+    try:
+        sys.stdout.flush()
+        if isinstance(e, RankFailed):
+            # rank 0 reports the error itself
+            sys.stderr.write(f'[dataset_v2] rank {rank}: stopping ({e})\n')
+        else:
+            sys.stderr.write(f'[dataset_v2] rank {rank} failed:\n{"".join(traceback.format_exception(e))}')
+            try:
+                fd = os.open(os.path.join(error_dir, 'first'), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            except FileExistsError:
+                pass
+            else:
+                with os.fdopen(fd, 'w') as f:
+                    f.write(f'{rank}\n{type(e).__name__}: {e}')
+        sys.stderr.flush()
+    finally:
+        os._exit(1)
 
 
-def run_caching(datasets: list, spec: DatasetSpec, opts: CacheOptions | None = None, num_procs: int | None = None,
-                device_type: str | None = None):
-    """Cache every dataset (training + eval). num_procs defaults to the number of CUDA devices (1 process on CPU)."""
-    opts = opts or CacheOptions()
+def _run_rank(rank, world, port, datasets, spec, opts, device_type, error_dir=None):
+    if device_type == 'cuda':
+        # First, before anything initializes CUDA: unpickling the spec imports the model, and importing ComfyUI
+        # initializes CUDA on the current device, which would leave a context (~400 MiB) on GPU 0 in every rank.
+        torch.cuda.set_device(rank)
+    if isinstance(spec, bytes):
+        spec = pickle.loads(spec)
+    if not isinstance(spec, DatasetSpec):
+        spec = spec()       # a spec factory: build the model in this process, on its own GPU
     validate_spec(spec)
+    RankRunner(rank, world, port, datasets, spec, opts, device_type, error_dir).run()
+
+
+def _rank_entry(rank, world, port, datasets, spec, opts, device_type, error_dir=None):
+    if world == 1:
+        _run_rank(rank, world, port, datasets, spec, opts, device_type)
+        return
+    try:
+        _run_rank(rank, world, port, datasets, spec, opts, device_type, error_dir)
+    except KeyboardInterrupt:
+        raise
+    except BaseException as e:  # noqa
+        _fail_fast(rank, e, error_dir)
+
+
+def _failure_message(e, error_dir, device_type):
+    # The first error a rank wrote (not necessarily from the first process to exit), else the process mp.spawn saw
+    # exit (killed by a signal, or failed before it could write).
+    first = os.path.join(error_dir, 'first')
+    what = None
+    if os.path.exists(first):
+        with open(first) as f:
+            rank, what = f.read().split('\n', 1)
+        rank = int(rank)
+    else:
+        rank = e.error_index
+    where = f'rank {rank}' + (f' (GPU {rank})' if device_type == 'cuda' else '')
+    if what is not None:
+        pass
+    elif getattr(e, 'signal_name', None):
+        what = f'killed by {e.signal_name}' + (' (out of system memory?)' if e.signal_name == 'SIGKILL' else '')
+    else:
+        what = str(e).strip()
+    return (f'caching failed on {where}: {what}\n'
+            'Every caching process was stopped. Work committed before the failure is kept.')
+
+
+def run_caching(datasets: list, spec, opts: CacheOptions | None = None, num_procs: int | None = None,
+                device_type: str | None = None):
+    """Cache every dataset (training + eval). num_procs defaults to the number of CUDA devices (1 process on CPU).
+
+    spec: a DatasetSpec, or a picklable zero-argument callable returning one, which each caching process calls after
+    selecting its GPU (so the calling process never builds the model, nor touches a GPU).
+    If any process fails, every process is stopped at once and CachingError is raised."""
+    opts = opts or CacheOptions()
+    if isinstance(spec, DatasetSpec):
+        validate_spec(spec)
     if device_type is None:
         device_type = 'cuda' if torch.cuda.is_available() else 'cpu'
     if num_procs is None:
@@ -781,7 +874,17 @@ def run_caching(datasets: list, spec: DatasetSpec, opts: CacheOptions | None = N
         return
     port = _free_port()
     import torch.multiprocessing as mp
-    mp.spawn(_rank_entry, args=(num_procs, port, datasets, spec, opts, device_type), nprocs=num_procs, join=True)
+    from torch.multiprocessing.spawn import ProcessException
+    # The spec goes as bytes, so each process unpickles it (importing the model) only after selecting its GPU.
+    payload = pickle.dumps(spec)
+    error_dir = tempfile.mkdtemp(prefix='dataset_v2_errors_')
+    try:
+        mp.spawn(_rank_entry, args=(num_procs, port, datasets, payload, opts, device_type, error_dir),
+                 nprocs=num_procs, join=True)
+    except ProcessException as e:
+        raise CachingError(_failure_message(e, error_dir, device_type)) from None
+    finally:
+        shutil.rmtree(error_dir, ignore_errors=True)
 
 
 # ---------------------------------------------------------------- garbage collection (--gc)

@@ -161,3 +161,43 @@ def make_spec(log_path, kind='vae', video=False, audio=False, tes=('basic',), mo
         supports_video=video, framerate=24.0 if video else None, audio_sample_rate=16000 if audio else None,
         ref_sizing=ref_sizing, text_encoders=tspecs,
     )
+
+
+class FailingVAE(FakeVAE):
+    """Raises on rank `fail_rank`; on the other ranks every batch takes `slow_s` seconds (a long run that a failure
+    elsewhere must stop)."""
+
+    def __init__(self, log_path, fail_rank, slow_s, fail_after=0):
+        super().__init__(log_path)
+        self.fail_rank, self.slow_s, self.fail_after = fail_rank, slow_s, fail_after
+        self.batches = 0
+
+    def encode(self, batch):
+        import time
+        import torch.distributed as tdist
+        if tdist.get_rank() == self.fail_rank:
+            if self.batches >= self.fail_after:
+                raise RuntimeError('fake CUDA out of memory')
+        else:
+            time.sleep(self.slow_s)
+        self.batches += 1
+        return super().encode(batch)
+
+
+def failing_spec(log_path, fail_rank, slow_s, fail_after=0) -> DatasetSpec:
+    """fail_after: batches rank `fail_rank` encodes before it fails."""
+    from dataclasses import replace
+    vae = FailingVAE(log_path, fail_rank, slow_s, fail_after)
+    return replace(make_spec(log_path), encode_latents=vae.encode, load_vae=vae.load, unload_vae=vae.unload)
+
+
+class SpecFactory:
+    """A picklable spec factory that records which processes call it."""
+
+    def __init__(self, log_path):
+        self.log_path = log_path
+
+    def __call__(self):
+        with open(self.log_path + '.pids', 'a') as f:
+            f.write(f'{os.getpid()}\n')
+        return make_spec(self.log_path)
