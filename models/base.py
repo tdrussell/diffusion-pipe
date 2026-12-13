@@ -527,11 +527,16 @@ def _vae_encode_crop_pixels(self, pixels):
 @torch.no_grad()
 def randomize_parameters(module):
     """Random weights for a module built without initialization (ComfyUI's ops skip it). Small enough that a few
-    random layers keep activations finite: matrices ~ N(0, 1/fan_in), norm weights 1, other vectors 0."""
+    random layers keep activations finite: matrices ~ N(0, 1/fan_in), norm weights 1, other vectors 0.
+
+    Drawn on the GPU when there is one, in the parameter's dtype: torch.randn on the CPU is some 30x slower, and
+    ComfyUI fixes the size of some VAEs and vision towers (hundreds of millions of parameters)."""
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
     for name, p in module.named_parameters():
         if p.ndim >= 2:
             fan_in = p[0].numel()
-            p.copy_(torch.randn(p.shape) * fan_in ** -0.5)
+            dtype = p.dtype if p.dtype in (torch.float32, torch.float16, torch.bfloat16) else torch.float32
+            p.copy_(torch.randn(p.shape, device=device, dtype=dtype).mul_(fan_in ** -0.5))
         elif name.endswith('weight') or 'norm' in name:
             p.fill_(1)
         else:

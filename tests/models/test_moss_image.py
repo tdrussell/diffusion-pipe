@@ -22,6 +22,8 @@ class TestMossImage(ComfyImageModelTests):
     spatial_compression = 16
     latent_h, latent_w = 4, 3
     text_dim = TEXT_DIM
+    # bfloat16 rounding differs between sequence lengths: one element of 1536 differs by ~0.027.
+    padding_atol = 4e-2
 
     def init_random_diffusion_model(self, model):
         model.init_random_diffusion_model(dim=128, ffn_dim=128, num_heads=2, num_layers=2, text_dim=TEXT_DIM)

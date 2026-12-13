@@ -96,3 +96,14 @@ latents of the old preprocessing. Today the only way to invalidate them is to bu
 `MEDIA_VERSION` constant in the latent key (like `PLAN_VERSION` in the plan fingerprint) would fix it. Hashing it in changes
 every existing key (all latents recomputed once), unless the first version is left out of the hash, as `RefSizing.key()`
 leaves out an unset `round`.
+
+## tests/models: one unidentified failure in a full run
+
+Found 2026-12-13, right after `randomize_parameters` (`models/base.py`) moved to drawing on the GPU (new random weights)
+and five tests' tolerances were refitted to them (MOSS-Image and MiniMax-H3-Image `padding_atol`, LTX-2's 1024-token
+caption test, Chroma's one-padding-token test). One full `python -m pytest tests/models` run reported `1 failed, 701
+passed`; the output wasn't kept (piped into `tail -1`, and run with `-p no:cacheprovider`, so `--lf` can't recover it
+either), so which test failed is unknown. It didn't recur in 4 more full runs or in 10 runs of the 111
+tolerance-sensitive tests (`-k "padding or alone or attends or 1024 or 512 or references or invisible"`). Most likely
+GPU nondeterminism (attention kernels) taking a near-tolerance comparison over its limit, but that's unconfirmed. If a
+`tests/models` test fails without an obvious cause, save the output and rerun it alone before suspecting the change.

@@ -83,10 +83,11 @@ class TestChroma(ImageModelTests):
 
     @torch.no_grad()
     def test_diffusion_model_attends_to_one_padding_token(self):
-        # Cut to the caption alone, the padding token is missing, and the prediction changes: so the token counts.
+        # Cut to the caption alone, the padding token is missing, and the prediction changes by more than
+        # test_text_padding_is_invisible_to_diffusion_model allows: so the token counts.
         model, padded, n = self._model_and_batch()
         diff = (self._item_0_prediction(model, padded, n) - self._item_0_prediction(model, padded, 512)).abs().max()
-        assert diff > 3 * self.padding_atol, diff
+        assert diff > self.padding_atol, diff
 
     @torch.no_grad()
     def test_text_padding_of_other_samples_is_invisible(self):

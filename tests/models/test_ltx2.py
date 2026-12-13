@@ -156,7 +156,7 @@ class TestLTX2(ComfyImageModelTests):
         alone, alone_mask = self.text_conditioning(model, short)
         assert together.shape[1] == 1100 and alone.shape[1] == 1024 and alone_mask.numel() == 0
         assert mask[0].tolist() == [1] * 1024 + [0] * 76 and mask[1].all()
-        torch.testing.assert_close(together[0, :1024], alone[0], atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(together[0, :1024], alone[0], atol=self.padding_atol, rtol=2e-2)
         # The masked tokens don't change its prediction.
         outputs = []
         for batch in (long_batch, short):

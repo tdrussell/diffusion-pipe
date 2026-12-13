@@ -265,6 +265,8 @@ class TestMinimaxH3Curve(TestMinimaxH3):
 class TestMinimaxH3Image(MinimaxTests):
     """MiniMax-H3-Image: no audio stream, three stacked output heads on its own sigma grid."""
     dit_overrides = {'image_model': 'minimax_h3_image', 'pdd_sigmas': [1.0, 0.8, 0.5, 0.0], 'pdd_steps': 3}
+    # bfloat16 rounding differs between sequence lengths: one element of 1152 differs by up to ~0.031.
+    padding_atol = 4e-2
 
     @torch.no_grad()
     def test_heads_follow_sigma(self):
