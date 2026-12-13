@@ -81,8 +81,15 @@ def select_text(embeds, masks):
 
 def pdd_head_weights(sigmas, grid, n):
     """(B, n) weights of a PDD checkpoint's n stacked output heads for single training sigmas: head 0 (the full head),
-    plus the offset head of the grid interval containing sigma (as ostris' MiniMax H3 training code; a sampling step
-    in ComfyUI takes the heads of the intervals it spans)."""
+    plus the offset head of the grid interval containing sigma (ostris' rule, from AI-Toolkit).
+
+    Head k is distilled for the sampling step from grid[k] to grid[k + 1], so a sigma inside that interval is on the
+    stretch of trajectory head k covers. ComfyUI picks heads differently: a step from sigma to sigma_next takes the
+    heads between the grid points nearest each. The two agree where ComfyUI samples the turbo model, at its grid: its
+    1000-entry sigma table puts those steps a hair above the grid points (0.8002 for 0.8), where this rule would take
+    the previous interval's head, but it trains head k up to grid[k] from below, and the model is smooth in sigma.
+    They differ for sigmas far from the grid, which ComfyUI only reaches with other schedules. Keep this rule:
+    training adapters for MiniMax-H3-Image were trained with it, on continuous sigmas."""
     weights = torch.zeros(len(sigmas), n)
     weights[:, 0] = 1
     for i, sigma in enumerate(sigmas):

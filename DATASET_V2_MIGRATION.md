@@ -900,8 +900,13 @@ with and without an audio track, and a saved full model loading into ComfyUI's. 
   `model.uncond_dict`.
 - **PDD heads on the video model.** A PDD video checkpoint (`pdd_steps > 1`) would have crashed (no grid passed); the
   heads now follow the video's sigma grid as in ComfyUI. For a training sigma, head 0 plus the offset head of the grid
-  interval containing it (the legacy rule, from ostris' trainer). ComfyUI's sampler uses the nearest grid point, but
-  samples only on grid points, where the two agree.
+  interval containing it (the legacy rule, from ostris' trainer; kept, by the user: training adapters were trained
+  with it). ComfyUI picks the heads between the grid points nearest a step's start and end sigma. With the turbo
+  schedule the two agree in effect: ComfyUI's steps start a hair above the grid points (0.8002 for 0.8, from its
+  1000-entry sigma table), where the interval rule takes the previous head, but training covers each grid point from
+  below with ComfyUI's head. They differ for sigmas far from the grid (for the grid [1, 0.8, 0.5, 0], a quarter of
+  uniform sigmas), which ComfyUI reaches only with other schedules. The throwaway comparison with ComfyUI below
+  used on-grid sigmas.
 - **Float32 layers in float32.** The patch projections, time embedder, output heads (and the curve-form adaLN) are
   float32 in the checkpoint and ComfyUI computes them in float32; the legacy layers ran them under bfloat16 autocast.
   Pixels go to the VAE as float32 (it works in float16 or float32) instead of rounded to bfloat16 first.
@@ -914,7 +919,7 @@ with and without an audio track, and a saved full model loading into ComfyUI's. 
   (fixed in the previous commit; a 2-stage run crashed before).
 - Throwaway check, tiny random models: our layers vs ComfyUI's `MiniMaxH3Model.forward` / `MiniMaxH3ImageModel` per
   sample (text through `preprocess_text_embeds`), on batches mixing caption lengths and audio: 0.4-0.5% relative error
-  (bfloat16) for video, audio and images; 0.7-1% for the curve form.
+  (bfloat16) for video, audio and images (at sigmas on the PDD grid); 0.7-1% for the curve form.
 - **`deepspeed train.py`** on tiny random models, images and videos with and without audio (throwaway harness, after
   `cache_dataset.py`): LoRA on 1 GPU and on 4 pipeline stages (same loss), full fine-tuning on 2 stages x 2 data
   parallel, CFG-augmented LoRA with unsloth checkpointing, MiniMax-H3-Image on 2 stages, and the legacy dataset path.
