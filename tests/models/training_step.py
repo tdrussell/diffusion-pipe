@@ -18,6 +18,8 @@ def _check_layer_output(i, layer, output):
     assert isinstance(output, tuple), f'layer {i} ({type(layer).__name__}) returned {type(output).__name__}, expected a tuple of tensors'
     for j, x in enumerate(output):
         assert torch.is_tensor(x), f'layer {i} ({type(layer).__name__}) output[{j}] is {type(x).__name__}, expected a tensor'
+        # NCCL sends only GPU tensors.
+        assert x.device.type == 'cuda', f'layer {i} ({type(layer).__name__}) output[{j}] is on {x.device}, expected the GPU'
 
 
 def _prepare_micro_batch(model, batch):
