@@ -2,7 +2,7 @@
 
 A map of this package for engineers who are about to read or change the code. For the full specification and the reasons behind each decision, see `docs/design_docs/dataset_v2_design_doc.md`; section numbers below (§N) point into it. For the user-facing config and CLI, see `docs/dataset_v2.md`.
 
-**Status:** standalone. Nothing in `train.py`, `utils/` or `models/` uses this package yet, and no model implements `get_dataset_spec()` yet. It is exercised by the CPU test suite in `tests/dataset_v2/`, which uses fake model specs.
+**Used by:** `cache_dataset.py` (caching) and `train.py` (training-time loading, through `utils/dataloader.py`). Every model implements `get_dataset_spec()`. The CPU test suite in `tests/dataset_v2/` exercises the package with fake model specs; `tests/models/` and `tests/train/` run it with the actual model classes on tiny random weights.
 
 ## What it does
 

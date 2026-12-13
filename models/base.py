@@ -188,8 +188,9 @@ class CommonPipeline:
 
     # The dataset spec (dataset_v2, docs/design_docs/dataset_v2_design_doc.md §10). get_dataset_spec() builds a
     # generic one on get_call_vae_fn / get_call_text_encoder_fn, for image and video models; models override what they
-    # need more of (references, audio, uncached text encoders). The spec's callables are methods of this object, which
-    # is pickled into the caching processes (one per GPU), so it must pickle without its weights: VAE and text encoders
+    # need more of (references, audio, uncached text encoders). The spec's callables are methods of this object.
+    # cache_dataset.py builds the object in each caching process, but run_caching also accepts a spec directly and
+    # pickles it into the processes it spawns, so this object must pickle without its weights: VAE and text encoders
     # load lazily.
 
     # Part of the cache fingerprints. Bump it in a model when a code change alters what gets cached (latents or text
