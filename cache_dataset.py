@@ -31,6 +31,21 @@ def spec_from_training_config(config: dict):
     return cls(config).get_dataset_spec()
 
 
+def plain(obj):
+    """A copy of a loaded TOML document with only plain dicts and lists. The toml library returns inline tables as
+    instances of a class local to a function, which doesn't pickle."""
+    if isinstance(obj, dict):
+        return {k: plain(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [plain(v) for v in obj]
+    return obj
+
+
+def make_spec_factory(spec_factory, config: dict):
+    """The picklable zero-argument spec factory each caching process calls."""
+    return functools.partial(spec_factory, plain(config))
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--config', required=True, help='training config (toml)')
@@ -58,7 +73,7 @@ def main(argv=None, spec_factory=spec_from_training_config):
         return 0
     # Each caching process builds the model itself, after selecting its GPU. Building it here would import ComfyUI,
     # which initializes CUDA on GPU 0 and keeps a context there for the whole run, taking memory from that GPU's rank.
-    spec = functools.partial(spec_factory, config)
+    spec = make_spec_factory(spec_factory, config)
     opts = CacheOptions.from_training_config(tcfg, regenerate_cache=args.regenerate_cache, rescan=args.rescan)
     # For the summary's dropped-by-rounding column: assume training uses every local GPU.
     n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 1

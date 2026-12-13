@@ -145,3 +145,22 @@ def test_sigint_and_resume(tmp_path, nprocs):
     # resumed: did not redo everything (some work may be lost since the last commit)
     assert log.items('latent') < 48
     assert load_plan(ds.directories[0], spec).meta['counts']['media_entries'] == 48
+
+
+def test_spec_factory_pickles_with_inline_tables(tmp_path):
+    # cache_dataset.py sends the training config to each caching process. The toml library loads inline tables as
+    # instances of a function-local class, which don't pickle.
+    import pickle
+    from dataset_v2.config import load_training_config
+    (tmp_path / 'images').mkdir()
+    (tmp_path / 'dataset.toml').write_text("resolutions = [64]\n[[directory]]\npath = 'images'\n")
+    (tmp_path / 'train.toml').write_text(
+        "dataset = 'dataset.toml'\n"
+        "eval_datasets = [{name = 'ev', config = 'dataset.toml'}]\n"
+        "[model]\ntype = 'anima'\nrandom_init = {vae = {dim = 16}}\n")
+    config, _ = load_training_config(str(tmp_path / 'train.toml'))
+    with pytest.raises(Exception, match="Can't pickle"):
+        pickle.dumps(config)    # what failed before plain()
+    factory = pickle.loads(pickle.dumps(cache_dataset.make_spec_factory(cache_dataset.spec_from_training_config, config)))
+    assert factory.args[0]['eval_datasets'] == [{'name': 'ev', 'config': 'dataset.toml'}]
+    assert type(factory.args[0]['model']['random_init']) is dict
