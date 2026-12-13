@@ -57,12 +57,36 @@ class TestChroma(ImageModelTests):
     def encoder_modules(self, model):
         return [model.vae, model.text_encoder_2]
 
-    # Kept on purpose (decided 2026-12-12, DATASET_V2_MIGRATION.md): the DiT attends to one padding token after the
-    # caption, as Chroma's training code and Diffusers do. ComfyUI inference without padding lacks it.
-    @pytest.mark.xfail(strict=True, reason='Chroma attends to one padding token after the caption (as its training '
-                       'code does), which a caption without padding lacks')
+    # Chroma attends to one padding token after the caption, as its training code and Diffusers do (kept on purpose,
+    # decided 2026-12-12, DATASET_V2_MIGRATION.md). So padding is invisible down to caption + one padding token, not
+    # down to the caption alone (where ComfyUI inference without padding differs).
+
+    def _item_0_prediction(self, model, padded, length):
+        """Item 0's prediction with the text of `padded` (cached at 512 tokens) cut to `length` tokens, mask kept."""
+        batch = {**padded, self.text_embeds_key: padded[self.text_embeds_key][:, :length],
+                 self.text_mask_key: padded[self.text_mask_key][:, :length]}
+        torch.manual_seed(1)   # the same noise and timesteps for every length
+        return run_forward(model, batch)[0][0].float()
+
+    def _model_and_batch(self):
+        torch.manual_seed(0)
+        model = self.make_model('lora')
+        padded = self.make_batch(with_mask=False)
+        return model, padded, int(padded[self.text_mask_key][0].sum())
+
+    @torch.no_grad()
     def test_text_padding_is_invisible_to_diffusion_model(self):
-        super().test_text_padding_is_invisible_to_diffusion_model()
+        # Replaces the shared test: cut to the caption plus one padding token, item 0 gets what it gets padded to 512.
+        model, padded, n = self._model_and_batch()
+        torch.testing.assert_close(self._item_0_prediction(model, padded, n + 1),
+                                   self._item_0_prediction(model, padded, 512), atol=self.padding_atol, rtol=2e-2)
+
+    @torch.no_grad()
+    def test_diffusion_model_attends_to_one_padding_token(self):
+        # Cut to the caption alone, the padding token is missing, and the prediction changes: so the token counts.
+        model, padded, n = self._model_and_batch()
+        diff = (self._item_0_prediction(model, padded, n) - self._item_0_prediction(model, padded, 512)).abs().max()
+        assert diff > 3 * self.padding_atol, diff
 
     @torch.no_grad()
     def test_text_padding_of_other_samples_is_invisible(self):

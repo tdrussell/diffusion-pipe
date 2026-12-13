@@ -631,7 +631,9 @@ Done, on the generic spec; `test_chroma.py`. What came up:
   workflow's note calls "the official way") real tokens attend to the unmasked padding token inside T5. One more
   small difference from training: flow's T5 fully masks the padding token's row, which in effect makes it attend
   uniformly to all 512 positions; HF T5 (ours, Diffusers) attends to the real tokens. The generic diffusion padding
-  test is a strict xfail for this (`padding_atol = 0.2`: rounding ~0.06, the padding token ~1, the old mask ~3).
+  test was a strict xfail for this (`padding_atol = 0.2`: rounding ~0.06, the padding token ~1, the old mask ~3).
+  Replaced 2026-12-13 by direct tests: a caption cut to itself plus one padding token predicts as padded to 512 (0.06),
+  and cut to itself alone it doesn't (1.05). Each fails with 0 or 8 attended padding tokens (checked).
 - Full fine-tuning never trains `distilled_guidance_layer`: it runs under `no_grad` on purpose, as in the training
   code. Listed as unused in the test.
 - Random init: the modulation layout is fixed (344 rows for 19 double and 38 single blocks), so a tiny model works
@@ -1059,8 +1061,8 @@ all agreed with the user beforehand:
   `micro_batch_size_per_gpu` itself.
 - Tests: the differential tests and `tests/models/legacy_differential.py` are gone (its `_FileReader`, which a Qwen-Image
   test uses, is now `tests/models/dataset_path.FileReader`), as are the legacy e2e variants and Flux / Flux 2's
-  `test_legacy_control_latents`. Full suite after the model commit: 860 quick tests pass (5 skipped, Chroma's strict
-  xfail), and the 7 e2e tests (2-GPU DP and PP included); the 8th e2e test was added after.
+  `test_legacy_control_latents`. Full suite after the model commit: 860 quick tests pass (5 skipped, and Chroma's strict
+  xfail, since replaced by direct tests), and the 7 e2e tests (2-GPU DP and PP included); the 8th e2e test was added after.
 - Docs, beyond the plan's list: README's dataset preparation and pre-caching sections (they described the legacy
   caching and its `train.py` flags), the example dataset configs that set `enable_ar_bucket`, the wrong
   `image_eval_micro_batch_size_per_gpu` key name in `main_example.toml` (it is `eval_image_micro_batch_size_per_gpu`),
