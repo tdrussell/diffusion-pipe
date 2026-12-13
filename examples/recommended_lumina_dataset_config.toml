@@ -3,7 +3,6 @@
 # I'm not sure what is best and urge the community to experiment and try things themselves.
 resolutions = [512, 1024]
 
-enable_ar_bucket = true
 min_ar = 0.5
 max_ar = 2.0
 num_ar_buckets = 9

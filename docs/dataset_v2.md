@@ -1,6 +1,7 @@
 # Dataset v2 (caching and loading)
 
-Status: standalone; not yet wired into `train.py`. Design: `design_docs/dataset_v2_design_doc.md`.
+The dataset code `train.py` uses: datasets are cached beforehand with `cache_dataset.py`. Commented example:
+`examples/dataset.toml`. Design: `design_docs/dataset_v2_design_doc.md`.
 
 ## Workflow
 
@@ -28,7 +29,7 @@ then loads the plans and fails with "dataset not fully cached for this config" i
 resolutions = [512]                 # side lengths or [w, h]; several = multi-resolution training
 min_ar = 0.5                        # AR bucketing is on if any AR key is set at the top level
 max_ar = 2.0
-num_ar_buckets = 9                  # or: ar_buckets = [1.0, 1.5, [832, 1216]]
+num_ar_buckets = 9                  # or: ar_buckets = [1.0, 1.5] or [[832, 1216], [1024, 1024]] (not mixed)
 frame_buckets = [1, 33, 65]         # videos
 # size_buckets = [[960, 960, 1], [1280, 704, 1]]   # explicit [w, h, frames] instead of resolutions/AR
 video_clip_mode = 'single_beginning'               # or 'single_middle'

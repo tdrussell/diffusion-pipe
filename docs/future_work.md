@@ -34,8 +34,7 @@ what doesn't. Known so far:
   pipeline parallelism with 3+ stages hangs before the first step (checked on Z-Image, 2026-12-12).
 - Others to check: PEFT `_move_adapter_to_device_of_base_layer` (its comment suggests a PEFT PR),
   DeepSpeed `TrainSchedule.steps`, `DeepSpeedEngine._broadcast_model` and
-  `clip_fp32_gradients`, the `multiprocess` reductions (legacy dataset code only: goes with it in
-  `DATASET_V2_MIGRATION.md` phase 3), inductor `copy_args_to_cpu_if_needed`, and the Chroma
+  `clip_fp32_gradients`, inductor `copy_args_to_cpu_if_needed`, and the Chroma
   `DoubleStreamBlock` / `SingleStreamBlock` forwards (older copies of ComfyUI's, without in-place additions; they
   replace ComfyUI's for every model on its flux layers, HunyuanVideo and 1.5 included: for HunyuanVideo the output is
   the same, checked 2026-12-12).
@@ -96,3 +95,14 @@ frames the micro-batch takes misses them: drawing one more random number before 
 and `assert torch.isfinite(audio).all()` fails. Not known whether it is an artifact of random weights (activations
 overflowing) or something in the audio encoding path (the waveform's end, a log of zero) that real weights could hit
 too. Found 2026-12-13, not acted on.
+
+## dataset_v2: cached latents don't depend on a version of the media preprocessing
+
+Found 2026-12-13 while updating AGENTS.md for the removal of the legacy dataset code. A latent record's key
+(`dataset_v2/plan.py:latent_key`) hashes the spec's `latent_fingerprint` (the model's config values and
+`cache_version`), the source file's revision and the bucket, but nothing about `dataset_v2/media.py` itself. A change to
+decoding, resizing or cropping that alters pixels therefore leaves existing caches valid, and training silently uses
+latents of the old preprocessing. Today the only way to invalidate them is to bump every model's `cache_version`. A
+`MEDIA_VERSION` constant in the latent key (like `PLAN_VERSION` in the plan fingerprint) would fix it. Hashing it in changes
+every existing key (all latents recomputed once), unless the first version is left out of the hash, as `RefSizing.key()`
+leaves out an unset `round`.

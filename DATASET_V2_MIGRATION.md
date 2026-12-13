@@ -17,34 +17,20 @@ Written 2026-12-11, at commit `91c24dd` on `dev`. Check `git log` for what has h
 
 ## Current state
 
-**Phases 1 and 2 are done (2026-12-13).** Every model in `models/registry.py` implements `get_dataset_spec()`, so
-`train.py` uses dataset_v2 for all of them: the dataset is cached beforehand with `cache_dataset.py`, and
-`utils/dataloader.py` feeds `prepare_inputs`. Partial ports, by the user: LTX-2 trains video only (no audio, no image
-conditioning), MiniMax H3 text-to-video with audio and text-to-image (no frame or reference conditioning). Per-model
-notes are in the phase 2 sections below.
+**Done (2026-12-13).** Phases 1 to 3 are complete: every model implements `get_dataset_spec()`, `train.py` only uses
+dataset_v2 (cached beforehand with `cache_dataset.py`, fed to `prepare_inputs` by `utils/dataloader.py`), and the legacy
+dataset code is gone. Partial ports, by the user: LTX-2 trains video only (no audio, no image conditioning), MiniMax H3
+text-to-video with audio and text-to-image (no frame or reference conditioning). Per-model notes are in the phase 2
+sections below; what phase 3 removed, and where it differed from its plan, is in the phase 3 section.
 
-**Next: manual training runs with real weights by the user, then phase 3.** The tests use tiny random models only.
-
-**Legacy path** (still in the code; reached only through the test-only `legacy_dataset = true` config key; phase 3
-removes it):
-
-| Piece | Where |
-|---|---|
-| Dataset loading, bucketing, caching orchestration (`Dataset`, `DirectoryDataset`, `DatasetManager`) | `utils/dataset.py` |
-| Training dataloader (`PipelineDataLoader`), PP target broadcast | `utils/dataset.py:1292-1447` |
-| On-disk cache (sqlite + shards) | `utils/cache.py` (only used by `utils/dataset.py`) |
-| Media preprocessing (`PreprocessMediaFile`) | `models/base.py:77`, plus model subclasses |
-| Model hooks: `get_call_vae_fn`, `get_call_text_encoder_fn`, `get_preprocess_media_file_fn`, `model_specific_dataset_config_validation`, `model.uncond_dict` | `models/base.py` and each model (the spec's encoders call some of them) |
-| Trainer wiring: `DatasetManager`, `dataset_util.Dataset`, `post_init`, `PipelineDataLoader`, `UNCOND_FRACTION`, `NUM_PROC`, `--regenerate_cache`, `--trust_cache`, `--cache_only`, `--dump_dataset` | `train.py` |
-| HF `datasets` + `multiprocess` usage, `mp.current_process().authkey` hack, `utils/reduction.py` patch | `utils/dataset.py`, `train.py:21,40`, `utils/patches.py:414` |
+This document is now a record of how the migration went. Later work on the dataset code doesn't need to update it.
 
 **Tests:**
 - `tests/models/test_<model>.py` for every model (20 files): training steps, checkpointing modes, pipeline stage
-  boundaries, the spec contract, spec pickling, the in-process dataset path, saving, and the temporary differential
-  tests against the legacy encoding (delete in phase 3). Tiny random models built with `init_random_*`.
-- `tests/train/test_train_cosmos_predict2.py`: `deepspeed train.py` end to end (Cosmos-Predict2 / Anima only), each
-  single-GPU test on both dataset implementations (`dataset_impl` `v2` / `legacy`); 2-GPU data- and
-  pipeline-parallel variants (`slow`). Phase 3 drops the legacy variants.
+  boundaries, the spec contract, spec pickling, the in-process dataset path, saving. Tiny random models built with
+  `init_random_*`.
+- `tests/train/test_train_cosmos_predict2.py`: `cache_dataset.py` and `deepspeed train.py` end to end (Cosmos-Predict2 /
+  Anima only); 2-GPU data- and pipeline-parallel variants (`slow`).
 - `tests/dataset_v2/`: the package and `utils/dataloader.py`, CPU only.
 
 ## Decisions
@@ -1028,7 +1014,7 @@ Done, still on Diffusers (it trains its text encoders, and saves Kohya LoRAs and
 
 ## Phase 3: remove the legacy path
 
-Only after every model implements `get_dataset_spec()` and the user agrees:
+The plan, as written before phase 3 (the outcome follows it):
 - Delete `utils/dataset.py`, `utils/cache.py`, `utils/reduction.py` (check nothing else imports it), and
   `PreprocessMediaFile` and `convert_crop_and_resize` from `models/base.py` (v2 has its own in `dataset_v2/media.py`).
 - Delete the legacy model hooks: `get_call_vae_fn`, `get_call_text_encoder_fn`, `get_preprocess_media_file_fn`,
@@ -1049,6 +1035,38 @@ Only after every model implements `get_dataset_spec()` and the user agrees:
   - AGENTS.md: architecture section (`utils/dataset.py`, `utils/cache.py`), the `UNCOND_FRACTION` / `NUM_PROC`
     gotcha, and the cache-affecting-changes gotcha (now: bump the model's `cache_version`).
   - Design doc §15: remove the TODO about Wan / Cosmos-Predict2 latent sharing.
+
+Done (2026-12-13), in three commits (`train.py` and `utils/`; the models; the docs). Where it differed from the plan,
+all agreed with the user beforehand:
+- **`get_call_vae_fn` / `get_call_text_encoder_fn` stay.** They were not legacy-only: the generic spec (D3), several
+  models' spec overrides, `prepare_sample_test` (`--test_sample`) and the text padding tests call them. Only their
+  legacy-only parts went: Flux / Flux 2's second (control image) argument, and Cosmos-Predict2's thin wrappers and
+  Flux's VAE function, which no spec reached. `framerate`, `round_frames` and `pixels_round_to_multiple` stay too (the
+  spec reads them); Cosmos-Predict2's `framerate` went (image-only, its spec never read it).
+- **`CommonPipeline.default_dataset_spec()` became `get_dataset_spec()`**, so the 16 one-line opt-ins are gone; MiniMax
+  H3 and Qwen-Image extend it with `super()`. `cache_dataset.py` no longer checks for a model without a spec.
+- **`--regenerate_cache`, `--trust_cache`, `--cache_only` and the `regenerate_cache` config key stay in `train.py`**,
+  hidden from `--help`, only to fail with a message pointing at `cache_dataset.py` (an old script would otherwise get
+  argparse's "unrecognized arguments"; e2e test `test_caching_flags_point_to_cache_dataset`). `--dump_dataset` and
+  `--i_know_what_i_am_doing` are gone.
+- **`dataset_v2/legacy.py` stays**: `cache_dataset.py` uses it to find caches the legacy code left on disk, which
+  users upgrading still have. It imports nothing of the legacy code.
+- Also removed: MiniMax H3's `PreprocessMediaFileMinimax` and `uncond_dict` fallback, Flux / Flux 2's `control_latents`
+  input, the `PreprocessMediaFile` overrides of 9 models, `VIDEO_EXTENSIONS` and the rounding helpers in
+  `utils/common.py`, and `imageio[ffmpeg]` from `requirements.txt` (nothing imports `imageio` any more).
+  `requirements.txt` checked in the venv: nothing else needs `datasets` or `multiprocess`; `pyarrow` added.
+- `train.py` gives DeepSpeed the first micro-batch size from `parse_training_config` instead of parsing
+  `micro_batch_size_per_gpu` itself.
+- Tests: the differential tests and `tests/models/legacy_differential.py` are gone (its `_FileReader`, which a Qwen-Image
+  test uses, is now `tests/models/dataset_path.FileReader`), as are the legacy e2e variants and Flux / Flux 2's
+  `test_legacy_control_latents`. Full suite after the model commit: 860 quick tests pass (5 skipped, Chroma's strict
+  xfail), and the 7 e2e tests (2-GPU DP and PP included); the 8th e2e test was added after.
+- Docs, beyond the plan's list: README's dataset preparation and pre-caching sections (they described the legacy
+  caching and its `train.py` flags), the example dataset configs that set `enable_ar_bucket`, the wrong
+  `image_eval_micro_batch_size_per_gpu` key name in `main_example.toml` (it is `eval_image_micro_batch_size_per_gpu`),
+  and mixed `ar_buckets` lists in `docs/dataset_v2.md` and the design doc, which the `toml` library rejects.
+- Found while updating AGENTS.md: latent cache keys don't include a version of dataset_v2's media preprocessing
+  (`docs/future_work.md`).
 
 ## Risks and things to watch
 

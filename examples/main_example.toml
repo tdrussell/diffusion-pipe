@@ -54,8 +54,9 @@ eval_before_first_step = true
 # Each size bucket of images/videos is rounded down to the nearest multiple of the global batch size, so higher global batch size means
 # more dropped images. Usually doesn't matter for training but the eval set is much smaller so it can matter.
 eval_micro_batch_size_per_gpu = 1
-# Batch size for images when doing mixed image / video training. Will be micro_batch_size_per_gpu if not set.
-#image_eval_micro_batch_size_per_gpu = 4
+# Batch size for images when doing mixed image / video training. Will be eval_micro_batch_size_per_gpu if not set (or
+# image_micro_batch_size_per_gpu, if eval_micro_batch_size_per_gpu isn't set either).
+#eval_image_micro_batch_size_per_gpu = 4
 eval_gradient_accumulation_steps = 1
 # If using block swap, you can disable it for eval. Eval uses less memory, so depending on block swapping amount you can maybe get away with
 # doing this, and then eval is much faster.
@@ -88,27 +89,27 @@ partition_method = 'parameters'
 
 # dtype for saving the LoRA or model, if different from training dtype
 save_dtype = 'bfloat16'
-# Batch size for caching latents and text embeddings. Increasing can lead to higher GPU utilization during caching phase but uses more memory.
+# Dataset caching (python cache_dataset.py --config <this file>), on every visible GPU.
+# Batch size for caching image latents. Increasing can lead to higher GPU utilization during caching but uses more memory.
 caching_batch_size = 1
+# Batch size for caching video latents (default 1), and for text embeddings (default: caching_batch_size).
+#video_caching_batch_size = 1
+#text_encoder_caching_batch_size = 1
+# Processes per GPU that decode and resize images and videos for caching (default 8).
+#caching_num_workers = 8
+# Threads for listing the dataset (file sizes, captions, tar headers; default 32).
+#scan_threads = 32
 
-# Number of parallel processes to use in map() calls when caching the dataset. Defaults to min(8, num_cpu_cores) if unset.
-# If you have a lot of cores and multiple GPUs, raising this can increase throughput of caching, but it may use more memory,
-# especially for video data.
-#map_num_proc = 32
+# Dataloader worker processes per GPU during training (default 2).
+#num_dataloader_workers = 2
+# Where the fixed iteration order of each dataset is stored (default ~/.cache/diffusion-pipe/iteration_orders).
+#iteration_order_dir = '/path/to/dir'
 
 # Use torch.compile on the model. Can speed up training throughput by a decent amount. Not tested on all models.
 #compile = true
 
 # How often deepspeed logs to console.
 steps_per_print = 1
-# How to extract video clips for training from a single input video file.
-# The video file is first assigned to one of the configured frame buckets, but then we must extract one or more clips of exactly the right
-# number of frames for that bucket.
-# single_beginning: one clip starting at the beginning of the video
-# single_middle: one clip from the middle of the video (cutting off the start and end equally)
-# default is single_beginning
-video_clip_mode = 'single_beginning'
-
 # By default, the loss graphs in Tensorboard / WandB have step as the x-axis. You can change it to number of examples seen instead.
 #x_axis_examples = true
 

@@ -1,9 +1,38 @@
-# Resolutions to train on, given as the side length of a square image. You can have multiple sizes here.
+# Dataset config. The training config points to it with `dataset = '/path/to/dataset.toml'`.
+# Cache the dataset before training: python cache_dataset.py --config <training config>
+# Every key can be set at the top level. Keys marked (dir) can also be overridden in a [[directory]] table; the
+# others are top-level only. Unknown keys are errors (the message says what replaced each key of the previous dataset
+# code).
+
+# ---------------- Resolution and bucketing ----------------
+
+# (dir) Resolutions to train on, given as the side length of a square image. You can have multiple sizes here.
 # !!!WARNING!!!: this might work differently to how you think it does. Images are first grouped to aspect ratio
 # buckets, then each image is resized to ALL of the areas specified by the resolutions list. This is a way to do
 # multi-resolution training, i.e. training on multiple total pixel areas at once. Your dataset is effectively duplicated
 # as many times as the length of this list.
-# If you just want to use predetermined (width, height, frames) size buckets, set size_buckets instead of
+resolutions = [512]
+
+# You can give resolutions as (width, height) pairs also. This doesn't do anything different, it's just
+# another way of specifying the area(s) (i.e. total number of pixels) you want to train on.
+# resolutions = [[1280, 720]]
+
+# Aspect ratio bucketing is on when any of min_ar / max_ar / num_ar_buckets / ar_buckets is set at the top level. For
+# the different AR buckets, the final size will be such that the areas match the resolutions you configured above.
+# Directories can override the values, but not turn it on or off. With it off, every image keeps its own aspect ratio
+# (resized to the resolution's area), which most models can only train with a micro-batch size of 1.
+# (dir) Min and max aspect ratios, given as width/height ratio.
+min_ar = 0.5
+max_ar = 2.0
+# (dir) Total number of aspect ratio buckets, evenly spaced (in log space) between min_ar and max_ar.
+num_ar_buckets = 7
+
+# (dir) Can manually specify ar_buckets instead of using the range-style config above.
+# Each entry can be width/height ratio, or (width, height) pair. But you can't mix them, because of TOML.
+# ar_buckets = [[512, 512], [448, 576]]
+# ar_buckets = [1.0, 1.5]
+
+# (dir) If you just want to use predetermined (width, height, frames) size buckets, set size_buckets instead of
 # resolutions and the aspect ratio bucket settings. Each image or video goes to the bucket with the closest aspect
 # ratio (and, for videos, the longest frame length that fits). For example:
 # size_buckets = [
@@ -11,65 +40,90 @@
 #     [1280, 704, 1],
 #     [704, 1280, 1],
 # ]
-resolutions = [512]
 
-# You can give resolutions as (width, height) pairs also. This doesn't do anything different, it's just
-# another way of specifying the area(s) (i.e. total number of pixels) you want to train on.
-# resolutions = [[1280, 720]]
-
-# Enable aspect ratio bucketing. For the different AR buckets, the final size will be such that
-# the areas match the resolutions you configured above.
-enable_ar_bucket = true
-
-# The aspect ratio and frame bucket settings may be specified for each [[directory]] entry as well.
-# Directory-level settings will override top-level settings.
-
-# Min and max aspect ratios, given as width/height ratio.
-min_ar = 0.5
-max_ar = 2.0
-# Total number of aspect ratio buckets, evenly spaced (in log space) between min_ar and max_ar.
-num_ar_buckets = 7
-
-# Can manually specify ar_buckets instead of using the range-style config above.
-# Each entry can be width/height ratio, or (width, height) pair. But you can't mix them, because of TOML.
-# ar_buckets = [[512, 512], [448, 576]]
-# ar_buckets = [1.0, 1.5]
-
-# For video training, you need to configure frame buckets (similar to aspect ratio buckets). There will always
+# (dir) For video training, you need to configure frame buckets (similar to aspect ratio buckets). There will always
 # be a frame bucket of 1 for images. Videos will be assigned to the longest frame bucket possible, such that the video
 # is still greater than or equal to the frame bucket length.
-# But videos are never assigned to the image frame bucket (1); if the video is very short it would just be dropped.
+# But videos are never assigned to the image frame bucket (1); if the video is very short it is skipped.
 # Frame buckets are rounded down to lengths the model's VAE takes (most video models: 1 + a multiple of 4; LTX-2:
 # 1 + a multiple of 8; MiniMax H3: 5 + a multiple of 17); a warning shows the result.
 frame_buckets = [1, 33]
 # If you have >24GB VRAM, or multiple GPUs and use pipeline parallelism, or lower the spatial resolution, you could maybe train with longer frame buckets
 # frame_buckets = [1, 33, 65, 97]
 
-# Shuffle tags before caching, 0 to keep original caption (unless shuffle_tags is set to true). Increases caching time a tiny bit for higher values.
-# cache_shuffle_num = 10
-# Delimiter for tags, only used if cache_shuffle_num is not 0. Defaults to ", ".
-# "tag1, tag2, tag3" has ", " as delimiter and will possibly be shuffled like "tag3, tag1, tag2". "tag1;tag2;tag3" has ";" as delimiter and will possibly be shuffled like "tag2;tag1;tag3".
-# cache_shuffle_delimiter = ", "
+# (dir) How to extract video clips for training from a single input video file.
+# The video file is first assigned to one of the configured frame buckets, but then we must extract a clip of exactly
+# the right number of frames for that bucket.
+# single_beginning: one clip starting at the beginning of the video
+# single_middle: one clip from the middle of the video (cutting off the start and end equally)
+# default is single_beginning
+# video_clip_mode = 'single_beginning'
 
-# Controls whether to skip images with missing captions (true, the default if unset), or use an empty caption (false).
+# ---------------- Captions ----------------
+
+# (dir) Text prepended to every caption.
+# caption_prefix = ''
+
+# (dir) Tag shuffling: with N > 0, each caption becomes N variants with its tags in random order (fixed when caching).
+# Each variant is an example of its own, so with 'fixed' sampling an epoch has every image N times. 0 keeps the
+# original caption.
+# tag_shuffle_variants = 10
+# (dir) Delimiter for tags, only used if tag_shuffle_variants is not 0. Defaults to ", ".
+# "tag1, tag2, tag3" has ", " as delimiter and will possibly be shuffled like "tag3, tag1, tag2". "tag1;tag2;tag3" has ";" as delimiter and will possibly be shuffled like "tag2;tag1;tag3".
+# tag_shuffle_delimiter = ", "
+
+# (dir) Controls whether to skip images without a caption file (true, the default), or use an empty caption (false).
+# An empty caption file is an empty caption either way.
 #skip_empty_caption = false
 
+# (dir) Probability of training an example with the empty caption instead of its own (unconditional training).
+# caption_dropout = 0.0
+
+# ---------------- Sampling ----------------
+
+# How examples are drawn. 'fixed' (default): every example once per repeat per epoch, in a seeded order. 'random':
+# each batch is sampled with replacement, weighted by sampling_weight (and by the weight column of a metadata file);
+# an epoch is then a nominal length. Eval datasets must use 'fixed'.
+# sampling = 'fixed'
+# Seed for all shuffling, sampling and caption dropout.
+# seed = 0
+
+# ---------------- Cache location ----------------
+
+# By default each directory is cached in <path>/cache/. Paths inside are relative, so the dataset folder can be moved.
+# With cache_root, each directory gets <cache_root>/<name>-<hash of its absolute path>/ instead.
+# cache_root = '/fast/disk/cache'
+
 [[directory]]
-# Path to directory of images/videos, and corresponding caption files. The caption files should match the media file name, but with a .txt extension.
-# A missing caption file will log a warning, but then just train using an empty caption.
+# Path to directory of images/videos, and corresponding caption files. The caption files should match the media file
+# name, but with a .txt extension. Subdirectories are searched too, and uncompressed .tar shards are read as folders.
 path = '/home/anon/data/images/grayscale'
 
-# You can do masked training, where the mask indicates which parts of the image to train on. The masking is done in the loss function. The mask directory should have mask
-# images with the same names (ignoring the extension) as the training images. E.g. training image 1.jpg could have mask image 1.jpg, 1.png, etc. If a training image doesn't
-# have a corresponding mask, a warning is printed but training proceeds with no mask for that image. In the mask, white means train on this, black means mask it out. Values
-# in between black and white become a weight between 0 and 1, i.e. you can use a suitable value of grey for mask weight of 0.5. In actuality, only the R channel is extracted
-# and converted to the mask weight.
-# The mask_path can point to any directory containing mask images.
+# You can do masked training, where the mask indicates which parts of the image to train on. The masking is done in the
+# loss function. The mask directory should have mask images with the same names (ignoring the extension) as the
+# training images. E.g. training image 1.jpg could have mask image 1.jpg, 1.png, etc. A mask must have the same size as
+# its image (otherwise the image is skipped). Images without a mask train without one (the number of them is reported).
+# In the mask, white means train on this, black means mask it out. Values in between black and white become a weight
+# between 0 and 1, i.e. you can use a suitable value of grey for mask weight of 0.5. In actuality, only the R channel is
+# extracted and converted to the mask weight.
 #mask_path = '/home/anon/data/images/grayscale/masks'
 
-# How many repeats for 1 epoch. The dataset will act like it is duplicated this many times.
-# The semantics of this are the same as sd-scripts: num_repeats=1 means one epoch is a single pass over all examples (no duplication).
+# Reference images for edit models (Flux Kontext, Flux 2, Qwen-Image-Edit): the file with the same name (ignoring the
+# extension) in control_path is the reference for each image. A list gives several references per image, in order (for
+# models that take several). A missing reference is an error.
+#control_path = '/home/anon/data/images/grayscale/control'
+
+# Instead of caption files: a .jsonl or .parquet file with a `file` column and optional `caption` (string or list),
+# `weight` (random sampling), `refs` (list of reference images) and `mask` columns.
+#metadata_file = 'metadata.jsonl'
+
+# (dir) How many repeats for 1 epoch, in 'fixed' sampling. The dataset will act like it is duplicated this many times.
+# The semantics of this are the same as sd-scripts: num_repeats=1 means one epoch is a single pass over all examples
+# (no duplication). A fraction repeats a random subset (0.5: half of the examples, once).
 num_repeats = 1
+
+# (dir) Relative weight of this directory in 'random' sampling.
+# sampling_weight = 1.0
 
 # Example of overriding some settings, and using ar_buckets to directly specify ARs.
 # ar_buckets = [[448, 576]]

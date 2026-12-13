@@ -97,9 +97,9 @@ Make sure to run `git submodule update` in case any submodule has been updated t
 Most dependencies are intentionally left unpinned in the requirements.txt file. If you want to update them to the latest version, you can run ```uv pip install -r requirements.txt -U``` (with the environment activated).
 
 ## Dataset preparation
-A dataset consists of one or more directories containing image or video files, and corresponding captions. You can mix images and videos in the same directory, but it's probably a good idea to separate them in case you need to specify certain settings on a per-directory basis. Caption files should be .txt files with the same base name as the corresponding media file, e.g. image1.png should have caption file image1.txt in the same directory. If a media file doesn't have a matching caption file, a warning is printed, but training will proceed with an empty caption.
+A dataset consists of one or more directories containing image or video files, and corresponding captions. You can mix images and videos in the same directory, but it's probably a good idea to separate them in case you need to specify certain settings on a per-directory basis. Caption files should be .txt files with the same base name as the corresponding media file, e.g. image1.png should have caption file image1.txt in the same directory. Subdirectories are included, and uncompressed .tar files are read like directories. By default a media file without a caption file is skipped (set `skip_empty_caption = false` in the dataset config to train it with an empty caption). Captions can also come from a .jsonl or .parquet metadata file instead; see [the dataset config example](./examples/dataset.toml).
 
-For images, any image format that can be loaded by Pillow should work. For videos, any format that can be loaded by ImageIO should work. Note that this means **WebP videos are not supported**, because ImageIO can't load multi-frame WebPs.
+Images: .jpg, .jpeg, .png, .webp, .bmp, .tif, .tiff (and .avif if your Pillow supports it). Videos: .mp4, .mov, .mkv, .webm, .avi, .m4v, .gif, decoded with PyAV. **Animated WebPs are not supported** (they are skipped).
 
 ## Supported models
 See the [supported models doc](./docs/supported_models.md) for more information on how to configure each model, the options it supports, and the format of the saved LoRAs.
@@ -109,9 +109,14 @@ See the [supported models doc](./docs/supported_models.md) for more information 
 
 Once you've familiarized yourself with the config file format, go ahead and make a copy and edit to your liking. At minimum, change all the paths to conform to your setup, including the paths in the dataset config file.
 
-Launch training like this:
+Cache the dataset first (see [Pre-caching](#pre-caching)):
 ```
-NCCL_P2P_DISABLE="1" NCCL_IB_DISABLE="1" deepspeed --num_gpus=1 train.py --deepspeed --config examples/hunyuan_video.toml
+python cache_dataset.py --config examples/main_example.toml
+```
+
+Then launch training like this:
+```
+NCCL_P2P_DISABLE="1" NCCL_IB_DISABLE="1" deepspeed --num_gpus=1 train.py --deepspeed --config examples/main_example.toml
 ```
 RTX 4000 series needs those 2 environment variables set. Other GPUs may not need them. You can try without them, Deepspeed will complain if it's wrong.
 
@@ -144,11 +149,23 @@ The [wan_14b_min_vram.toml](./examples/wan_14b_min_vram.toml) example file has a
 This code uses hybrid data- and pipeline-parallelism. Set the ```--num_gpus``` flag appropriately for your setup. Set ```pipeline_stages``` in the config file to control the degree of pipeline parallelism. Then the data parallelism degree will automatically be set to use all GPUs (number of GPUs must be divisible by pipeline_stages). For example, with 4 GPUs and pipeline_stages=2, you will run two instances of the model, each divided across two GPUs.
 
 ## Pre-caching
-Latents and text embeddings are cached to disk before training happens. This way, the VAE and text encoders don't need to be kept loaded during training. The Huggingface Datasets library is used for all the caching. Cache files are reused between training runs if they exist. All cache files are written into a directory named "cache" inside each dataset directory.
+Latents and text embeddings are cached to disk before training, with a separate command that takes the training config:
+```
+python cache_dataset.py --config examples/main_example.toml
+```
+This way, the VAE and text encoders don't need to be kept loaded during training. Caching runs on every visible GPU (`--num_gpus N` to change that). `train.py` doesn't cache: it stops with an error naming this command if the cache is missing or doesn't match the current config. The caching flags `train.py` used to have (`--cache_only`, `--regenerate_cache`, `--trust_cache`) now only stop with an error pointing at `cache_dataset.py`.
 
-This caching also means that training LoRAs for text encoders is not currently supported.
+- Caching can be interrupted with Ctrl+C at any time; run the same command again to continue where it stopped.
+- The list of files in each dataset directory is kept between runs. After adding, removing or editing images, videos or captions, pass `--rescan`; only new or changed files are cached again.
+- Changing settings (resolutions, buckets, caption prefix, ...) only caches what is affected.
+- `--regenerate_cache` deletes this model's caches for the configured directories and builds them from scratch.
+- Caches only grow, so that, e.g., configs with different resolutions over the same data can share one cache. `--gc` deletes what the current config doesn't use (asks first).
 
-Three flags are relevant for caching. ```--cache_only``` does the caching flow, then exits without training anything. ```--regenerate_cache``` forces cache regeneration. ```--trust_cache``` will blindly load the cached metadata files, without checking if any data files have changed via the fingerprint. This can speed up loading for very large datasets (100,000+ images), but you must make sure nothing in the dataset has changed.
+The cache is written into a directory named "cache" inside each dataset directory, or under `cache_root` if the dataset config sets it. Caches written by earlier versions of diffusion-pipe can't be reused: caching stops with an error if it finds one for the model, and `--regenerate_cache` deletes it.
+
+Because text embeddings are cached, the text encoders are not trained, except for SDXL (see the [supported models doc](./docs/supported_models.md)).
+
+See [docs/dataset_v2.md](./docs/dataset_v2.md) for more on the dataset code.
 
 ## Extra
 You can check out my [qlora-pipe](https://github.com/tdrussell/qlora-pipe) project, which is basically the same thing as this but for LLMs.

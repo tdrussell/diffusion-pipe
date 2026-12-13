@@ -71,7 +71,7 @@ resolutions = [512]                      # (dir)
 min_ar = 0.5                             # (dir) width/height
 max_ar = 2.0                             # (dir)
 num_ar_buckets = 9                       # (dir) geometric spacing between min_ar and max_ar
-# ar_buckets = [1.0, 1.5, [832, 1216]]   # (dir) alternative explicit list: ratios or [w, h] pairs
+# ar_buckets = [1.0, 1.5]               # (dir) alternative explicit list: ratios or [w, h] pairs (not mixed: the toml library rejects mixed arrays)
 
 # Video frame buckets. 1 is always added. Videos go to the largest bucket <= their frame count (after framerate
 # conversion), and never to bucket 1. Videos that are too short for any bucket > 1 are skipped.
@@ -719,13 +719,12 @@ Tests run in CPU-only CI in under about 2 minutes. Mark video tests with `@pytes
 
 ---
 
-## 15. Trainer integration (later phase, for reference)
+## 15. Trainer integration (done; see `DATASET_V2_MIGRATION.md`)
 
 - Each model implements `get_dataset_spec()` and ports `prepare_inputs` to the new batch format (uint8 pixel convention, `[C, F, H, W]` everywhere, model-defined latent/TE keys, `mask` float or None, `caption`, `extra`).
 - `train.py`: drop `DatasetManager` and caching. Build `TrainingDataset` and `DataLoaderWrapper`; save and restore `state_dict()` in checkpoints; pass `barrier_fn` (deepspeed comm barrier) and the DP rank/world.
 - Models that need the empty-caption embedding (legacy `model.uncond_dict`) get it from `TrainingDataset.get_uncond_record(te_index, is_video)`.
-- `--dump_dataset` debug: decode latents from a few batches (a trainer feature; easy with the new loader).
-- Remove the old commented-out TODO in `utils/dataset.py` about sharing latents between Wan and Cosmos-Predict2. Namespaces are per model, by decision.
+- `--dump_dataset` debug: decode latents from a few batches (a trainer feature; easy with the new loader). Not done: the legacy flag was removed.
 
 ---
 
