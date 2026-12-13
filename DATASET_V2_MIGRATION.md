@@ -17,34 +17,35 @@ Written 2026-12-11, at commit `91c24dd` on `dev`. Check `git log` for what has h
 
 ## Current state
 
-**dataset_v2** is complete as a standalone package with its own tests (`tests/dataset_v2/`, CPU only, about 30 s).
-`cache_dataset.py` is the caching CLI: it builds the model, calls `model.get_dataset_spec()`, and runs
-`dataset_v2.caching.run_caching`. **No model implements `get_dataset_spec()` yet**, so nothing uses v2.
+**Phases 1 and 2 are done (2026-12-13).** Every model in `models/registry.py` implements `get_dataset_spec()`, so
+`train.py` uses dataset_v2 for all of them: the dataset is cached beforehand with `cache_dataset.py`, and
+`utils/dataloader.py` feeds `prepare_inputs`. Partial ports, by the user: LTX-2 trains video only (no audio, no image
+conditioning), MiniMax H3 text-to-video with audio and text-to-image (no frame or reference conditioning). Per-model
+notes are in the phase 2 sections below.
 
-**Legacy path** (everything the switch replaces):
+**Next: manual training runs with real weights by the user, then phase 3.** The tests use tiny random models only.
+
+**Legacy path** (still in the code; reached only through the test-only `legacy_dataset = true` config key; phase 3
+removes it):
 
 | Piece | Where |
 |---|---|
 | Dataset loading, bucketing, caching orchestration (`Dataset`, `DirectoryDataset`, `DatasetManager`) | `utils/dataset.py` |
-| Training dataloader (`PipelineDataLoader`), micro-batch split (`split_batch`), PP target broadcast | `utils/dataset.py:1273-1450` |
+| Training dataloader (`PipelineDataLoader`), PP target broadcast | `utils/dataset.py:1292-1447` |
 | On-disk cache (sqlite + shards) | `utils/cache.py` (only used by `utils/dataset.py`) |
-| Media preprocessing (`PreprocessMediaFile`) | `models/base.py:56` |
-| Model hooks: `get_call_vae_fn`, `get_call_text_encoder_fn`, `get_preprocess_media_file_fn`, `model_specific_dataset_config_validation`, `framerate`, `pixels_round_to_multiple`, `model.uncond_dict` | `models/base.py` and each model |
+| Media preprocessing (`PreprocessMediaFile`) | `models/base.py:77`, plus model subclasses |
+| Model hooks: `get_call_vae_fn`, `get_call_text_encoder_fn`, `get_preprocess_media_file_fn`, `model_specific_dataset_config_validation`, `model.uncond_dict` | `models/base.py` and each model (the spec's encoders call some of them) |
 | Trainer wiring: `DatasetManager`, `dataset_util.Dataset`, `post_init`, `PipelineDataLoader`, `UNCOND_FRACTION`, `NUM_PROC`, `--regenerate_cache`, `--trust_cache`, `--cache_only`, `--dump_dataset` | `train.py` |
-| HF `datasets` + `multiprocess` usage, `mp.current_process().authkey` hack, `utils/reduction.py` patch | `utils/dataset.py`, `train.py:22,35`, `utils/patches.py:463` |
+| HF `datasets` + `multiprocess` usage, `mp.current_process().authkey` hack, `utils/reduction.py` patch | `utils/dataset.py`, `train.py:21,40`, `utils/patches.py:414` |
 
-**Tests that exist and matter here** (all for Cosmos-Predict2 / Anima, the first model to port):
-- `tests/models/test_cosmos_predict2.py`: a training step on hand-built cached inputs; a training step on a batch
-  built with the legacy caching functions (`get_call_vae_fn` / `get_call_text_encoder_fn`) on random weights;
-  a check of every possible pipeline stage boundary on one GPU. Helpers in `tests/models/training_step.py`.
-- `tests/train/test_train_cosmos_predict2.py`: launches `deepspeed train.py` twice (train to step 3, resume to
-  step 5) and checks logged losses/eval, saved models, checkpoints and the resume position. 1-GPU variants, plus
-  2-GPU data- and pipeline-parallel variants (`slow`). Helpers in `tests/train/harness.py`.
-- Models are built without weight files via `init_random_*` methods and the test-only `[model.random_init]`
-  config key (see AGENTS.md).
-
-The end-to-end test was written against the legacy path on purpose: it records how training behaves today, and
-the same assertions must pass on v2.
+**Tests:**
+- `tests/models/test_<model>.py` for every model (20 files): training steps, checkpointing modes, pipeline stage
+  boundaries, the spec contract, spec pickling, the in-process dataset path, saving, and the temporary differential
+  tests against the legacy encoding (delete in phase 3). Tiny random models built with `init_random_*`.
+- `tests/train/test_train_cosmos_predict2.py`: `deepspeed train.py` end to end (Cosmos-Predict2 / Anima only), each
+  single-GPU test on both dataset implementations (`dataset_impl` `v2` / `legacy`); 2-GPU data- and
+  pipeline-parallel variants (`slow`). Phase 3 drops the legacy variants.
+- `tests/dataset_v2/`: the package and `utils/dataloader.py`, CPU only.
 
 ## Decisions
 
