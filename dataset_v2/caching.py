@@ -23,7 +23,7 @@ from . import records
 from .buckets import target_rules
 from .config import BatchConfig, DatasetConfig, DirectoryConfig
 from .keys import hilo_to_key, keys_to_hilo
-from .legacy import check_no_legacy_cache, delete_legacy_cache
+from .legacy import check_no_legacy_cache, delete_legacy_cache, legacy_cache_models
 from .media import SkipItem, SourceMedia, describe_error, preprocess_item
 from .plan import (FragmentBuilder, concat_fragments, empty_te_key, item_captions, latent_key, latent_store_dir,
                    load_manifest, model_dir, plan_dir, plan_fingerprint, te_key, te_store_dir, write_fragment)
@@ -830,6 +830,28 @@ def _rank_entry(rank, world, port, datasets, spec, opts, device_type, error_dir=
         _fail_fast(rank, e, error_dir)
 
 
+def _spec_model_name(payload: bytes) -> str:
+    spec = pickle.loads(payload)
+    return (spec if isinstance(spec, DatasetSpec) else spec()).model_name
+
+
+def _check_legacy_before_spawn(datasets, spec, payload):
+    """The legacy-cache check (also done by rank 0 in setup) in the calling process, so that a run that would fail
+    on it fails before starting a process per GPU. Listing the cache folders is cheap; only if one holds some model's
+    legacy cache is the model's name needed, and with a spec factory that means building the model: in a short-lived
+    process, so this one never initializes CUDA (see run_caching)."""
+    paths = sorted({d.path for d in collect_directories(datasets)})
+    if not any(legacy_cache_models(p) for p in paths):
+        return
+    if isinstance(spec, DatasetSpec):
+        name = spec.model_name
+    else:
+        import multiprocessing
+        with multiprocessing.get_context('spawn').Pool(1) as pool:
+            name = pool.apply(_spec_model_name, (payload,))
+    check_no_legacy_cache(paths, name)
+
+
 def _failure_message(e, error_dir, device_type):
     # The first error a rank wrote (not necessarily from the first process to exit), else the process mp.spawn saw
     # exit (killed by a signal, or failed before it could write).
@@ -877,6 +899,8 @@ def run_caching(datasets: list, spec, opts: CacheOptions | None = None, num_proc
     from torch.multiprocessing.spawn import ProcessException
     # The spec goes as bytes, so each process unpickles it (importing the model) only after selecting its GPU.
     payload = pickle.dumps(spec)
+    if not opts.regenerate_cache:
+        _check_legacy_before_spawn(datasets, spec, payload)
     error_dir = tempfile.mkdtemp(prefix='dataset_v2_errors_')
     try:
         mp.spawn(_rank_entry, args=(num_procs, port, datasets, payload, opts, device_type, error_dir),

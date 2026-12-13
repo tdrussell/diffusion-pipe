@@ -36,6 +36,15 @@ def find_legacy_cache(path: str, model_name: str) -> list[str]:
             if name in LEGACY_ENTRIES or name.startswith(LEGACY_PREFIXES)]
 
 
+def legacy_cache_models(path: str) -> list[str]:
+    """Names of the models with a legacy cache under `<path>/cache/` (cheap: no model needed)."""
+    root = os.path.join(path, 'cache')
+    if not os.path.isdir(root):
+        return []
+    return [name for name in sorted(os.listdir(root))
+            if os.path.isdir(os.path.join(root, name)) and find_legacy_cache(path, name)]
+
+
 def check_no_legacy_cache(paths, model_name: str) -> None:
     """Raise LegacyCacheError if any directory in `paths` has a legacy cache for `model_name`."""
     found = {p: find_legacy_cache(p, model_name) for p in sorted(set(paths))}

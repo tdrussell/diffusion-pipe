@@ -11,7 +11,8 @@ import make_testdata
 from dataset_v2.caching import CachingError
 from dataset_v2.config import BatchConfig
 from dataset_v2.media import preprocess_item
-from dataset_v2.plan import DatasetNotCachedError, load_plan, latent_store_dir, te_store_dir
+from dataset_v2.legacy import LegacyCacheError
+from dataset_v2.plan import DatasetNotCachedError, load_plan, latent_store_dir, model_dir, te_store_dir
 from dataset_v2.scan import SourceReader, load_manifest
 from dataset_v2.storage import LocalStorage
 from dataset_v2.store import KeyIndex, StoreLock, StoreLockedError
@@ -121,12 +122,34 @@ def test_failed_run_keeps_committed_work(testdata, tmp_path):
 
 
 def test_rank0_step_failure_reports_rank_0(testdata, tmp_path):
-    # A setup step that fails on rank 0 (here: a legacy cache) is reported with rank 0's own error.
+    # A setup step that fails on rank 0 (here: the store lock, held as by another caching run) is reported with
+    # rank 0's own error, not the other rank's "rank 0 failed".
     spec = make_spec(str(tmp_path / 'calls'))
     ds = ds_config(testdata, AR, [{'path': 'images'}])
-    _make_legacy_cache(testdata / 'images' / 'cache', spec.model_name)
-    with pytest.raises(CachingError, match='(?s)rank 0: LegacyCacheError: .*regenerate_cache'):
-        cache(ds, spec, nprocs=2)
+    md = model_dir(ds.directories[0], spec)
+    with StoreLock(os.path.join(md, '.lock'), md):
+        with pytest.raises(CachingError, match='rank 0: StoreLockedError: another cache_dataset.py is running'):
+            cache(ds, spec, nprocs=2)
+
+
+def test_legacy_cache_fails_before_spawning(testdata, tmp_path):
+    # This model's legacy cache: the calling process fails before starting a process per GPU. With a spec factory,
+    # one short-lived process builds the spec to get the model's name; the caller never does.
+    log = str(tmp_path / 'calls')
+    ds = ds_config(testdata, AR, [{'path': 'images'}])
+    _make_legacy_cache(testdata / 'images' / 'cache', 'fake')
+    with pytest.raises(LegacyCacheError, match='regenerate_cache'):
+        cache(ds, SpecFactory(log), nprocs=2)
+    pids = open(log + '.pids').read().split()
+    assert len(pids) == 1 and str(os.getpid()) not in pids
+
+
+def test_other_models_legacy_cache_doesnt_block(testdata, tmp_path):
+    log = str(tmp_path / 'calls')
+    ds = ds_config(testdata, AR, [{'path': 'images'}])
+    _make_legacy_cache(testdata / 'images' / 'cache', 'other_model')
+    cache(ds, SpecFactory(log), nprocs=2)
+    load_plan(ds.directories[0], make_spec(log))
 
 
 def test_spec_factory_called_in_each_rank(testdata, tmp_path):

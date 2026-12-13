@@ -11,6 +11,7 @@ import sys
 import torch
 
 from dataset_v2.caching import CacheOptions, CachingError, run_caching, run_gc
+from dataset_v2.legacy import LegacyCacheError
 from dataset_v2.config import BatchConfig, load_dataset_config, load_training_config, with_eval_overrides
 from models.registry import check_model_type, get_model_class
 from utils import common
@@ -89,7 +90,7 @@ def main(argv=None, spec_factory=spec_from_training_config):
 if __name__ == '__main__':
     try:
         sys.exit(main())
-    except CachingError as e:
+    except (CachingError, LegacyCacheError) as e:
         print(f'\n{e}', file=sys.stderr)
         sys.exit(1)
     except KeyboardInterrupt:
