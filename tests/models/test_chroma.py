@@ -58,8 +58,8 @@ class TestChroma(ImageModelTests):
         return [model.vae, model.text_encoder_2]
 
     # Chroma attends to one padding token after the caption, as its training code and Diffusers do (kept on purpose,
-    # decided 2026-12-12, DATASET_V2_MIGRATION.md). So padding is invisible down to caption + one padding token, not
-    # down to the caption alone (where ComfyUI inference without padding differs).
+    # decided 2026-12-12, docs/working_docs/DATASET_V2_MIGRATION.md). So padding is invisible down to caption + one
+    # padding token, not down to the caption alone (where ComfyUI inference without padding differs).
 
     def _item_0_prediction(self, model, padded, length):
         """Item 0's prediction with the text of `padded` (cached at 512 tokens) cut to `length` tokens, mask kept."""

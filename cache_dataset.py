@@ -2,7 +2,7 @@
 
     python cache_dataset.py --config training_config.toml [--regenerate_cache] [--rescan] [--num_gpus N] [--gc [--yes]]
 
-See design_docs/dataset_v2_design_doc.md.
+See docs/design_docs/dataset_v2_design_doc.md.
 """
 import argparse
 import functools

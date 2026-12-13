@@ -1,7 +1,7 @@
 # Dataset v2 (caching and loading)
 
 The dataset code `train.py` uses: datasets are cached beforehand with `cache_dataset.py`. Commented example:
-`examples/dataset.toml`. Design: `design_docs/dataset_v2_design_doc.md`.
+`examples/dataset.toml`. Design: `docs/design_docs/dataset_v2_design_doc.md`.
 
 ## Workflow
 

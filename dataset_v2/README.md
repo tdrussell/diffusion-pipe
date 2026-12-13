@@ -1,6 +1,6 @@
 # dataset_v2: code overview
 
-A map of this package for engineers who are about to read or change the code. For the full specification and the reasons behind each decision, see `design_docs/dataset_v2_design_doc.md`; section numbers below (§N) point into it. For the user-facing config and CLI, see `docs/dataset_v2.md`.
+A map of this package for engineers who are about to read or change the code. For the full specification and the reasons behind each decision, see `docs/design_docs/dataset_v2_design_doc.md`; section numbers below (§N) point into it. For the user-facing config and CLI, see `docs/dataset_v2.md`.
 
 **Status:** standalone. Nothing in `train.py`, `utils/` or `models/` uses this package yet, and no model implements `get_dataset_spec()` yet. It is exercised by the CPU test suite in `tests/dataset_v2/`, which uses fake model specs.
 

@@ -186,11 +186,11 @@ class CommonPipeline:
     def free_vae_and_te(self):
         pass
 
-    # The dataset spec (dataset_v2, design_docs/dataset_v2_design_doc.md §10). get_dataset_spec() builds a generic one
-    # on get_call_vae_fn / get_call_text_encoder_fn, for image and video models; models override what they need more
-    # of (references, audio, uncached text encoders). The spec's callables are methods of this object, which is pickled
-    # into the caching processes (one per GPU), so it must pickle without its weights: VAE and text encoders load
-    # lazily.
+    # The dataset spec (dataset_v2, docs/design_docs/dataset_v2_design_doc.md §10). get_dataset_spec() builds a
+    # generic one on get_call_vae_fn / get_call_text_encoder_fn, for image and video models; models override what they
+    # need more of (references, audio, uncached text encoders). The spec's callables are methods of this object, which
+    # is pickled into the caching processes (one per GPU), so it must pickle without its weights: VAE and text encoders
+    # load lazily.
 
     # Part of the cache fingerprints. Bump it in a model when a code change alters what gets cached (latents or text
     # embeddings), so existing caches are recomputed.
@@ -251,9 +251,9 @@ class CommonPipeline:
         return ()
 
     def dataset_cache_fingerprint(self, component, **options):
-        """Everything that determines a component's cached outputs (D4 in DATASET_V2_MIGRATION.md): the model,
-        cache_version, dtype, and the config values cache_fingerprint_options() lists. Not the diffusion model,
-        adapter or training settings."""
+        """Everything that determines a component's cached outputs (D4 in
+        docs/working_docs/DATASET_V2_MIGRATION.md): the model, cache_version, dtype, and the config values
+        cache_fingerprint_options() lists. Not the diffusion model, adapter or training settings."""
         fp = {
             'model': self.name,
             'component': component,

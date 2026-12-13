@@ -719,7 +719,7 @@ Tests run in CPU-only CI in under about 2 minutes. Mark video tests with `@pytes
 
 ---
 
-## 15. Trainer integration (done; see `DATASET_V2_MIGRATION.md`)
+## 15. Trainer integration (done; see `docs/working_docs/DATASET_V2_MIGRATION.md`)
 
 - Each model implements `get_dataset_spec()` and ports `prepare_inputs` to the new batch format (uint8 pixel convention, `[C, F, H, W]` everywhere, model-defined latent/TE keys, `mask` float or None, `caption`, `extra`).
 - `train.py`: drop `DatasetManager` and caching. Build `TrainingDataset` and `DataLoaderWrapper`; save and restore `state_dict()` in checkpoints; pass `barrier_fn` (deepspeed comm barrier) and the DP rank/world.

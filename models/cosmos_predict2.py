@@ -488,8 +488,8 @@ class CosmosPredict2Pipeline(BasePipeline):
         encoded_text = _compute_text_embeddings(self.text_encoder, batch_encoding.input_ids, batch_encoding.attention_mask)
         return {'prompt_embeds': encoded_text, 'attn_mask': batch_encoding.attention_mask, 't5_input_ids': t5_batch_encoding.input_ids, 't5_attn_mask': t5_batch_encoding.attention_mask}
 
-    # dataset_v2 (design_docs/dataset_v2_design_doc.md §10). The spec's callables are methods of this object, which
-    # is pickled into the caching processes; the VAE and text encoder load lazily, so it holds no weights then.
+    # dataset_v2 (docs/design_docs/dataset_v2_design_doc.md §10). The spec's callables are methods of this object,
+    # which is pickled into the caching processes; the VAE and text encoder load lazily, so it holds no weights then.
 
     def get_dataset_spec(self):
         if 't5_path' in self.model_config:

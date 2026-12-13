@@ -8,7 +8,7 @@ Written 2026-12-11, at commit `91c24dd` on `dev`. Check `git log` for what has h
 ## How to use this document
 
 1. Read `AGENTS.md` first (repo conventions, gotchas, how to run tests).
-2. Then the parts of `design_docs/dataset_v2_design_doc.md` this plan relies on: §3 (config and CLI), §8.1 (pixel
+2. Then the parts of `docs/design_docs/dataset_v2_design_doc.md` this plan relies on: §3 (config and CLI), §8.1 (pixel
    tensor convention), §10 (model interface, `DatasetSpec`), §12 (training-time dataset), §15 (trainer
    integration), §16 (legacy feature mapping), §17 (decisions already made). User docs: `docs/dataset_v2.md`.
 3. Work phase by phase. Each phase ends with the test suite green and the user reviewing before moving to the next phase.
