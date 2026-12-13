@@ -30,7 +30,6 @@ partition_method = 'parameters'
 save_dtype = 'bfloat16'
 caching_batch_size = 1
 steps_per_print = 1
-video_clip_mode = 'single_beginning'
 blocks_to_swap = 48  # 48 is max. At 512 res, might be able to lower this a bit to speed things up.
 compile = true
 

@@ -24,14 +24,28 @@ class TrainerDataLoader(DataLoaderWrapper):
         self.model = model
         self.model_engine = model_engine
         self.eval_quantile = None
+        self._uncond_cache = {}
         super().__init__(dataset, gradient_accumulation_steps, num_workers=num_workers, split_fn=self._split_and_prepare)
 
     def set_eval_quantile(self, quantile):
         self.eval_quantile = quantile
 
+    def _uncond_text(self, is_video):
+        """The empty caption's cached text encoder outputs (all cached encoders' keys), for models that set
+        `uses_uncond_text` (e.g. CFG-augmented training)."""
+        key = bool(is_video)
+        if key not in self._uncond_cache:
+            record = {}
+            for i, _ in self.dataset.spec.cached_text_encoders():
+                record.update(self.dataset.get_uncond_record(i, key))
+            self._uncond_cache[key] = record
+        return self._uncond_cache[key]
+
     def _split_and_prepare(self, batch, n):
         out = []
         for micro_batch in split_batch(batch, n):
+            if getattr(self.model, 'uses_uncond_text', False):
+                micro_batch['uncond_text'] = self._uncond_text(micro_batch['is_video'][0])
             features, label = self.model.prepare_inputs(micro_batch, timestep_quantile=self.eval_quantile)
             *targets, mask = label
             label = (*(broadcast_target(self.model_engine, t) for t in targets), mask)

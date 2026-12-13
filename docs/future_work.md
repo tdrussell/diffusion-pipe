@@ -78,3 +78,11 @@ high precision for every ComfyPipeline model under `diffusion_model_dtype`, so m
 ComfyPipeline since 2026-12-12) is affected too: its earlier code kept `time_in`, `vector_in`, `guidance_in`, `txt_in`
 and `img_in` in bfloat16 by substring of the full name.
 LTX-2 (on dataset_v2 since 2026-12-12) keeps its own full-name matching, so it is not affected.
+
+## MiniMax H3: videos without audio, and images, train without audio tokens
+
+ComfyUI's MiniMax H3 video model always has an audio stream: its forward needs one, and an empty latent for F frames
+gets round(F * 5 / 3) audio latent frames, also for a single frame. Training packs a video without an audio track, and
+every image, without audio tokens (as the legacy code did), a sequence the model never sees at inference. The
+alternative is silent audio (the encoded zero waveform), which teaches the model that such videos are silent. Which
+is better for videos that merely lack a track is open. Found 2026-12-12, not acted on.

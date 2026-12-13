@@ -436,7 +436,7 @@ what they cover.
 | `qwen_image` | Edit / reference images (ComfyPipeline, was BasePipeline) | done |
 | `flux2` | Edit / reference images | done |
 | `ltx2` | Audio/video | done (video only; no audio, no image conditioning, by the user) |
-| `minimax_h3`, `minimax_h3_image` | Audio/video | not started |
+| `minimax_h3`, `minimax_h3_image` | Audio/video | done (text-to-video with audio, text-to-image; no frame or reference conditioning, by the user) |
 | `sdxl` | SDXL | done |
 
 ### Ideogram 4 (2026-12-12)
@@ -866,6 +866,60 @@ earlier LoRAs load. What changed in training, by the user's choices (all ComfyUI
   2511 full fine-tuning on 2 stages x 2 data parallel (the saved model has the 2511 marker).
 - The legacy dataset path (`legacy_dataset = true`, test-only) still works for text-to-image, not for edit datasets.
 - Not tested: real weight files; the vision-language model's image tokens against Diffusers.
+
+### MiniMax H3 and MiniMax-H3-Image (2026-12-12)
+
+Done, text-to-video (with audio) and text-to-image only (by the user: no first/last-frame or reference conditioning).
+`test_minimax_h3.py`: the shared ComfyUI model tests for three variants (the video model, its curve-form adaLN as in
+the pruned checkpoints, and MiniMax-H3-Image with stacked PDD heads), plus video with and without audio, batches
+mixing caption lengths and audio, CFG-augmented training under each checkpointing mode, the dataset path with videos
+with and without an audio track, and a saved full model loading into ComfyUI's. What came up:
+- **Batching rewritten.** ComfyUI's model runs one sample (a packed [text | audio | video] sequence). The legacy code
+  padded every caption to the batch's longest inside the text segment, which moved the audio and video RoPE positions
+  (they start after the text) and let the token refiner attend to the padding (no mask there). Now each sample is
+  packed as ComfyUI packs it alone, at its own positions, padded at the end, the padding masked as keys (the refiner
+  too); the adaLN modulation is per sample. No more monkeypatching of ComfyUI's classes: the layers run ComfyUI's
+  modules through batched functions in `models/minimax_h3.py`. A batch mixing videos with and without audio crashed
+  before (it asserted equal segments); now each sample has its own. Tests compare each sample's prediction in a mixed
+  batch with its prediction alone; removing the key mask or the refiner's mask makes them fail.
+- **Frame counts: 5 + a multiple of 17 (new `DatasetSpec.frames_remainder`).** Checked on the VAE with random
+  weights: it encodes 17-frame clips into 5 latent frames each, drops the last 3 latent frames of the video, and is
+  causal within a clip, so 17k frames gave 5k - 3 latent frames from only the first 17k - 12 frames (the "17-frame"
+  bucket trained on 5 frames), while the audio was cut to all 17k frames: 0.5 s more audio than video, every video.
+  17k + 5 frames give 5k + 2 latent frames from every frame, the lengths ComfyUI generates. dataset_v2 aligns frame
+  buckets to `frames_remainder + k * round_frames` (default remainder 1, as before; counts below the remainder become
+  1). `examples/minimax_h3_dataset.toml`: buckets `[1, 22, 56, 90, 124]`, the same latent sizes as the old
+  `[1, 34, 68, 102, 136]`. The legacy preprocessing rounds the same way.
+- **Audio length as ComfyUI generates it.** A clip of F frames gets round(F * 5 / 3) audio latent frames (40 per
+  second): the audio is padded or cut to the nearest whole latent frame (800 samples) before encoding. ComfyUI's VAE
+  wrapper crops to whole frames, which gave 36 latent frames for 22 video frames where ComfyUI generates 37.
+- **Bug fixed: CFG-augmented training (`cfg > 1`) crashed** (the unconditional branch unpacked the first layer's 7
+  outputs into 6 names, and its final layer call missed two arguments). The empty caption's embeddings now come from
+  the dataset_v2 cache: `utils/dataloader.py` adds the empty caption's record (`TrainingDataset.get_uncond_record`) to
+  each micro-batch as `uncond_text` for models that set `uses_uncond_text`. The legacy path still reads
+  `model.uncond_dict`.
+- **PDD heads on the video model.** A PDD video checkpoint (`pdd_steps > 1`) would have crashed (no grid passed); the
+  heads now follow the video's sigma grid as in ComfyUI. For a training sigma, head 0 plus the offset head of the grid
+  interval containing it (the legacy rule, from ostris' trainer). ComfyUI's sampler uses the nearest grid point, but
+  samples only on grid points, where the two agree.
+- **Float32 layers in float32.** The patch projections, time embedder, output heads (and the curve-form adaLN) are
+  float32 in the checkpoint and ComfyUI computes them in float32; the legacy layers ran them under bfloat16 autocast.
+  Pixels go to the VAE as float32 (it works in float16 or float32) instead of rounded to bfloat16 first.
+- Text: ComfyUI's text encoder returns no attention mask. It pads at the end and its language model is causal, so the
+  pipeline marks each caption's tokens itself, without patching ComfyUI's text encoder class (the legacy code did).
+- Unchanged: a video without an audio track, and every image, trains without audio tokens, although ComfyUI's video
+  model always generates audio (its forward needs an audio stream); see `docs/future_work.md`.
+- `tests/models/training_step.py` now checks that layer outputs are on the GPU (NCCL sends only those): the first
+  4-stage run crashed on an empty CPU tensor standing for "no mask". The check found the same bug in Qwen-Image 2.1
+  (fixed in the previous commit; a 2-stage run crashed before).
+- Throwaway check, tiny random models: our layers vs ComfyUI's `MiniMaxH3Model.forward` / `MiniMaxH3ImageModel` per
+  sample (text through `preprocess_text_embeds`), on batches mixing caption lengths and audio: 0.4-0.5% relative error
+  (bfloat16) for video, audio and images; 0.7-1% for the curve form.
+- **`deepspeed train.py`** on tiny random models, images and videos with and without audio (throwaway harness, after
+  `cache_dataset.py`): LoRA on 1 GPU and on 4 pipeline stages (same loss), full fine-tuning on 2 stages x 2 data
+  parallel, CFG-augmented LoRA with unsloth checkpointing, MiniMax-H3-Image on 2 stages, and the legacy dataset path.
+  ComfyUI's LoRA loader takes every saved key.
+- Not tested: real weight files.
 
 ### LTX-2 (2026-12-12)
 

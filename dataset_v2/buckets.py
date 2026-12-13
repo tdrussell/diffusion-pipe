@@ -13,20 +13,26 @@ def round_to_multiple(x: float, m: int) -> int:
     return max(m, int(round(x / m)) * m)
 
 
-def align_frames(f: int, round_frames: int) -> int:
-    return ((f - 1) // round_frames) * round_frames + 1
+def align_frames(f: int, round_frames: int, frames_remainder: int = 1) -> int:
+    """Round a frame count down to frames_remainder + a multiple of round_frames; counts below frames_remainder
+    become 1 (an image)."""
+    if f < frames_remainder:
+        return 1
+    return ((f - frames_remainder) // round_frames) * round_frames + frames_remainder
 
 
 _warned_alignment = set()
 
 
-def frame_bucket_list(frame_buckets, round_frames: int) -> tuple:
-    out = sorted(set(align_frames(f, round_frames) for f in set(frame_buckets) | {1}))
+def frame_bucket_list(frame_buckets, round_frames: int, frames_remainder: int = 1) -> tuple:
+    out = sorted(set(align_frames(f, round_frames, frames_remainder) for f in set(frame_buckets) | {1}))
     if set(out) != set(frame_buckets) | {1}:
-        key = (tuple(frame_buckets), round_frames)
+        key = (tuple(frame_buckets), round_frames, frames_remainder)
         if key not in _warned_alignment:
             _warned_alignment.add(key)
-            warnings.warn(f'frame_buckets {list(frame_buckets)} were aligned to {out} (round_frames={round_frames})')
+            rule = f'round_frames={round_frames}' if frames_remainder == 1 else \
+                f'{frames_remainder} + a multiple of {round_frames} frames'
+            warnings.warn(f'frame_buckets {list(frame_buckets)} were aligned to {out} ({rule})')
     return tuple(out)
 
 
@@ -42,6 +48,7 @@ class Rounding:
     round_w: int
     round_h: int
     round_frames: int = 1
+    frames_remainder: int = 1   # video frame counts are frames_remainder + a multiple of round_frames
 
 
 @dataclass(frozen=True)
@@ -113,11 +120,11 @@ def target_rules(d: DirectoryConfig, rounding: Rounding) -> list[TargetRule]:
     """One rule per resolution index (sized mode: a single rule)."""
     if d.mode == 'sized':
         sbs = tuple(sorted(set(
-            (round_to_multiple(w, rounding.round_w), round_to_multiple(h, rounding.round_h), align_frames(f, rounding.round_frames))
+            (round_to_multiple(w, rounding.round_w), round_to_multiple(h, rounding.round_h), align_frames(f, rounding.round_frames, rounding.frames_remainder))
             for w, h, f in d.size_buckets
         ), key=lambda t: (t[2], t[0], t[1])))
         return [TargetRule('sized', 0, (), (), sbs, d.video_clip_mode, rounding)]
-    fbs = frame_bucket_list(d.frame_buckets, rounding.round_frames)
+    fbs = frame_bucket_list(d.frame_buckets, rounding.round_frames, rounding.frames_remainder)
     return [TargetRule(d.mode, w * h, d.ars, fbs, (), d.video_clip_mode, rounding) for w, h in d.resolutions]
 
 

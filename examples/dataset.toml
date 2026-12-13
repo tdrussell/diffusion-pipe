@@ -39,6 +39,8 @@ num_ar_buckets = 7
 # be a frame bucket of 1 for images. Videos will be assigned to the longest frame bucket possible, such that the video
 # is still greater than or equal to the frame bucket length.
 # But videos are never assigned to the image frame bucket (1); if the video is very short it would just be dropped.
+# Frame buckets are rounded down to lengths the model's VAE takes (most video models: 1 + a multiple of 4; LTX-2:
+# 1 + a multiple of 8; MiniMax H3: 5 + a multiple of 17); a warning shows the result.
 frame_buckets = [1, 33]
 # If you have >24GB VRAM, or multiple GPUs and use pipeline parallelism, or lower the spatial resolution, you could maybe train with longer frame buckets
 # frame_buckets = [1, 33, 65, 97]

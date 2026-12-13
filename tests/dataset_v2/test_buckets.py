@@ -28,6 +28,18 @@ def test_frame_alignment():
         assert frame_bucket_list([34, 68], 4) == (1, 33, 65)
 
 
+def test_frame_alignment_with_remainder(tmp_path):
+    # MiniMax H3: 5 + a multiple of 17 frames. Counts below the remainder become 1 (the image bucket).
+    assert [align_frames(f, 17, 5) for f in (1, 4, 5, 21, 22, 38, 39)] == [1, 1, 5, 5, 22, 22, 39]
+    with pytest.warns(UserWarning, match=r'aligned to \[1, 22, 56\] \(5 \+ a multiple of 17 frames\)'):
+        assert frame_bucket_list([1, 34, 68], 17, 5) == (1, 22, 56)
+    d = dcfg(tmp_path, resolutions=[64], frame_buckets=[1, 22, 39])
+    (rule,) = target_rules(d, Rounding(32, 32, 17, 5))
+    assert rule.fbs == (1, 22, 39)
+    assert rule.assign(64, 64, 30, True).frames == 22
+    assert rule.assign(64, 64, 21, True) == 'too_short'
+
+
 def test_frame_bucket_choice():
     fbs = (1, 17, 33)
     assert choose_frame_bucket(1, False, fbs) == 1

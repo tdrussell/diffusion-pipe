@@ -55,6 +55,7 @@ class DatasetSpec:
     round_w: int
     round_h: int
     round_frames: int = 1
+    frames_remainder: int = 1          # video frame counts are frames_remainder + a multiple of round_frames
     supports_video: bool = False
     framerate: float | None = None
     audio_sample_rate: int | None = None
@@ -68,7 +69,7 @@ class DatasetSpec:
     @property
     def rounding(self):
         from .buckets import Rounding
-        return Rounding(self.round_w, self.round_h, self.round_frames)
+        return Rounding(self.round_w, self.round_h, self.round_frames, self.frames_remainder)
 
     def cached_text_encoders(self):
         return [(i, te) for i, te in enumerate(self.text_encoders) if te.cached]
@@ -106,8 +107,8 @@ _SAFE_NAME = re.compile(r'[A-Za-z0-9_-][A-Za-z0-9._-]*')
 def validate_spec(spec: DatasetSpec):
     if not isinstance(spec.model_name, str) or not _SAFE_NAME.fullmatch(spec.model_name):
         raise SpecError(f'invalid model_name {spec.model_name!r} (allowed: letters, digits, _ - ., not starting with .)')
-    if spec.round_w < 1 or spec.round_h < 1 or spec.round_frames < 1:
-        raise SpecError('round_w, round_h and round_frames must be >= 1')
+    if spec.round_w < 1 or spec.round_h < 1 or spec.round_frames < 1 or spec.frames_remainder < 1:
+        raise SpecError('round_w, round_h, round_frames and frames_remainder must be >= 1')
     if spec.encode_latents is not None and (spec.load_vae is None or spec.unload_vae is None):
         raise SpecError('a spec with encode_latents must also provide load_vae and unload_vae')
     if spec.supports_video and not spec.framerate:

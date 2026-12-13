@@ -280,7 +280,9 @@ class ImageModelTests:
         outputs = []
         for batch in (padded, unpadded):
             torch.manual_seed(1)
-            outputs.append(run_forward(model, batch)[0][0].float())
+            output = run_forward(model, batch)[0]
+            prediction = output[0] if isinstance(output, tuple) else output   # a tuple starts with the prediction
+            outputs.append(prediction[0].float())
         torch.testing.assert_close(outputs[0], outputs[1], atol=self.padding_atol, rtol=2e-2)
 
     @torch.no_grad()
@@ -331,7 +333,7 @@ class ImageModelTests:
         masked = []
         for _ in range(2):
             micro_batch = next(loader)
-            (latents, *_), (_, mask) = micro_batch
+            (latents, *_), (*_, mask) = micro_batch   # the mask is the label's last element
             # The first model input; some models pack latents into patches, so only the batch size is known.
             assert latents.shape[0] == 1 and torch.isfinite(latents).all()
             # The step is collated before it is split into micro-batches, so the image without a mask gets all ones.

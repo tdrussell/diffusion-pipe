@@ -1,12 +1,14 @@
 resolutions = [768]  # default resolution
 
-enable_ar_bucket = true
 min_ar = 0.5
 max_ar = 2.0
 num_ar_buckets = 9
 
-# Minimax H3: VAE encodes chunks of 17. 1 frame is special case and becomes 1 latent frame.
-frame_buckets = [1, 34, 68, 102, 136]
+# Minimax H3: the VAE encodes 17-frame chunks into 5 latent frames and drops the last 3 latent frames of the video, so
+# videos of 5 + a multiple of 17 frames (22, 39, 56, ...) use every frame. Other frame buckets are rounded down to that
+# (a warning shows the result). 1 frame (images) becomes 1 latent frame.
+frame_buckets = [1, 22, 56, 90, 124]
+video_clip_mode = 'single_beginning'
 
 # Whatever you want. Effectively duplicates examples so that fewer get dropped when assigning to buckets.
 num_repeats = 8
@@ -17,5 +19,3 @@ resolutions = [512]  # video is very VRAM/compute intensive, so it's convenient 
 
 [[directory]]
 path = '/path/to/images'
-
-

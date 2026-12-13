@@ -1,276 +1,208 @@
+"""MiniMax H3 (audio + video) and MiniMax-H3-Image, on ComfyUI's model code. Text-to-video (with audio) and
+text-to-image training only: no first/last-frame or reference conditioning.
+
+ComfyUI's model runs one sample at a time: a packed [S, hidden] sequence [text | audio | video] (no audio for the
+image model). The layers here run the model's own modules batched, [B, S, hidden], each sample packed as ComfyUI packs
+it alone: its own caption tokens (no padding), its audio if it has any, then the video, at the positions ComfyUI gives
+them. Samples are padded at the end to the batch's longest sequence, and the padding is masked as attention keys.
+"""
+from dataclasses import replace
+from functools import partial
 import os
-import types
+
 from utils.submodules import add_submodule_path
 add_submodule_path('ComfyUI')
 
 import torch
 from torch import nn
 import torch.nn.functional as F
-import comfy_kitchen as ck
+import comfy_kitchen
 
-from models.base import ComfyPipeline, make_contiguous, PreprocessMediaFile, ModelWrapper
+from models.base import ComfyPipeline, make_contiguous, PreprocessMediaFile, ModelWrapper, randomize_parameters, _load_comfy_vae
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, one_at_a_time, round_down_to_multiple
 from utils.offloading import ModelOffloader
 import comfy.latent_formats
 import comfy.model_management
-import comfy.ldm.minimax.model
-from comfy.ldm.modules.attention import ComfyAttention, AttentionTensorContainer, optimized_attention
-from comfy.ldm.minimax.model import (
-    PackedLayout, time_shift_sigma, VISUAL_COND_TIMESTEP, AUDIO_COND_TIMESTEP, patchify_video, pack_audio,
-    rope_rotation_table, unpatchify_video, unpack_audio, MLP, AdalnProj,
-)
+import comfy.sd
+import comfy.supported_models
+import comfy.utils
+from comfy.ldm.modules.attention import AttentionTensorContainer, optimized_attention
+from comfy.ldm.minimax.model import PackedLayout, time_shift_sigma, pdd_grid, patchify_video, rope_rotation_table
 import comfy.text_encoders.minimax
+import comfy.text_encoders.qwen3vl
 
 FRAMERATE = 24  # fixed for this model
+AUDIO_SAMPLE_RATE = 32000
+# The VAE encodes 17-frame clips into 5 latent frames each and drops the last 3 latent frames of the video. Its encoder
+# is causal, so a video of 17k + 5 frames gives 5k + 2 latent frames that use every frame; one frame gives one latent.
+CLIP_FRAMES = 17
+FRAMES_REMAINDER = 5
+AUDIO_CHANNELS = 32   # audio latent channels; audio latents are [32, 2 (stereo), T]
 
-
-class MiniMaxH3ClipModel(comfy.sd1_clip.SDClipModel):
-    def __init__(self, device="cpu", layer="last", layer_idx=None, dtype=None, model_options={}):
-        super().__init__(device=device, layer="last", layer_idx=None, textmodel_json_config={},
-                         dtype=dtype, special_tokens={"pad": 151643}, layer_norm_hidden_state=False,
-                         model_class=comfy.text_encoders.minimax.MiniMaxQwen3VL, enable_attention_masks=True,
-                         return_attention_masks=True, model_options=model_options)
-
-    def encode_token_weights(self, token_weight_pairs):
-        out = super().encode_token_weights(token_weight_pairs)
-        tags = getattr(self.transformer, "last_token_tags", None)
-        if tags is not None:
-            extra = out[2] if len(out) > 2 and isinstance(out[2], dict) else {}
-            extra["minimax_token_tags"] = tags
-            out = (out[0], out[1], extra)
-        return out
-
-# enable attention masks
-comfy.text_encoders.minimax.MiniMaxH3ClipModel = MiniMaxH3ClipModel
-
-
-def _mod_scale_shift(h, shift, scale, segments):
-    dtype = h.dtype
-    pieces = []
-    # segments: [(start, stop, mod_row)] covering h contiguously.
-    for a, b, row in segments:
-        piece = h[:, a:b] * (1.0 + scale[:, row, None].to(dtype)) + shift[:, row, None].to(dtype)
-        pieces.append(piece)
-    return torch.cat(pieces, dim=1)
-
-def _mod_gate(x, gate, other, segments):
-    dtype = x.dtype
-    pieces = []
-    # other is the fresh attn/mlp output: accumulate the gated residual into the stream in place, one fused kernel per segment
-    for a, b, row in segments:
-        piece = x[:, a:b] + other[:, a:b] * gate[:, row, None].to(dtype)
-        pieces.append(piece)
-    return torch.cat(pieces, dim=1)
-
-# patch these to remove in-place operations which break backward pass
-comfy.ldm.minimax.model._mod_scale_shift = _mod_scale_shift
-comfy.ldm.minimax.model._mod_gate = _mod_gate
-
-
-class Attention(nn.Module):
-    def __init__(self, hidden, heads, head_dim, eps, gate_compress=False, dtype=None, device=None, operations=None):
-        super().__init__()
-        self.comfy_attention = ComfyAttention()
-        self.heads = heads
-        self.head_dim = head_dim
-        inner = heads * head_dim
-        self.qkv_proj = operations.Linear(hidden, inner * 3, bias=False, dtype=dtype, device=device)
-        self.q_norm = operations.RMSNorm(head_dim, eps=eps, dtype=dtype, device=device)
-        self.k_norm = operations.RMSNorm(head_dim, eps=eps, dtype=dtype, device=device)
-        self.out_proj = operations.Linear(inner, hidden, bias=False, dtype=dtype, device=device)
-        self.to_gate_compress = None
-        if gate_compress:
-            # VSA gate, unused by the dense forward; consumed by sparse attention patches
-            self.to_gate_compress = operations.Linear(hidden, inner, bias=False, dtype=dtype, device=device)
-
-    def forward(self, x, rope_freqs=None, attention_mask=None, transformer_options={}):
-        b, s = x.shape[:2]
-        q, k, v = self.qkv_proj(x).split(self.heads * self.head_dim, dim=-1)
-        v = v.view(b, s, self.heads, self.head_dim)
-        if rope_freqs is not None:
-            # fused per-head RMSNorm + partial split-half rope, in  on the qkv buffer
-            q = q.view(b, s, self.heads, self.head_dim)
-            k = k.view(b, s, self.heads, self.head_dim)
-            qw = comfy.model_management.cast_to(self.q_norm.weight, device=x.device)
-            kw = comfy.model_management.cast_to(self.k_norm.weight, device=x.device)
-            rot = rope_freqs.shape[-3] * 2
-            # this is seemingly the only way to force eager
-            q, k = ck.backends.eager.rope.rms_rope_split_half(q, k, rope_freqs, qw, kw, epsilon=self.q_norm.eps, rot_dim=rot)
-        else:
-            q = self.q_norm(q.view(b, s, self.heads, self.head_dim))
-            k = self.k_norm(k.view(b, s, self.heads, self.head_dim))
-        q = q.to(v.dtype)
-        k = k.to(v.dtype)
-
-        q = AttentionTensorContainer(q.transpose(1, 2))
-        k = AttentionTensorContainer(k.transpose(1, 2))
-        v = AttentionTensorContainer(v.transpose(1, 2))
-        out = optimized_attention(q, k, v, self.heads, mask=attention_mask, skip_reshape=True, transformer_options=transformer_options)
-        return self.out_proj(out)
-
-# Patch to force eager rms_rope_split_half so backward works. Even using offical methods to set 'eager' in comfy kitchen doesn't work.
-comfy.ldm.minimax.model.Attention = Attention
-
-
-class AdalnProj(nn.Module):
-    def __init__(self, t_dim, hidden, expand, modalities, apply_silu=True,
-                 dtype=None, device=None, operations=None):
-        super().__init__()
-        self.expand = expand
-        self.modalities = modalities
-        self.hidden = hidden
-        self.apply_silu = apply_silu
-        self.linear = operations.Linear(t_dim, expand * hidden * modalities, bias=True, dtype=dtype, device=device)
-
-    def forward(self, t_emb):
-        # [B, M, t_dim] -> expand tensors of [B, M*modalities, hidden]
-        x = self.linear(nn.functional.silu(t_emb) if self.apply_silu else t_emb)
-        x = x.view(x.shape[0], x.shape[1] * self.modalities, self.expand * self.hidden)
-        return x.chunk(self.expand, dim=-1)
-
-# batch dimension
-comfy.ldm.minimax.model.AdalnProj = AdalnProj
-
-
-class DiTBlock(nn.Module):
-    def __init__(self, hidden, heads, head_dim, ffn, t_dim, eps, qk_eps,
-                 apply_silu=True, adaln_dtype=None, gate_compress=False, dtype=None, device=None, operations=None):
-        super().__init__()
-        self.norm1 = operations.RMSNorm(hidden, eps=eps, dtype=dtype, device=device)
-        self.norm2 = operations.RMSNorm(hidden, eps=eps, dtype=dtype, device=device)
-        self.attn = Attention(hidden, heads, head_dim, qk_eps, gate_compress=gate_compress,
-                              dtype=dtype, device=device, operations=operations)
-        self.mlp = MLP(hidden, ffn, dtype=dtype, device=device, operations=operations)
-        self.adaln_proj = AdalnProj(t_dim, hidden, 6, 3, apply_silu=apply_silu,
-                                    dtype=adaln_dtype if adaln_dtype is not None else dtype,
-                                    device=device, operations=operations)
-
-    def forward(self, x, t_emb, mod_segments, rope_freqs, transformer_options={}, attention=None, attention_mask=None):
-        attention = self.attn if attention is None else attention
-        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaln_proj(t_emb)
-        h = _mod_scale_shift(self.norm1(x), shift_msa, scale_msa, mod_segments)
-        x = _mod_gate(x, gate_msa, attention(h, rope_freqs=rope_freqs, transformer_options=transformer_options, attention_mask=attention_mask), mod_segments)
-        h = _mod_scale_shift(self.norm2(x), shift_mlp, scale_mlp, mod_segments)
-        return _mod_gate(x, gate_mlp, self.mlp(h), mod_segments)
-
-# add attention_mask
-comfy.ldm.minimax.model.DiTBlock = DiTBlock
-
-
-def _mod_row(vecs, row, dtype):
-    # row is a mod-row index, or a per-token LongTensor of mod-row indices
-    return vecs[:, row, None].to(dtype)
-
-
-def pdd_grid_span(grid, sigma_v: float, sigma_v_next=None):
-    """Head interval [start, stop) for PDD heads distilled on an explicit
-    decreasing sigma grid (n + 1 points, MiniMax-H3-Image). A sampling step
-    spans the grid points nearest sigma -> sigma_next (ComfyUI's rule); a
-    single training sigma uses the one interval containing it."""
-    n = len(grid) - 1
-    if sigma_v_next is None:
-        start = 0
-        for k in range(n):
-            # tolerance: a float32 sigma sitting on a grid point owns that head
-            if grid[k] >= sigma_v - 1e-5:
-                start = k
-        return start, start + 1
-    start, stop = (
-        min(range(n + 1), key=lambda k: abs(grid[k] - float(s)))
-        for s in (sigma_v, sigma_v_next)
-    )
-    start = min(start, n - 1)
-    return start, max(stop, start + 1)
-
-
-def build_pdd_grid_weights(sigma_v, grid, sigma_v_next=None) -> torch.Tensor:
-    """(B, n) head weights on an explicit sigma grid: head 0 (the full head)
-    at 1, the offset heads a step spans at their normalized dt share."""
-    n = len(grid) - 1
-    rows = []
-    for i in range(len(sigma_v)):
-        nxt = None if sigma_v_next is None else float(sigma_v_next[i])
-        start, stop = pdd_grid_span(grid, float(sigma_v[i]), nxt)
-        dt = [grid[k] - grid[k + 1] for k in range(start, stop)]
-        w = torch.zeros(n, dtype=torch.float64)
-        w[0] = 1.0
-        first = max(start, 1)
-        w[first:stop] = torch.tensor(dt[first - start :], dtype=torch.float64) / sum(dt)
-        rows.append(w)
-    return torch.stack(rows).float()
-
-
-# ref: https://github.com/ostris/ai-toolkit/blob/main/extensions_built_in/diffusion_models/minimax_h3/src/transformer.py
-def _blend_pdd_heads(out: torch.Tensor, weights: torch.Tensor, n: int):
-    """(B, N, n * d) stacked head outputs, (B, n) weights -> (B, N, d)."""
-    b, rows, _ = out.shape
-    return torch.einsum(
-        "brkd,bk->brd", out.view(b, rows, n, -1), weights.to(out.device, out.dtype)
-    )
-
-
-class FinalLayer(nn.Module):
-    def __init__(self, hidden, t_dim, video_dim, audio_dim, eps, apply_silu=True, adaln_dtype=None, pdd_steps=1,
-                 dtype=None, device=None, operations=None):
-        super().__init__()
-        self.video_dim = video_dim
-        self.norm = operations.RMSNorm(hidden, eps=eps, dtype=dtype, device=device)
-        self.adaln_proj = AdalnProj(t_dim, hidden, 2, 1, apply_silu=apply_silu,
-                                    dtype=adaln_dtype if adaln_dtype is not None else dtype,
-                                    device=device, operations=operations)
-        # output heads are the checkpoint's fp32 island; norm/adaln are stored at model dtype.
-        # a PDD checkpoint ships pdd_steps stacked heads per stream (a PDD LoRA grows plain heads to the same layout)
-        self.video_out = operations.Linear(hidden, video_dim * pdd_steps, bias=True, dtype=torch.float32, device=device)
-        self.audio_out = None
-        if audio_dim is not None:
-            self.audio_out = operations.Linear(hidden, audio_dim * pdd_steps, bias=True, dtype=torch.float32, device=device)
-
-    @property
-    def pdd_steps(self):
-        return self.video_out.weight.shape[0] // self.video_dim
-
-    def _modulate(self, x, shift, scale, seg):
-        # seg: (start, stop, row) of a target stream, where row is a mod-row index or a per-token blend (see _mod_row)
-        a, b, row = seg
-        return (self.norm(x[:, a:b]) * (1.0 + _mod_row(scale, row, scale.dtype)) + _mod_row(shift, row, shift.dtype)).to(torch.float32)
-
-    def forward(self, x, t_emb, video_seg, audio_seg, sigma, grids):
-        # grids: one decreasing sigma grid (pdd_steps + 1 points) per output stream, video first; a
-        # model without an audio stream passes one grid
-        shift, scale = self.adaln_proj(t_emb)
-        n = self.pdd_steps
-        out = []
-        for head, seg, grid in zip((self.video_out, self.audio_out), (video_seg, audio_seg), grids):
-            h = self._modulate(x, shift, scale, seg)
-            h = head(h)
-            if n > 1:
-                pdd_weights = build_pdd_grid_weights(sigma, grid)
-                h = _blend_pdd_heads(h, pdd_weights, n)
-            out.append(h)
-        return out
-
-# batch-enabled
-comfy.ldm.minimax.model.FinalLayer = FinalLayer
-
-
-def unpack_audio(rows, ch=2):
-    b, s, C = rows.shape
-    t = s // ch
-    return rows.reshape(b, ch, t, C).permute(0, 3, 1, 2)
-
-# batch-enabled
-comfy.ldm.minimax.model.unpack_audio = unpack_audio
+# adaLN rows of the packed sequence (ComfyUI: timestep index * 3 + modality tag, tags video 0, text 1, audio 2), with
+# timestep 0 the video's (text follows it) and timestep 1 the audio's.
+ROW_VIDEO, ROW_TEXT, ROW_AUDIO = 0, 1, 5
 
 
 class PreprocessMediaFileMinimax(PreprocessMediaFile):
+    """Legacy dataset preprocessing."""
     def __init__(self, config):
-        super().__init__(config, support_video=True, support_audio=True, framerate=FRAMERATE, audio_sample_rate=32000, round_height=32, round_width=32)
+        super().__init__(config, support_video=True, support_audio=True, framerate=FRAMERATE, audio_sample_rate=AUDIO_SAMPLE_RATE, round_height=32, round_width=32)
 
-    # No offsets. VAE simply encodes each chunk of 17 frames into 5 latent frames, and then
-    # slices off the last 3 latent frames from the full latent. 1 frame is special case:
-    # 1 video frame -> 1 latent frame.
     def align_frames(self, frames):
-        return max(round_down_to_multiple(frames, 17), 1)
+        if frames < FRAMES_REMAINDER:
+            return 1
+        return round_down_to_multiple(frames - FRAMES_REMAINDER, CLIP_FRAMES) + FRAMES_REMAINDER
+
+
+class MinimaxVAEs:
+    """The video VAE and the optional audio VAE, loaded together."""
+    def __init__(self, video, audio=None):
+        self.video = video
+        self.audio = audio
+
+
+def _load_vaes(vae_path, audio_vae_path):
+    audio = None
+    if audio_vae_path:
+        audio = comfy.sd.VAE(sd=comfy.utils.load_torch_file(audio_vae_path))
+        audio.throw_exception_if_invalid()
+    return MinimaxVAEs(_load_comfy_vae(vae_path), audio)
+
+
+def select_text(embeds, masks):
+    """Each caption's tokens (by its mask), padded at the end to the longest: (padded [B, L, D], lengths int64 [B])."""
+    items = [e[m.to(e.device).bool()] for e, m in zip(embeds, masks)]
+    lengths = torch.tensor([len(x) for x in items], dtype=torch.int64)
+    max_len = int(lengths.max())
+    padded = torch.stack([F.pad(x, (0, 0, 0, max_len - len(x))) for x in items])
+    return padded, lengths
+
+
+def pdd_head_weights(sigmas, grid, n):
+    """(B, n) weights of a PDD checkpoint's n stacked output heads for single training sigmas: head 0 (the full head),
+    plus the offset head of the grid interval containing sigma (as ostris' MiniMax H3 training code; a sampling step
+    in ComfyUI takes the heads of the intervals it spans)."""
+    weights = torch.zeros(len(sigmas), n)
+    weights[:, 0] = 1
+    for i, sigma in enumerate(sigmas):
+        k = 0
+        for j in range(n):
+            # tolerance: a float32 sigma on a grid point belongs to the interval starting there
+            if grid[j] >= sigma - 1e-5:
+                k = j
+        if k >= 1:
+            weights[i, k] = 1
+    return weights
+
+
+def _fp32_linear(linear, x):
+    """The layers the checkpoint keeps in float32 (patch projections, time embedder, output heads, the curve-form adaLN),
+    computed in float32 as ComfyUI computes them, not in autocast's bfloat16."""
+    weight = linear.weight.to(torch.float32)
+    bias = None if linear.bias is None else linear.bias.to(torch.float32)
+    with torch.autocast('cuda', enabled=False):
+        return F.linear(x.to(torch.float32), weight, bias)
+
+
+def _adaln(proj, t_emb):
+    """An AdalnProj per sample: t_emb [B, M, t_dim] -> expand tensors of [B, M * modalities, hidden], rows as
+    ComfyUI's (timestep index * modalities + tag)."""
+    x = F.silu(t_emb) if proj.apply_silu else t_emb
+    if proj.linear.weight.dtype == torch.float32:   # curve form: ComfyUI computes it in float32
+        x = _fp32_linear(proj.linear, x)
+    else:
+        x = proj.linear(x)
+    x = x.view(x.shape[0], x.shape[1] * proj.modalities, proj.expand * proj.hidden)
+    return x.chunk(proj.expand, dim=-1)
+
+
+def _segments(bounds, seq_len):
+    """One sample's adaLN segments (start, stop, row): text, audio, video, then the padding (any row: unused)."""
+    text_end, audio_end, video_end = bounds
+    segments = [(0, text_end, ROW_TEXT), (text_end, audio_end, ROW_AUDIO), (audio_end, video_end, ROW_VIDEO),
+                (video_end, seq_len, ROW_VIDEO)]
+    return [s for s in segments if s[1] > s[0]]
+
+
+def _per_segment(x, bounds, fn):
+    """fn(x piece, sample index or slice, row) on each segment of each sample, concatenated back to x's shape."""
+    seq_len = x.shape[1]
+    if all(b == bounds[0] for b in bounds):
+        return torch.cat([fn(x[:, a:b], slice(None), row) for a, b, row in _segments(bounds[0], seq_len)], dim=1)
+    return torch.stack([
+        torch.cat([fn(x[i, a:b], i, row) for a, b, row in _segments(bounds[i], seq_len)])
+        for i in range(len(bounds))
+    ])
+
+
+def _vec(vecs, i, row, dtype):
+    # [B, rows, hidden] -> the row's vector for sample i (an index) or every sample (a slice), broadcastable to a piece
+    v = vecs[i, row].to(dtype)
+    return v[:, None] if isinstance(i, slice) else v
+
+
+def _modulate(x, shift, scale, bounds):
+    return _per_segment(x, bounds, lambda p, i, row: p * (1 + _vec(scale, i, row, p.dtype)) + _vec(shift, i, row, p.dtype))
+
+
+def _gate(x, gate, other, bounds):
+    # x + other * gate (ComfyUI adds in place, which autograd can't)
+    gated = _per_segment(other, bounds, lambda p, i, row: p * _vec(gate, i, row, p.dtype))
+    return x + gated
+
+
+def attention(attn, x, rope, mask):
+    """ComfyUI's MiniMax H3 Attention, batched [B, S, hidden], with an optional key mask [B, 1, 1, S] (bool)."""
+    b, s = x.shape[:2]
+    q, k, v = attn.qkv_proj(x).split(attn.heads * attn.head_dim, dim=-1)
+    q = q.view(b, s, attn.heads, attn.head_dim)
+    k = k.view(b, s, attn.heads, attn.head_dim)
+    v = v.view(b, s, attn.heads, attn.head_dim)
+    if rope is not None:
+        # Per-head RMSNorm and partial split-half RoPE. models/base.py points this at comfy-kitchen's PyTorch version,
+        # which has a backward.
+        qw = comfy.model_management.cast_to(attn.q_norm.weight, device=x.device)
+        kw = comfy.model_management.cast_to(attn.k_norm.weight, device=x.device)
+        q, k = comfy_kitchen.rms_rope_split_half(q, k, rope, qw, kw, epsilon=attn.q_norm.eps, rot_dim=rope.shape[-3] * 2)
+    else:
+        q = attn.q_norm(q)
+        k = attn.k_norm(k)
+    q = AttentionTensorContainer(q.to(v.dtype).transpose(1, 2))
+    k = AttentionTensorContainer(k.to(v.dtype).transpose(1, 2))
+    v = AttentionTensorContainer(v.transpose(1, 2))
+    out = optimized_attention(q, k, v, attn.heads, mask=mask, skip_reshape=True)
+    return attn.out_proj(out)
+
+
+def block_forward(block, x, t_emb, bounds, rope, mask):
+    """ComfyUI's DiTBlock, batched; bounds: per sample (text end, audio end, video end)."""
+    shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = _adaln(block.adaln_proj, t_emb)
+    h = _modulate(block.norm1(x), shift_msa, scale_msa, bounds)
+    x = _gate(x, gate_msa, attention(block.attn, h, rope, mask), bounds)
+    h = _modulate(block.norm2(x), shift_mlp, scale_mlp, bounds)
+    return _gate(x, gate_mlp, block.mlp(h), bounds)
+
+
+def token_refiner_forward(refiner, x, mask):
+    """ComfyUI's TokenRefiner, batched, with a key mask for the captions' padding."""
+    for block in refiner.blocks:
+        x = x + attention(block.attn, block.norm1(x), None, mask)
+        x = x + block.mlp(block.norm2(x))
+    return refiner.final_norm(x)
+
+
+def _key_mask(lengths, seq_len, device):
+    """[B, 1, 1, seq_len] bool, True for each sample's first `lengths` positions; None if no sample has padding."""
+    if all(n == seq_len for n in lengths):
+        return None
+    positions = torch.arange(seq_len, device=device)
+    return (positions[None] < torch.tensor(lengths, device=device)[:, None])[:, None, None, :]
+
+
+def _empty_if_none(x, device):
+    # On the GPU: pipeline parallelism sends it to the next stage.
+    return torch.empty(0, dtype=torch.bool, device=device) if x is None else x
 
 
 class MinimaxH3Pipeline(ComfyPipeline):
@@ -278,61 +210,41 @@ class MinimaxH3Pipeline(ComfyPipeline):
     checkpointable_layers = ['TransformerLayer']
     adapter_target_modules = ['DiTBlock', 'RefinerBlock']
     keep_in_high_precision = ['time_embedder', 'audio_patch_proj', 'condition_proj', 'final_layer', 'rope.inv_freq', 'token_refiner', 'video_patch_proj', 'adaln_t_table']
-    spatial_compression = 16
-    channels = 24
-    is_video_vae = True
+    framerate = FRAMERATE
+    round_frames = CLIP_FRAMES
+    pixels_round_to_multiple = 32   # 16x VAE, 2x2 patches
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.is_video_vae = True
+    def __init__(self, config):
+        # Not ComfyPipeline.__init__: the VAE is the video and (optional) audio VAE together.
+        super(ComfyPipeline, self).__init__()
+        self.config = config
+        self.model_config = self.config['model']
+        self.dtype = self.model_config['dtype']
         self.latent_format = comfy.latent_formats.MiniMaxH3Video()
         self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
-        self.framerate = FRAMERATE
+        self.vae = ModelWrapper(partial(_load_vaes, self.model_config['vae'], self.model_config.get('audio_vae')))
+        self.text_encoders = []
+        for te_config in self.model_config['text_encoders']:
+            paths = te_config.get('paths', te_config.get('path'))
+            if isinstance(paths, str):
+                paths = [paths]
+            self.text_encoders.append(ModelWrapper(partial(_load_comfy_text_encoder, paths)))
 
         self.cfg = self.model_config.get('cfg', 1.0)
         if self.cfg > 1:
-            # Because uncond branch is no_grad() but tensors passed between pipeline parallel layers must require grad.
-            assert self.config['pipeline_stages'] == 1, 'CFG training requires pipeline_stages=1'
+            # The unconditional branch runs without grad, but tensors passed between pipeline stages must get one.
+            assert self.config.get('pipeline_stages', 1) == 1, 'CFG training requires pipeline_stages=1'
+        # CFG-augmented training needs the empty caption's text embeddings (utils/dataloader.py adds them).
+        self.uses_uncond_text = self.cfg > 1
 
-        # combined video and (optional) audio VAE in one object
-        def load_fn():
-            sd = comfy.utils.load_torch_file(self.model_config['vae'])
-            vae = comfy.sd.VAE(sd=sd)
-            vae.throw_exception_if_invalid()
-
-            def vae_encode_crop_pixels(self, pixels):
-                if not self.crop_input:
-                    return pixels
-
-                downscale_ratio = self.spacial_compression_encode()
-
-                dims = pixels.shape[-3:-1]
-                for d in range(len(dims)):
-                    x = (dims[d] // downscale_ratio) * downscale_ratio
-                    x_offset = (dims[d] % downscale_ratio) // 2
-                    if x != dims[d]:
-                        pixels = pixels.narrow(d + 1, x_offset, x)
-                return pixels
-
-            # patch this to handle 5D video tensor (original code expects 4D even for video)
-            vae.vae_encode_crop_pixels = types.MethodType(vae_encode_crop_pixels, vae)
-            vae_list = [vae]
-
-            # audio VAE
-            if audio_vae_path := self.model_config.get('audio_vae'):
-                sd = comfy.utils.load_torch_file(audio_vae_path)
-                vae = comfy.sd.VAE(sd=sd)
-                vae.throw_exception_if_invalid()
-                vae_list.append(vae)
-
-            return vae_list
-
-        self.vae = ModelWrapper(load_fn)
+    @property
+    def audio_sample_rate(self):
+        return AUDIO_SAMPLE_RATE if self.model_config.get('audio_vae') else None
 
     def load_diffusion_model(self):
         # Model is so big, it's easy to OOM while loading with multiple GPUs.
         with one_at_a_time():
-            rank = int(os.environ['LOCAL_RANK'])
+            rank = int(os.environ.get('LOCAL_RANK', 0))
             print(f'Loading model on rank {rank}')
             super().load_diffusion_model()
 
@@ -349,128 +261,92 @@ class MinimaxH3Pipeline(ComfyPipeline):
                     target_modules.add(full_submodule_name)
         return list(target_modules)
 
+    # ------------------------------------------------------------ dataset
+
+    def get_dataset_spec(self):
+        spec = self.default_dataset_spec()
+        latent_options = {'round': self.pixels_round_to_multiple, 'framerate': self.framerate,
+                          'round_frames': self.round_frames, 'frames_remainder': FRAMES_REMAINDER,
+                          'audio_sample_rate': self.audio_sample_rate}
+        return replace(spec, latent_fingerprint=self.dataset_cache_fingerprint('vae', **latent_options),
+                       frames_remainder=FRAMES_REMAINDER, audio_sample_rate=self.audio_sample_rate)
+
+    def cache_fingerprint_options(self, component):
+        if component == 'vae':
+            return {'weights': self.model_config['vae'], 'audio_weights': self.model_config.get('audio_vae')}
+        return super().cache_fingerprint_options(component)
+
+    def _spec_encode_latents(self, batch):
+        # uint8 [B, 3, F, H, W] -> float [0, 1], as ComfyUI's VAE takes them.
+        return self.get_call_vae_fn(self.get_vae())(batch.pixels.float() / 255, batch.audio)
+
     def get_preprocess_media_file_fn(self):
         return PreprocessMediaFileMinimax(self.config)
 
-    def vae_encode(self, img: torch.Tensor, audio: list):
-        vaes = self.vae._model
-        video_vae = vaes[0]
-        audio_vae = vaes[1] if len(vaes) == 2 else None
-        # move channel dim to end
-        # works for both images (b c h w) and video (b c f h w)
-        img = img.movedim(1, -1)
-        latents = video_vae.encode(img)
-        if self.latent_format is not None:
-            # some older models do this in prepare_inputs() so it can be None
-            latents = self.latent_format.process_in(latents)
-
-        if audio_vae is not None:
-            audio_latents = []
-            for a in audio:
-                if a is not None:
-                    assert a.shape[0] == 1
-                    a_latents = audio_vae.encode(a.movedim(1, -1))
-                else:
-                    a_latents = None
-                audio_latents.append(a_latents)
-        else:
-            audio_latents = [None]*len(audio)
-
-        return latents, audio_latents
-
     def get_call_vae_fn(self, vae):
-        def fn(images: torch.Tensor, audio: list):
-            if images.shape[2] > 1:
-                # check videos for missing audio and warn
-                missing_audio = sum(1 if a is None else 0 for a in audio)
-                if missing_audio > 0:
-                    print(f'WARNING: this batch had {missing_audio} videos without audio. The videos could have no audio track, or it could be a bug in the code.')
-            images = images.to('cuda', self.dtype)
-            latents, audio_latents = self.vae_encode(images, audio)
-            return {'latents': latents, 'audio_latents': audio_latents}
+        def fn(pixels, audio=None):
+            # pixels [B, 3, F, H, W] in [0, 1]. Not cast to bfloat16 first: the VAE works in float16 or float32.
+            if audio is None:
+                audio = [None] * len(pixels)
+            latents = vae.video.encode(pixels.to('cuda').movedim(1, -1))
+            out = {'latents': self.latent_format.process_in(latents)}
+            if vae.audio is not None:
+                audio_latents = []
+                for a in audio:
+                    if a is not None:
+                        a = a.reshape(-1, a.shape[-1])   # [C, S] (legacy: [1, C, S])
+                        # To the nearest whole number of latent frames (40 per second; 800 samples): F video frames get
+                        # round(F * 5 / 3) audio latent frames, as many as ComfyUI generates for F frames. (ComfyUI's
+                        # VAE wrapper would crop to whole frames, the audio VAE itself pads.)
+                        hop = vae.audio.downscale_ratio
+                        n = max(1, round(a.shape[-1] / hop)) * hop
+                        a = F.pad(a[:, :n], (0, max(0, n - a.shape[-1])))
+                        a = vae.audio.encode(a[None].movedim(1, -1))[0]   # [32, 2, T]
+                    audio_latents.append(a)
+                out['audio_latents'] = audio_latents
+            return out
         return fn
+
+    def get_call_text_encoder_fn(self, text_encoder):
+        encode = super().get_call_text_encoder_fn(text_encoder)
+
+        def fn(captions, is_video):
+            # ComfyUI's MiniMax text encoder returns no attention mask. It pads at the end and its language model is
+            # causal, so the captions' tokens are as when encoded alone; the mask marks them.
+            out = encode(captions, is_video)
+            lengths = [len(next(v for k, v in text_encoder.tokenize(c).items() if k != 'keep_vision')[0]) for c in captions]
+            mask = torch.zeros(out['text_embeds_0'].shape[:2], dtype=torch.int64, device=out['text_embeds_0'].device)
+            for i, n in enumerate(lengths):
+                mask[i, :n] = 1
+            out['attention_mask_0'] = mask
+            return out
+        return fn
+
+    # ------------------------------------------------------------ training
 
     def to_layers(self):
         diffusion_model = self.diffusion_model
         layers = [InitialLayer(diffusion_model)]
+        n = len(diffusion_model.blocks)
         for i, block in enumerate(diffusion_model.blocks):
-            layers.append(TransformerLayer(block, i, self.offloader))
+            layers.append(TransformerLayer(block, i, self.offloader, is_last=i == n - 1))
         layers.append(FinalLayer(diffusion_model, self.cfg))
         return layers
 
-    # def to_layers(self):
-    #     return [Wrapper(self.diffusion_model)]
-
-    def get_conds(self, inputs):
-        text_embeds = inputs['text_embeds_0']
-        attention_mask = inputs['attention_mask_0']
-        # text embeds are variable length
-        max_seq_len = max([e.size(0) for e in text_embeds])
-        text_embeds = torch.stack(
-            [torch.cat([u, u.new_zeros(max_seq_len - u.size(0), u.size(1))]) for u in text_embeds]
-        )
-        attention_mask = torch.stack(
-            [torch.cat([u, u.new_zeros(max_seq_len - u.size(0))]) for u in attention_mask]
-        )
-        assert text_embeds.shape[:2] == attention_mask.shape[:2]
-        attention_mask = attention_mask.to(torch.bool)
-        return text_embeds, attention_mask
-
-    def prepare_inputs(self, inputs, timestep_quantile=None):
-        latents = inputs['latents'].float()
-        mask = inputs['mask']
-
-        bs, c, f, h, w = latents.shape
-        device = latents.device
-
-        audio_latents_list = inputs['audio_latents'] if 'audio_latents' in inputs else [None]*bs
-
-        # prepare single global batched audio tensor, some may be None
-        # videos are bucketed, so non-None audio should all be same length
-        audio_shape = None
-        audio_latents = None
-        valid_audio = []
-        for i, a in enumerate(audio_latents_list):
-            if a is not None:
-                if audio_shape is None:
-                    audio_shape = a.shape
-                    audio_latents = torch.empty((bs, *audio_shape[1:]), dtype=a.dtype, device=device)
-                assert a.shape == audio_shape
-                audio_latents[i, ...] = a
-                valid_audio.append(True)
-            else:
-                valid_audio.append(False)
-        valid_audio = torch.tensor(valid_audio, device=device)
-
-        if audio_latents is None:
-            audio_latents = torch.empty((bs, 32, 2, 0), dtype=latents.dtype, device=device)
-
-        conds = self.get_conds(inputs)
-
-        if mask is not None:
-            mask = mask.unsqueeze(1)  # make mask (bs, 1, img_h, img_w)
-            mask = F.interpolate(mask, size=(h, w), mode='nearest-exact')  # resize to latent spatial dimension
-            mask = mask.unsqueeze(2)
-
+    def _sample_t(self, bs, f, h, w, device, timestep_quantile):
         timestep_sample_method = self.model_config.get('timestep_sample_method', 'logit_normal')
-
         if timestep_sample_method == 'logit_normal':
             dist = torch.distributions.normal.Normal(0, 1)
         elif timestep_sample_method == 'uniform':
             dist = torch.distributions.uniform.Uniform(0, 1)
         else:
             raise NotImplementedError()
-
         if timestep_quantile is not None:
             t = dist.icdf(torch.full((bs,), timestep_quantile, device=device))
         else:
             t = dist.sample((bs,)).to(device)
-
         if timestep_sample_method == 'logit_normal':
-            sigmoid_scale = self.model_config.get('sigmoid_scale', 1.0)
-            t = t * sigmoid_scale
-            t = torch.sigmoid(t)
-
+            t = torch.sigmoid(t * self.model_config.get('sigmoid_scale', 1.0))
         shift = self.model_config.get('shift', None)
         if f == 1:
             shift = self.model_config.get('image_shift', shift)
@@ -479,71 +355,83 @@ class MinimaxH3Pipeline(ComfyPipeline):
         elif self.model_config.get('flux_shift', False):
             mu = get_lin_function(y1=0.5, y2=1.15)((h // 2) * (w // 2))
             t = time_shift(mu, 1.0, t)
+        return t
 
+    def prepare_inputs(self, inputs, timestep_quantile=None):
+        latents = inputs['latents'].float()
+        mask = inputs['mask']
+        bs, c, f, h, w = latents.shape
+        device = latents.device
+
+        # Audio latents [32, 2, T] per item, None for images and videos without audio. Videos in a batch share a frame
+        # count, so their audio has the same length.
+        audio_list = inputs.get('audio_latents')
+        if audio_list is None:
+            audio_list = [None] * bs
+        audio_list = [None if a is None else a.reshape(AUDIO_CHANNELS, 2, -1).float() for a in audio_list]
+        present = [a for a in audio_list if a is not None]
+        audio_t = present[0].shape[-1] if present else 0
+        assert all(a.shape[-1] == audio_t for a in present), [a.shape for a in present]
+        audio_latents = torch.stack([a if a is not None else latents.new_zeros(AUDIO_CHANNELS, 2, audio_t) for a in audio_list])
+        audio_weight = torch.tensor([float(a is not None) for a in audio_list], device=device)
+
+        text_embeds, text_lengths = select_text(inputs['text_embeds_0'], inputs['attention_mask_0'])
+
+        if mask is not None:
+            mask = mask.unsqueeze(1)  # make mask (bs, 1, img_h, img_w)
+            mask = F.interpolate(mask, size=(h, w), mode='nearest-exact')  # resize to latent spatial dimension
+            mask = mask.unsqueeze(2)
+
+        t = self._sample_t(bs, f, h, w, device, timestep_quantile)
         noise = torch.randn_like(latents)
         t_expanded = t.view(-1, 1, 1, 1, 1)
         noisy_latents = (1 - t_expanded) * latents + t_expanded * noise
         target = noise - latents
 
-        # audio
+        # The audio runs on its own schedule, mapped from the video's in closed form (as ComfyUI's model does).
+        dm = self.diffusion_model
         audio_noise = torch.randn_like(audio_latents)
-        # fixed t -> audio_t mapping, matches the shift used in model code to derive the audio t from video t
-        audio_t = time_shift_sigma(t, self.diffusion_model.sigma_shift_video, self.diffusion_model.sigma_shift_audio)
-        audio_t_expanded = audio_t.view(-1, 1, 1, 1)
+        audio_t_expanded = time_shift_sigma(t, dm.sigma_shift_video, dm.sigma_shift_audio).view(-1, 1, 1, 1)
         noisy_audio_latents = (1 - audio_t_expanded) * audio_latents + audio_t_expanded * audio_noise
         audio_target = audio_noise - audio_latents
 
+        unconds = ()
         if self.cfg > 1:
-            tmp = {}
-            for k in ('text_embeds_0', 'attention_mask_0'):
-                v = self.uncond_dict[k]
-                if k == 'attention_mask_0':
-                    v = v.to(torch.bool)
-                tmp[k] = v.unsqueeze(0).repeat(bs, *([1]*v.ndim))
-            unconds = self.get_conds(tmp)
-        else:
-            unconds = tuple()
+            # dataset_v2: the empty caption's record (utils/dataloader.py); legacy dataset: model.uncond_dict.
+            uncond = inputs['uncond_text'] if 'uncond_text' in inputs else self.uncond_dict
+            embeds, lengths = select_text([uncond['text_embeds_0']], [uncond['attention_mask_0']])
+            unconds = (embeds.expand(bs, -1, -1), lengths.expand(bs))
 
-        return (noisy_latents, noisy_audio_latents, valid_audio, t, *conds, *unconds), (target, audio_target, mask)
+        features = (noisy_latents, noisy_audio_latents, audio_weight > 0, t, text_embeds, text_lengths, *unconds)
+        return features, (target, audio_target, audio_weight, mask)
 
     def get_loss_fn(self):
         @torch.autocast('cuda', enabled=False)
-        def single_loss(output, target, mask=None):
+        def single_loss(output, target):
             output = output.to(torch.float32)
             target = target.to(output.device, torch.float32)
             if 'huber_delta' in self.config:
-                loss = F.huber_loss(output, target, reduction='none', delta=self.config['huber_delta'])
+                return F.huber_loss(output, target, reduction='none', delta=self.config['huber_delta'])
             elif 'smooth_l1_beta' in self.config:
-                loss = F.smooth_l1_loss(output, target, reduction='none', beta=self.config['smooth_l1_beta'])
-            else:
-                loss = F.mse_loss(output, target, reduction='none')
-            # empty tensor means no masking
-            if mask is not None and mask.numel() > 0:
-                mask = mask.to(output.device, torch.float32)
-                loss *= mask
-            return loss
+                return F.smooth_l1_loss(output, target, reduction='none', beta=self.config['smooth_l1_beta'])
+            return F.mse_loss(output, target, reduction='none')
 
         def loss_fn(outputs, label):
             output, audio_output = outputs
-            target, audio_target, mask = label
-            video_loss = single_loss(output, target, mask=mask)
-            # audio_target may be padded to match another example's audio length from the same
-            # gradient-accumulation group (see MinimaxH3Pipeline.prepare_inputs); audio_output's
-            # length is authoritative since the model derives it from this example's own valid_audio flag.
-            audio_target = audio_target[..., :audio_output.shape[-1]]
-            audio_loss = single_loss(audio_output, audio_target)
-            # make each token count the same for loss, regardless of modality
-            # TODO: what is the best thing to do here? configurable audio loss scale?
-            video_tokens = video_loss.numel()
-            audio_tokens = audio_loss.numel()
-            total_tokens = video_tokens + audio_tokens
-            video_loss = video_loss.mean() * video_tokens / total_tokens
-            audio_loss = audio_loss.mean() * audio_tokens / total_tokens
-            loss = video_loss
-            if audio_tokens > 0:  # avoid NaN for no audio
-                loss = loss + audio_loss
-            return loss
+            target, audio_target, audio_weight, mask = label
+            video_loss = single_loss(output, target)
+            # empty tensor means no masking
+            if mask is not None and mask.numel() > 0:
+                video_loss = video_loss * mask.to(video_loss.device, torch.float32)
+            audio_weight = audio_weight.to(video_loss.device, torch.float32)
+            audio_loss = single_loss(audio_output, audio_target) * audio_weight.view(-1, 1, 1, 1)
+            # Each element counts the same, video or audio. Samples without audio count none.
+            video_elements = video_loss.numel()
+            audio_elements = audio_weight.sum() * audio_loss[0].numel()
+            return (video_loss.sum() + audio_loss.sum()) / (video_elements + audio_elements)
         return loss_fn
+
+    # ------------------------------------------------------------ block swap
 
     def enable_block_swap(self, blocks_to_swap):
         diffusion_model = self.diffusion_model
@@ -572,6 +460,67 @@ class MinimaxH3Pipeline(ComfyPipeline):
         self.offloader.set_forward_only(True)
         self.offloader.prepare_block_devices_before_forward()
 
+    # ------------------------------------------------------------ random models for tests
+
+    def init_random_diffusion_model(self, **overrides):
+        """overrides: comfy.ldm.minimax.model.MiniMaxH3Model arguments (the defaults are the real sizes), e.g.
+        hidden_size, num_layers, num_attention_heads, attention_head_dim, text_dim (the text encoder's hidden size),
+        rope_inv_freq_len (RoPE covers 6 * rope_inv_freq_len dims of each head), adaln_curve_grid (curve-form adaLN, as
+        the pruned checkpoints). image_model='minimax_h3_image' with pdd_sigmas and pdd_steps: MiniMax-H3-Image."""
+        unet_config = {'image_model': 'minimax_h3', **overrides}
+        if unet_config['image_model'] == 'minimax_h3_image':
+            model_config = comfy.supported_models.MiniMaxH3Image(unet_config)
+        else:
+            model_config = comfy.supported_models.MiniMaxH3(unet_config)
+        self._init_random_diffusion_model(model_config)
+        dm = self.diffusion_model
+        # Buffers ComfyUI leaves uninitialized until weights load.
+        with torch.no_grad():
+            n = dm.rope.inv_freq.shape[0]
+            dm.rope.inv_freq.copy_(1.0 / 10000 ** (torch.arange(n, dtype=torch.float32) / n))
+            if dm.use_adaln_curves:
+                dm.adaln_t_table.copy_(torch.randn_like(dm.adaln_t_table))
+
+    def init_random_vae(self):
+        """The video VAE's encoder (real size: ComfyUI fixes it; no decoder) and, with an audio_vae configured, the audio
+        VAE (real size)."""
+        import comfy.ldm.minimax.vae
+        import comfy.ldm.minimax.audio_vae
+        video = comfy.ldm.minimax.vae.MiniMaxH3VideoVAE(decoder=False)
+        randomize_parameters(video)
+        video = comfy.sd.VAE(sd=video.state_dict())
+        video.throw_exception_if_invalid()
+        from models.base import patch_comfy_vae
+        patch_comfy_vae(video)
+        audio = None
+        if self.model_config.get('audio_vae'):
+            audio_model = comfy.ldm.minimax.audio_vae.MiniMaxH3AudioVAE()
+            randomize_parameters(audio_model)
+            audio_model.latents_mean.zero_()   # buffers, uninitialized until weights load
+            audio_model.latents_std.fill_(1)
+            audio = comfy.sd.VAE(sd=audio_model.state_dict())
+            audio.throw_exception_if_invalid()
+        self.vae.set_model(MinimaxVAEs(video, audio))
+
+    def init_random_text_encoder(self, vision_config, **config_overrides):
+        """Qwen3-VL-32B as MiniMax H3 uses it; config_overrides change comfy.text_encoders.llama.Qwen3VL_32BConfig,
+        e.g. hidden_size, num_hidden_layers (head_dim 128 is fixed). vision_config: the vision tower's sizes, which
+        ComfyUI takes from a table (built, unused for text)."""
+        table = comfy.text_encoders.qwen3vl.QWEN3VL_VISION
+        real_vision = table['qwen3vl_32b']
+        table['qwen3vl_32b'] = vision_config
+        try:
+            self._init_random_text_encoder(
+                0, comfy.text_encoders.minimax.te(dtype_llama=torch.bfloat16), comfy.text_encoders.minimax.MiniMaxH3Tokenizer,
+                {'qwen3vl_32b_model_config': config_overrides},
+            )
+        finally:
+            table['qwen3vl_32b'] = real_vision
+
+
+def _load_comfy_text_encoder(paths):
+    return comfy.sd.load_clip(ckpt_paths=paths, clip_type=comfy.sd.CLIPType.MINIMAX, disable_dynamic=True)
+
 
 class InitialLayer(nn.Module):
     def __init__(self, model):
@@ -590,215 +539,133 @@ class InitialLayer(nn.Module):
     def __getattr__(self, name):
         return getattr(self.model[0], name)
 
-    def make_packed_sequence(self, video_x, audio_x, valid_audio, t, context, context_mask):
-        assert video_x.shape[0] == 1  # needs batch dimension with batch size 1
+    def text_states(self, context, lengths):
+        """ComfyUI's preprocess_text_embeds, batched: [B, L, text_dim] -> [B, L, hidden]."""
+        if context.shape[-1] == self.hidden_size:
+            return context
+        mask = _key_mask(lengths, context.shape[1], context.device)
+        return token_refiner_forward(self.token_refiner, self.condition_proj(context), mask)
 
-        if not valid_audio.item():
-            audio_x = torch.empty([1, 32, 2, 0], device=video_x.device)
-
-        transformer_options = {}
-        payload = {}
-        device = video_x.device
-        dtype = context.dtype  # compute dtype
-
-        latent_t, lat_h, lat_w = video_x.shape[2], video_x.shape[3], video_x.shape[4]
-        audio_t = audio_x.shape[-1]
-        text_len = context.shape[1]
-        # extra_conds prebuilds the layout once per sampling run
-        layout = payload.get("layout")
-        if layout is None or layout.signature != (text_len, latent_t, lat_h, lat_w, audio_t):
-            layout = PackedLayout(text_len, latent_t, lat_h, lat_w, audio_t,
-                                  keyframes=payload.get("keyframes"),
-                                  refs=payload.get("refs"))
-
-        # model_base passes model_sampling.timestep(sigma) = sigma * 1000
-        shift_v = float(transformer_options.get("minimax_h3_sigma_shift_video", self.sigma_shift_video))
-        shift_a = float(transformer_options.get("minimax_h3_sigma_shift_audio", self.sigma_shift_audio))
-        sigma_v = (t.flatten()[0]).float().clamp(min=1e-6)  # I removed the 1000 from original comfy code since our t is [0, 1]
-        t_v = float(1.0 - sigma_v.item())
-        t_a = float(1.0 - time_shift_sigma(sigma_v.item(), shift_v, shift_a))
-
-        # distinct timesteps are known analytically: text/pad follow video, cond rows pin near 1
-        vis_aug = float(payload.get("visual_cond_noise_aug", VISUAL_COND_TIMESTEP))
-        aud_aug = float(payload.get("audio_cond_noise_aug", AUDIO_COND_TIMESTEP))
-        has_vis_cond = any(k in ("cond", "ref_img") for _, _, k in layout.segments)
-        has_aud_cond = any(k == "ref_audio" for _, _, k in layout.segments)
-        # Changed from original: not unique t values anymore. t_v, t_a could be same, in which case
-        # deduping could cause diff number of unique t among items in a batch, breaking a stack().
-        seg_t = {"text": t_v, "video": t_v, "audio": t_a}
-        if has_vis_cond:
-            seg_t.update({"cond": max(t_v, vis_aug), "ref_img": max(t_v, vis_aug)})
-        if has_aud_cond:
-            seg_t.update({"ref_audio": max(t_a, aud_aug)})
-        all_t = list(seg_t.values())
-        t_row = {kind: i for i, kind in enumerate(seg_t.keys())}
-        seg_tag = {"text": 1, "video": 0, "audio": 2, "cond": 0, "ref_img": 0, "ref_audio": 2}
-
-        text_tags = payload.get("text_token_tags")
-        mod_segments = []
-        for a, b, kind in layout.segments:
-            row_base = t_row[kind] * 3
-            if kind == "text" and text_tags is not None:
-                # the presentation text span mixes tags (vision pads carry the video modality) split into tag runs
-                tags = text_tags.view(-1).tolist()
-                run_start = 0
-                for i in range(1, b - a + 1):
-                    if i == b - a or tags[i] != tags[run_start]:
-                        mod_segments.append((a + run_start, a + i, row_base + int(tags[run_start])))
-                        run_start = i
-            else:
-                mod_segments.append((a, b, row_base + seg_tag[kind]))
-
-        # embed
-        img_update = layout.img_update.to(device)
-        audio_update = layout.audio_update.to(device)
-        video_rows = patchify_video(video_x.to(torch.float32), self.patch_size)
-        audio_rows = pack_audio(audio_x.to(torch.float32))
-        cond_video_rows = self._cond_video_rows(payload, device)
-        cond_audio_rows = self._cond_audio_rows(payload, device)
-
-        all_video_rows = video_rows
-        if cond_video_rows is not None:
-            all_video_rows = torch.empty(img_update.shape[0], video_rows.shape[1], dtype=torch.float32, device=device)
-            all_video_rows[~img_update] = cond_video_rows
-            all_video_rows[img_update] = video_rows
-        all_audio_rows = audio_rows
-        if cond_audio_rows is not None:
-            all_audio_rows = torch.empty(audio_update.shape[0], audio_rows.shape[1], dtype=torch.float32, device=device)
-            all_audio_rows[~audio_update] = cond_audio_rows
-            all_audio_rows[audio_update] = audio_rows
-
-        video_embed = self.video_patch_proj(all_video_rows).to(dtype)
-        if self.audio_patch_proj is not None:
-            audio_embed = self.audio_patch_proj(all_audio_rows).to(dtype)
-        else:
-            audio_embed = torch.empty([0, video_embed.shape[-1]], dtype=dtype, device=video_embed.device)
-
-        text_states = context
-        if text_states.shape[-1] != self.hidden_size:
-            text_states = self.token_refiner(self.condition_proj(text_states),
-                                             transformer_options=transformer_options)
-        text_states = text_states[0]  # this happens after since token_refiner uses the new batch-enabled Attention
-
-        # segments are contiguous: assemble by slices, embed rows follow segment order
-        h = torch.empty(layout.seq_len, self.hidden_size, dtype=dtype, device=device)
-        attention_mask = torch.ones((layout.seq_len,), dtype=context_mask.dtype, device=device)
-        voff = aoff = 0
-        for a, b, kind in layout.segments:
-            n = b - a
-            if kind == "text":
-                h[a:b] = text_states
-                attention_mask[a:b] = context_mask
-            elif kind in ("cond", "ref_img", "video"):
-                h[a:b] = video_embed[voff:voff + n]
-                voff += n
-            else:  # ref_audio / audio
-                h[a:b] = audio_embed[aoff:aoff + n]
-                aoff += n
-
-        t_vals = torch.tensor(all_t, dtype=torch.float32, device=device)
+    def time_embedding(self, t_vals):
+        """[B, M] timesteps (1 - sigma) -> [B, M, t_dim], as ComfyUI's _time_embedding."""
         if self.use_adaln_curves:
-            # adaln projections consume interpolated coordinates of the time-embedding curve
-            table = comfy.model_management.cast_to(self.adaln_t_table, device=device)
-            pos = t_vals.clamp(0.0, 1.0) * (table.shape[0] - 1)     # t in [0,1] -> fractional grid index, out-of-range t clamps to the curve ends
-            i0 = pos.floor().long().clamp(max=table.shape[0] - 2)   # lower grid row, max-clamp keeps t=1.0 on the last interval instead of reading past the table
-            t_emb = torch.lerp(table[i0], table[i0 + 1], (pos - i0).unsqueeze(1))  # blend the two rows by the fractional part
-        else:
-            t_emb = self.time_embedder(t_vals).to(dtype)
+            table = comfy.model_management.cast_to(self.adaln_t_table, device=t_vals.device)
+            pos = t_vals.clamp(0.0, 1.0) * (table.shape[0] - 1)
+            i0 = pos.floor().long().clamp(max=table.shape[0] - 2)
+            return torch.lerp(table[i0], table[i0 + 1], (pos - i0).unsqueeze(-1))
+        te = self.time_embedder
+        half = te.freq_dim // 2
+        freqs = torch.exp(-torch.log(torch.tensor(10000.0)) * torch.arange(half, dtype=torch.float32, device=t_vals.device) / half)
+        args = t_vals.float()[..., None] * freqs
+        emb = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
+        emb = _fp32_linear(te.proj_out, F.silu(_fp32_linear(te.proj_in, emb)))
+        return emb.to(AUTOCAST_DTYPE)
 
-        # rotation table computed once per forward, consumed by the kitchen split-half rope
-        rope_freqs = rope_rotation_table(self.rope_freqs(layout.position_ids, device), dtype)
+    def pack(self, video_embed, audio_embed, audio_valid, text, lengths, latent_shape):
+        """Each sample packed as ComfyUI packs it alone, padded at the end: (h [B, S, hidden], RoPE table, key mask or
+        None, bounds int32 [B, 3])."""
+        latent_t, lat_h, lat_w = latent_shape
+        device = video_embed.device
+        rows, ropes, bounds = [], [], []
+        for i in range(video_embed.shape[0]):
+            n = int(lengths[i])
+            audio = audio_embed[i] if bool(audio_valid[i]) else audio_embed[i, :0]
+            layout = PackedLayout(n, latent_t, lat_h, lat_w, audio.shape[0] // 2)
+            assert [k for _, _, k in layout.segments] == ['text'] + (['audio'] if len(audio) else []) + ['video']
+            rows.append(torch.cat([text[i, :n], audio, video_embed[i]]))
+            angles = self.rope_freqs(layout.position_ids, device)
+            ropes.append(rope_rotation_table(angles, video_embed.dtype))
+            bounds.append((n, n + len(audio), layout.seq_len))
+        seq_lens = [b[2] for b in bounds]
+        seq_len = max(seq_lens)
+        h = torch.stack([F.pad(x, (0, 0, 0, seq_len - len(x))) for x in rows])
+        rope = torch.cat([F.pad(r, (0, 0, 0, 0, 0, 0, 0, 0, 0, seq_len - r.shape[1])) for r in ropes])
+        mask = _key_mask(seq_lens, seq_len, device)
+        return h, rope, mask, torch.tensor(bounds, dtype=torch.int32, device=device)
 
-        video_seg = next((a, b, t_row["video"]) for a, b, k in layout.segments if k == "video")
-        audio_seg = next(
-            ((a, b, t_row["audio"]) for a, b, k in layout.segments if k == "audio"),
-            (0, 0, t_row["audio"]),
-        )
-        # pack these as ints so we can pass as tensor between pipeline parallel layers
-        mod_segments = torch.tensor(mod_segments, dtype=torch.int32, device=h.device)
-        extra_ints = torch.tensor([*video_seg, *audio_seg, latent_t, lat_h, lat_w], dtype=torch.int32, device=h.device)
-
-        return h, attention_mask, t_emb, mod_segments, rope_freqs, extra_ints, sigma_v
-
-    def make_layer_inputs(self, video_x, audio_x, valid_audio, t, context, context_mask):
-        first_mod_seqments = None
-        h_list, attention_mask_list, t_emb_list, sigma_v_list = [], [], [], []
-        for items in zip(video_x, audio_x, valid_audio, t, context, context_mask):
-            h, attention_mask, t_emb, mod_segments, rope_freqs, extra_ints, sigma_v = self.make_packed_sequence(*(x.unsqueeze(0) for x in items))
-            if first_mod_seqments is None:
-                first_mod_seqments = mod_segments
-            else:
-                # A critical assertion: the batch-enabled AdaLN code only works if all mod_segments are the same (which they will be for this training code).
-                assert (mod_segments == first_mod_seqments).all()
-            h_list.append(h)
-            attention_mask_list.append(attention_mask)
-            t_emb_list.append(t_emb)
-            sigma_v_list.append(sigma_v)
-
-        h = torch.stack(h_list, dim=0)
-        attention_mask = torch.stack(attention_mask_list, dim=0)[:, None, None, :]  # 4D bool for SDPA
-        t_emb = torch.stack(t_emb_list)
-        sigma_v = torch.stack(sigma_v_list)
-        outputs = make_contiguous(h, attention_mask, t_emb, mod_segments, rope_freqs, extra_ints, sigma_v)
-        for item in outputs:
-            if torch.is_floating_point(item):
-                item.requires_grad_(True)
-        return outputs
-
-    # TODO: will need to handle text_token_tags (and probably more) for reference images. it's all 1s for pure text prompt
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     @torch.compiler.disable
     def forward(self, inputs):
-        video_x, audio_x, valid_audio, t, *variable = inputs
-        if len(variable) == 2:
-            context, context_mask = variable
-            has_uncond_branch = False
-        else:
-            context, context_mask, context_uncond, context_mask_uncond = variable
-            has_uncond_branch = True
+        video_x, audio_x, audio_valid, t, context, lengths, *uncond = inputs
+        dtype = AUTOCAST_DTYPE
+        bs = video_x.shape[0]
+        latent_t, lat_h, lat_w = video_x.shape[2:]
+        has_audio = self.audio_patch_proj is not None
 
-        outputs = self.make_layer_inputs(video_x, audio_x, valid_audio, t, context, context_mask)
-        if has_uncond_branch:
-            # TODO: what happens if we have gradient on the entire uncond branch?
+        # Embeddings of the latents (float32 layers, as in ComfyUI).
+        video_rows = patchify_video(video_x.float(), self.patch_size).view(bs, -1, self.latents_dim * 4)
+        video_embed = _fp32_linear(self.video_patch_proj, video_rows).to(dtype)
+        audio_t = audio_x.shape[-1] if has_audio else 0
+        if audio_t:
+            # [B, 32, 2, T] -> [B, 2T, 32], channel-major (ComfyUI's pack_audio)
+            audio_rows = audio_x.float().permute(0, 2, 3, 1).reshape(bs, 2 * audio_t, -1)
+            audio_embed = _fp32_linear(self.audio_patch_proj, audio_rows).to(dtype)
+        else:
+            audio_embed = video_embed.new_zeros(bs, 0, self.hidden_size)
+            audio_valid = torch.zeros_like(audio_valid)
+
+        # Timesteps: video (text follows it), and audio on its own schedule. ComfyUI gets sigma * 1000.
+        sigma = t.float()
+        if has_audio:
+            sigma = sigma.clamp(min=1e-6)
+        sigma_audio = time_shift_sigma(sigma, self.sigma_shift_video, self.sigma_shift_audio)
+        t_emb = self.time_embedding(torch.stack([1 - sigma, 1 - sigma_audio], dim=1))
+
+        lengths = lengths.tolist()
+        text = self.text_states(context.to(dtype), lengths)
+        h, rope, mask, bounds = self.pack(video_embed, audio_embed, audio_valid, text, lengths, (latent_t, lat_h, lat_w))
+        # The sigmas as int32 bits: only the final layer uses them (PDD heads), and float tensors passed between pipeline
+        # stages must get a gradient.
+        sigma_bits = sigma.contiguous().view(torch.int32)
+        shape = torch.tensor([latent_t, lat_h, lat_w, audio_t], dtype=torch.int32, device=h.device)
+        outputs = [h, t_emb, rope, _empty_if_none(mask, h.device), bounds, sigma_bits, shape]
+        for x in (h, t_emb, rope):
+            x.requires_grad_(True)
+
+        if uncond:
+            # CFG-augmented training: the empty caption's branch, without grad.
+            context_u, lengths_u = uncond
+            lengths_u = lengths_u.tolist()
             with torch.no_grad():
-                h_uncond, attention_mask_uncond, _, mod_segments_uncond, rope_freqs_uncond, extra_ints_uncond = self.make_layer_inputs(video_x, audio_x, valid_audio, t, context_uncond, context_mask_uncond)
-            uncond_tensors = (h_uncond, attention_mask_uncond, mod_segments_uncond, rope_freqs_uncond, extra_ints_uncond)
+                text_u = self.text_states(context_u.to(dtype), lengths_u)
+                h_u, rope_u, mask_u, bounds_u = self.pack(video_embed, audio_embed, audio_valid, text_u, lengths_u,
+                                                          (latent_t, lat_h, lat_w))
+            uncond_tensors = (h_u, rope_u, _empty_if_none(mask_u, h.device), bounds_u)
             for x in uncond_tensors:
-                x.no_backward = True
-            outputs = (*outputs, *uncond_tensors)
-        return outputs
+                x.no_backward = True   # utils/unsloth_utils.py doesn't save them for backward
+            outputs += uncond_tensors
+        return make_contiguous(*outputs)
+
 
 class TransformerLayer(nn.Module):
-    def __init__(self, layer, block_idx, offloader):
+    def __init__(self, block, block_idx, offloader, is_last):
         super().__init__()
-        self.layer = layer
+        self.block = block
         self.block_idx = block_idx
         self.offloader = offloader
+        self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        h, attention_mask, t_emb, mod_segments, rope_freqs, extra_ints, sigma_v, *uncond_tensors = inputs
+        h, t_emb, rope, mask, bounds, sigma_bits, shape, *uncond = inputs
 
         self.offloader.wait_for_block(self.block_idx)
-
-        h = self.layer(h, t_emb, mod_segments.tolist(), rope_freqs, attention_mask=attention_mask)
-        if len(uncond_tensors) > 0:
-            h_uncond, attention_mask_uncond, mod_segments_uncond, rope_freqs_uncond, extra_ints_uncond, sigma_v_uncond = uncond_tensors
-            # TODO: in the unsloth checkpointer, it only sees no_backward for all 5 tensors on the very first layer. For all other layers,
-            # it's only set on h_uncond. This works, and it avoids saving the one large tensor, but why is it like this?
-            if h_uncond is None:
-                # Backward pass recomputation, and we didn't save these tensors for backward. But we need same number of return values.
-                uncond_tensors = (None,)*len(uncond_tensors)
-            else:
+        h = block_forward(self.block, h, t_emb, bounds.tolist(), rope, mask if mask.numel() else None)
+        if uncond:
+            h_u, rope_u, mask_u, bounds_u = uncond
+            # With 'unsloth' activation checkpointing, the recomputation in backward gets None for the unconditional
+            # tensors (not saved). They aren't needed there; return as many values.
+            if h_u is not None:
                 with torch.no_grad():
-                    h_uncond = self.layer(h_uncond, t_emb, mod_segments_uncond.tolist(), rope_freqs_uncond, attention_mask=attention_mask_uncond)
-                uncond_tensors = (h_uncond, attention_mask_uncond, mod_segments_uncond, rope_freqs_uncond, extra_ints_uncond, sigma_v_uncond)
-                for x in uncond_tensors:
-                    x.no_backward = True
-
+                    h_u = block_forward(self.block, h_u, t_emb, bounds_u.tolist(), rope_u, mask_u if mask_u.numel() else None)
+                h_u.no_backward = True
+            uncond = [h_u, rope_u, mask_u, bounds_u]
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
-        return make_contiguous(h, attention_mask, t_emb, mod_segments, rope_freqs, extra_ints, sigma_v, *uncond_tensors)
+        if self.is_last:
+            # Only what the final layer uses (pipeline parallelism).
+            return make_contiguous(h, t_emb, bounds, sigma_bits, shape, *([uncond[0], uncond[3]] if uncond else []))
+        return make_contiguous(h, t_emb, rope, mask, bounds, sigma_bits, shape, *uncond)
 
 
 class FinalLayer(nn.Module):
@@ -807,62 +674,70 @@ class FinalLayer(nn.Module):
         self.final_layer = model.final_layer
         self.model = [model]
         self.cfg = cfg
-        self.pdd_sigmas = getattr(model, 'pdd_sigmas', None)
 
     def __getattr__(self, name):
         return getattr(self.model[0], name)
 
+    def head_weights(self, sigma):
+        """PDD checkpoints: (B, n) weights of the stacked heads; None for one head."""
+        n = self.final_layer.pdd_steps
+        if n == 1:
+            return None
+        pdd_sigmas = getattr(self.model[0], 'pdd_sigmas', None)
+        grid = pdd_sigmas if pdd_sigmas is not None else pdd_grid(n, self.sigma_shift_video)
+        return pdd_head_weights(sigma.tolist(), grid, n)
+
+    def output(self, h, t_emb, bounds, head_weights, shape):
+        """ComfyUI's FinalLayer and unpacking, per sample: (video [B, C, T, H, W], audio [B, 32, 2, T] (zeros for samples
+        without audio)). Without autocast: ComfyUI computes the heads in float32."""
+        fl = self.final_layer
+        latent_t, lat_h, lat_w, audio_t = shape.tolist()
+        with torch.autocast('cuda', enabled=False):
+            shift, scale = _adaln(fl.adaln_proj, t_emb)
+
+            def head(linear, i, a, b, row):
+                x = fl.norm(h[i, a:b]) * (1 + scale[i, row]) + shift[i, row]
+                out = _fp32_linear(linear, x)
+                if head_weights is not None:
+                    n = head_weights.shape[1]
+                    out = torch.einsum('rkd,k->rd', out.view(out.shape[0], n, -1), head_weights[i].to(out.device))
+                return out
+
+            video, audio = [], []
+            for i, (text_end, audio_end, video_end) in enumerate(bounds.tolist()):
+                video.append(head(fl.video_out, i, audio_end, video_end, 0))
+                if fl.audio_out is not None:
+                    if audio_end > text_end:
+                        audio.append(head(fl.audio_out, i, text_end, audio_end, 1))
+                    else:
+                        audio.append(video[-1].new_zeros(2 * audio_t, AUDIO_CHANNELS))
+            v = torch.stack(video)   # [B, V, C * 4]
+            video_out = v.view(-1, latent_t, lat_h // 2, lat_w // 2, self.latents_dim, 1, 2, 2)
+            video_out = torch.einsum('nthwcrpq->nctrhpwq', video_out).reshape(-1, self.latents_dim, latent_t, lat_h, lat_w)
+            if audio:
+                # [B, 2T, 32] -> [B, 32, 2, T] (ComfyUI's unpack_audio)
+                audio_out = torch.stack(audio).view(len(audio), 2, audio_t, AUDIO_CHANNELS).permute(0, 3, 1, 2)
+            else:
+                audio_out = v.new_zeros(v.shape[0], AUDIO_CHANNELS, 2, 0)
+        return video_out, audio_out
+
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     @torch.compiler.disable
     def forward(self, inputs):
-        h, attention_mask, t_emb, mod_segments, rope_freqs, extra_ints, sigma_v, *uncond_tensors = inputs
-        video_seg = extra_ints[:3]
-        audio_seg = extra_ints[3:6]
-        latent_t, lat_h, lat_w = extra_ints[6:]
+        h, t_emb, bounds, sigma_bits, shape, *uncond = inputs
+        head_weights = self.head_weights(sigma_bits.view(torch.float32))
+        video_out, audio_out = self.output(h, t_emb, bounds, head_weights, shape)
 
-        if self.pdd_sigmas is not None:
-            # Image model
-            grids = (self.pdd_sigmas,)
-            v, = self.final_layer(h, t_emb, video_seg, audio_seg, sigma_v.detach(), grids)
-            a = torch.empty([v.shape[0], 0, 32], device=v.device)
-        else:
-            # Video model
-            grids = (None, None)  # final_layer doesn't use these, and it should fail if it did for some reason.
-            v, a = self.final_layer(h, t_emb, video_seg, audio_seg, sigma_v.detach(), grids)
-        video_out = unpatchify_video(v, latent_t, lat_h // 2, lat_w // 2, self.latents_dim, self.patch_size)
-        audio_out = unpack_audio(a)
-
-        if len(uncond_tensors) > 0:
+        if uncond:
             assert self.cfg > 1
-            assert self.pdd_sigmas is None  # should be training the image model with an adapter, never with CFG-augmented output
-            h_uncond, attention_mask_uncond, mod_segments_uncond, rope_freqs_uncond, extra_ints_uncond, sigma_v_uncond = uncond_tensors
-            video_seg = extra_ints_uncond[:3]
-            audio_seg = extra_ints_uncond[3:6]
-            latent_t, lat_h, lat_w = extra_ints_uncond[6:]
+            h_u, bounds_u = uncond
             with torch.no_grad():
-                v_uncond, a_uncond = self.final_layer(h_uncond, t_emb, video_seg, audio_seg)
-            video_out_uncond = unpatchify_video(v_uncond, latent_t, lat_h // 2, lat_w // 2, self.latents_dim, self.patch_size)
-            audio_out_uncond = unpack_audio(a_uncond)
-            # "raw" velocity from guidance-distilled output and own uncond (just rearrange CFG equation)
-            video_out = (video_out + (self.cfg-1)*video_out_uncond) / self.cfg
-            audio_out = (audio_out + (self.cfg-1)*audio_out_uncond) / self.cfg
+                video_u, audio_u = self.output(h_u, t_emb, bounds_u, head_weights, shape)
+            # "Raw" velocity from the guidance-distilled output and its own uncond (the CFG equation rearranged), so the
+            # model keeps its guidance distillation.
+            video_out = (video_out + (self.cfg - 1) * video_u) / self.cfg
+            audio_out = (audio_out + (self.cfg - 1) * audio_u) / self.cfg
 
-        # Make float tensors have a valid grad, avoiding a "assert buffer.grad is not None" error with pipeline parallelism.
-        # TODO: this is so ugly, is there a better way?
-        zero_but_has_grad = sum(x.flatten()[0]*0 for x in (t_emb, rope_freqs, sigma_v))
-
-        # We don't scale the audio's velocity like in inference, since that is an inference-only
-        # hack in order to use a single sampling schedule.
-        return -video_out + zero_but_has_grad, -audio_out
-
-
-# class Wrapper(nn.Module):
-#     def __init__(self, model):
-#         super().__init__()
-#         self.model = model
-
-#     def forward(self, inputs):
-#         video_x, timestep, context, context_mask = inputs
-#         audio_x = torch.empty([1, 32, 2, 0], device=video_x.device)
-#         out = self.model((video_x, audio_x), timestep*1000, context=context)
-#         return out[0]
+        # ComfyUI's model returns the negated output. The audio velocity isn't rescaled as at inference (an
+        # inference-only device to sample both streams on one schedule).
+        return -video_out, -audio_out
