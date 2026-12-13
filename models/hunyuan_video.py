@@ -11,7 +11,7 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from models.base import ComfyPipeline, PreprocessMediaFile, make_contiguous, randomize_parameters
+from models.base import ComfyPipeline, make_contiguous, randomize_parameters
 from utils.common import AUTOCAST_DTYPE
 from utils.offloading import ModelOffloader
 import comfy.latent_formats
@@ -63,13 +63,7 @@ class HunyuanVideoPipeline(ComfyPipeline):
         state.pop('offloader_single', None)
         return state
 
-    def get_preprocess_media_file_fn(self):
-        return PreprocessMediaFile(self.config, support_video=True, framerate=self.framerate)
-
     # ---------------------------------------------------------------- caching
-
-    def get_dataset_spec(self):
-        return self.default_dataset_spec()
 
     def num_text_encoders(self):
         return 1

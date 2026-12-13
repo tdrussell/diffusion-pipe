@@ -18,8 +18,8 @@ from torch import nn
 import torch.nn.functional as F
 import comfy_kitchen
 
-from models.base import ComfyPipeline, make_contiguous, PreprocessMediaFile, ModelWrapper, randomize_parameters, _load_comfy_vae
-from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, one_at_a_time, round_down_to_multiple
+from models.base import ComfyPipeline, make_contiguous, ModelWrapper, randomize_parameters, _load_comfy_vae
+from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, one_at_a_time
 from utils.offloading import ModelOffloader
 import comfy.latent_formats
 import comfy.model_management
@@ -42,17 +42,6 @@ AUDIO_CHANNELS = 32   # audio latent channels; audio latents are [32, 2 (stereo)
 # adaLN rows of the packed sequence (ComfyUI: timestep index * 3 + modality tag, tags video 0, text 1, audio 2), with
 # timestep 0 the video's (text follows it) and timestep 1 the audio's.
 ROW_VIDEO, ROW_TEXT, ROW_AUDIO = 0, 1, 5
-
-
-class PreprocessMediaFileMinimax(PreprocessMediaFile):
-    """Legacy dataset preprocessing."""
-    def __init__(self, config):
-        super().__init__(config, support_video=True, support_audio=True, framerate=FRAMERATE, audio_sample_rate=AUDIO_SAMPLE_RATE, round_height=32, round_width=32)
-
-    def align_frames(self, frames):
-        if frames < FRAMES_REMAINDER:
-            return 1
-        return round_down_to_multiple(frames - FRAMES_REMAINDER, CLIP_FRAMES) + FRAMES_REMAINDER
 
 
 class MinimaxVAEs:
@@ -271,7 +260,7 @@ class MinimaxH3Pipeline(ComfyPipeline):
     # ------------------------------------------------------------ dataset
 
     def get_dataset_spec(self):
-        spec = self.default_dataset_spec()
+        spec = super().get_dataset_spec()
         latent_options = {'round': self.pixels_round_to_multiple, 'framerate': self.framerate,
                           'round_frames': self.round_frames, 'frames_remainder': FRAMES_REMAINDER,
                           'audio_sample_rate': self.audio_sample_rate}
@@ -287,9 +276,6 @@ class MinimaxH3Pipeline(ComfyPipeline):
         # uint8 [B, 3, F, H, W] -> float [0, 1], as ComfyUI's VAE takes them.
         return self.get_call_vae_fn(self.get_vae())(batch.pixels.float() / 255, batch.audio)
 
-    def get_preprocess_media_file_fn(self):
-        return PreprocessMediaFileMinimax(self.config)
-
     def get_call_vae_fn(self, vae):
         def fn(pixels, audio=None):
             # pixels [B, 3, F, H, W] in [0, 1]. Not cast to bfloat16 first: the VAE works in float16 or float32.
@@ -301,7 +287,7 @@ class MinimaxH3Pipeline(ComfyPipeline):
                 audio_latents = []
                 for a in audio:
                     if a is not None:
-                        a = a.reshape(-1, a.shape[-1])   # [C, S] (legacy: [1, C, S])
+                        a = a.reshape(-1, a.shape[-1])   # [C, S]
                         # To the nearest whole number of latent frames (40 per second; 800 samples): F video frames get
                         # round(F * 5 / 3) audio latent frames, as many as ComfyUI generates for F frames. (ComfyUI's
                         # VAE wrapper would crop to whole frames, the audio VAE itself pads.)
@@ -404,8 +390,8 @@ class MinimaxH3Pipeline(ComfyPipeline):
 
         unconds = ()
         if self.cfg > 1:
-            # dataset_v2: the empty caption's record (utils/dataloader.py); legacy dataset: model.uncond_dict.
-            uncond = inputs['uncond_text'] if 'uncond_text' in inputs else self.uncond_dict
+            # The empty caption's record, added by utils/dataloader.py (uses_uncond_text).
+            uncond = inputs['uncond_text']
             embeds, lengths = select_text([uncond['text_embeds_0']], [uncond['attention_mask_0']])
             unconds = (embeds.expand(bs, -1, -1), lengths.expand(bs))
 

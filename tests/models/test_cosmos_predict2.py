@@ -8,9 +8,6 @@ No weight files are needed. Both are image models, so latents always have 1 fram
 - test_training_step_from_encoders: the batch comes from the model's DatasetSpec encoders, run on a random VAE and
   text encoder, stored and loaded as dataset_v2 records and collated as dataset_v2 does, so what caching produces
   and what prepare_inputs consumes must agree.
-- test_v2_encoding_matches_legacy: dataset_v2 preprocessing and the spec's encoders give the same pixels, latents,
-  masks and text embeddings as the legacy dataset code. Temporary: delete with the legacy code
-  (DATASET_V2_MIGRATION.md phase 3).
 - test_spec_pickles: the spec of a freshly built model pickles, as cache_dataset.py needs.
 - test_dataset_path: a two-image dataset cached with the spec, loaded by TrainingDataset and TrainerDataLoader as
   train.py does, then a training step on each micro-batch. Everything but DeepSpeed and the spawned processes.
@@ -21,7 +18,6 @@ No weight files are needed. Both are image models, so latents always have 1 fram
 import pytest
 import torch
 
-from dataset_v2.spec import LatentEncodeBatch
 
 if not torch.cuda.is_available():
     pytest.skip('needs an NVIDIA GPU', allow_module_level=True)
@@ -33,7 +29,6 @@ from tests.models.cosmos_predict2_tiny import (  # noqa: E402
 from tests.models.dataset_path import (  # noqa: E402
     cache_and_load, check_spec_pickles, encode_like_dataset_v2, write_image_dataset,
 )
-from tests.models.legacy_differential import check_text_encoder_matches_legacy, preprocess_legacy_and_v2  # noqa: E402
 from tests.models.saving import check_adapter_saving, check_full_model_saving  # noqa: E402
 from tests.models.training_step import (  # noqa: E402
     CHECKPOINT_CONFIGS, check_gradients, check_pipeline_stage_boundaries, run_micro_batch, run_training_step,
@@ -207,30 +202,6 @@ def test_training_step_from_encoders(variant, cache_text_embeddings):
     check_trainable(model, 'lora')
     assert not any(p.requires_grad or p.grad is not None for p in model.text_encoder.parameters()), 'text encoder must stay frozen'
     assert not any(p.requires_grad for p in model.get_vae().parameters()), 'VAE must stay frozen'
-
-
-@torch.no_grad()
-@pytest.mark.parametrize('variant', ['cosmos_predict2', 'anima'])
-def test_v2_encoding_matches_legacy(tmp_path, variant):
-    torch.manual_seed(0)
-    model = make_model(variant, 'lora')
-    model.init_random_vae(**TINY_VAE)
-    model.init_random_text_encoder(**(TINY_QWEN3 if variant == 'anima' else TINY_T5))
-    target = (LATENT_W * SPATIAL_COMPRESSION, LATENT_H * SPATIAL_COMPRESSION, 1)
-
-    legacy, v2 = preprocess_legacy_and_v2(model, tmp_path, target)
-    legacy_latents = model.get_call_vae_fn(model.get_vae().to('cuda'))(legacy.pixels)['latents'].cpu()
-    spec = model.get_dataset_spec()
-    spec.load_vae('cuda')
-    batch = LatentEncodeBatch(v2.pixels.to('cuda'), [None, None], [[], []], [False, False])
-    v2_latents = spec.encode_latents(batch)['latents'].cpu()
-    # Not bit-exact: caching divides by 255 on the GPU, via the reciprocal, so some float32 pixel values differ in the
-    # last bit, and the VAE runs in float32. That gives differences around 1e-4; encoding bugs (scaling, range,
-    # crop) give differences orders of magnitude larger.
-    torch.testing.assert_close(v2_latents, legacy_latents, atol=1e-3, rtol=0)
-
-    legacy_te = model.get_call_text_encoder_fn(model.text_encoder.to('cuda'))(CAPTIONS, [False] * len(CAPTIONS))
-    check_text_encoder_matches_legacy(spec.text_encoders[0], CAPTIONS, legacy_te)
 
 
 @pytest.mark.parametrize('cache_text_embeddings', [True, False], ids=['cached_te', 'uncached_te'])

@@ -36,9 +36,6 @@ class ErnieImagePipeline(ComfyPipeline):
         self.latent_format = comfy.latent_formats.Flux2()
         self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
 
-    def get_dataset_spec(self):
-        return self.default_dataset_spec()
-
     def get_call_text_encoder_fn(self, text_encoder):
         fn = super().get_call_text_encoder_fn(text_encoder)
 

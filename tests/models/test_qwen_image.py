@@ -16,8 +16,7 @@ from dataset_v2.media import SourceMedia  # noqa: E402
 from dataset_v2.spec import TextEncodeBatch  # noqa: E402
 from models import qwen_image  # noqa: E402
 from tests.models.comfy_image_model_tests import ComfyImageModelTests  # noqa: E402
-from tests.models.dataset_path import cache_and_load, write_image_dataset  # noqa: E402
-from tests.models.legacy_differential import _FileReader  # noqa: E402
+from tests.models.dataset_path import FileReader, cache_and_load, write_image_dataset  # noqa: E402
 from tests.models.saving import save_full_model  # noqa: E402
 from tests.models.training_step import (  # noqa: E402
     check_pipeline_stage_boundaries, run_forward, run_micro_batch, run_training_step,
@@ -231,7 +230,7 @@ class EditTests(QwenImageTests):
         spec = model.get_dataset_spec()
         path = tmp_path / 'ref.png'
         Image.fromarray(np.zeros((70, 50, 3), dtype=np.uint8)).save(path)
-        media = SourceMedia(SimpleNamespace(path=str(path), media_type=0, mask=None, refs=[str(path)]), _FileReader())
+        media = SourceMedia(SimpleNamespace(path=str(path), media_type=0, mask=None, refs=[str(path)]), FileReader())
         latent_ref = media.refs(spec.ref_sizing, None, spec.round_w, spec.round_h)[0]
         vlm_ref = media.refs(spec.text_encoders[0].ref_sizing, None, spec.round_w, spec.round_h)[0]
         scale = math.sqrt(1024 * 1024 / (50 * 70))

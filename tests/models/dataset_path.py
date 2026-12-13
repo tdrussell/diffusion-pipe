@@ -18,6 +18,16 @@ from utils.dataloader import TrainerDataLoader
 NO_PIPELINE_ENGINE = SimpleNamespace(is_pipe_parallel=False)
 
 
+class FileReader:
+    """The part of dataset_v2.scan.SourceReader that dataset_v2.media.SourceMedia uses, for plain files."""
+
+    def read_item(self, row):
+        return open(row.path, 'rb').read()
+
+    def read_path(self, path):
+        return open(path, 'rb').read()
+
+
 def check_spec_pickles(model):
     """cache_dataset.py sends the whole spec, callables included, to one spawned caching process per GPU, so it must
     pickle. model should be freshly constructed, as cache_dataset.py builds it (no diffusion model loaded)."""

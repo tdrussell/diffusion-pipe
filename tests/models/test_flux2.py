@@ -10,7 +10,6 @@ import atexit
 import shutil
 import tempfile
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -22,12 +21,9 @@ if not torch.cuda.is_available():
 
 import safetensors.torch  # noqa: E402
 
-from dataset_v2.media import SourceMedia  # noqa: E402
-from dataset_v2.spec import LatentEncodeBatch  # noqa: E402
 from models import flux2  # noqa: E402
 from tests.models.comfy_image_model_tests import ComfyImageModelTests  # noqa: E402
 from tests.models.dataset_path import cache_and_load, write_image_dataset  # noqa: E402
-from tests.models.legacy_differential import _FileReader  # noqa: E402
 from tests.models.test_ernie_image import byte_level_tekken_vocab  # noqa: E402
 from tests.models.training_step import (  # noqa: E402
     check_pipeline_stage_boundaries, run_forward, run_micro_batch, run_training_step,
@@ -127,20 +123,6 @@ class Flux2Tests(ComfyImageModelTests):
         torch.manual_seed(0)
         check_pipeline_stage_boundaries(self.make_model('lora'), self.make_batch_with_refs(2))
 
-    def test_legacy_control_latents(self):
-        # The legacy dataset code caches one reference per item as control_latents, stacked: the same inputs.
-        model = self.make_model('lora')
-        batch = self.make_batch_with_refs(1)
-        legacy = {k: v for k, v in batch.items() if k != 'ref_latents'}
-        legacy['control_latents'] = torch.stack([refs[0] for refs in batch['ref_latents']])
-        outputs = []
-        for b in (batch, legacy):
-            torch.manual_seed(1)
-            features, label = model.prepare_inputs(b)
-            outputs.append([t for t in (*features, *label) if t is not None])
-        for a, b in zip(*outputs, strict=True):
-            assert torch.equal(a.cpu(), b.cpu())
-
     @pytest.mark.parametrize('adapter', ['lora', 'full'])
     def test_training_step_with_different_reference_counts(self, adapter):
         # Directories with and without control_path share buckets, so a micro-batch can mix them.
@@ -168,41 +150,6 @@ class Flux2Tests(ComfyImageModelTests):
             torch.manual_seed(1)
             outputs.append(run_forward(model, batch)[0][0].float())
         torch.testing.assert_close(outputs[0], outputs[1], atol=self.padding_atol, rtol=2e-2)
-
-    @torch.no_grad()
-    def test_v2_reference_encoding_matches_legacy(self, tmp_path):
-        # The legacy code preprocessed a control image like the target (to the target size) and passed it to the VAE
-        # function as a second tensor; dataset_v2 resizes it with RefSizing('match_target') and the spec encodes it.
-        torch.manual_seed(0)
-        model = self.make_model('lora', with_encoders=True)
-        target = (self.latent_w * self.spatial_compression, self.latent_h * self.spatial_compression, 1)
-        rng = np.random.default_rng(0)
-        images, controls = [], []
-        for i, ((w, h), (cw, ch)) in enumerate([((100, 70), (50, 90)), ((60, 90), (64, 48))]):
-            images.append(tmp_path / f'img{i}.png')
-            controls.append(tmp_path / f'ctrl{i}.png')
-            Image.fromarray(rng.integers(0, 256, (h, w, 3), dtype=np.uint8)).save(images[-1])
-            Image.fromarray(rng.integers(0, 256, (ch, cw, 3), dtype=np.uint8)).save(controls[-1])
-
-        preprocess = model.get_preprocess_media_file_fn()
-        legacy_pixels, legacy_controls = [
-            torch.stack([preprocess((None, str(path)), None, size_bucket=target)[0][0] for path in paths])
-            for paths in (images, controls)]
-        spec = model.get_dataset_spec()
-        v2_pixels, v2_refs = [], []
-        for image, control in zip(images, controls):
-            media = SourceMedia(SimpleNamespace(path=str(image), media_type=0, mask=None, refs=[str(control)]),
-                                _FileReader())
-            v2_pixels.append(media.render(target)[0])
-            v2_refs.append([r.cuda() for r in media.refs(spec.ref_sizing, target[:2], spec.round_w, spec.round_h)])
-        assert torch.equal(torch.stack([refs[0] for refs in v2_refs]).float().squeeze(2).cpu() / 255, legacy_controls)
-
-        spec.load_vae('cuda')
-        legacy = model.get_call_vae_fn(model.get_vae())(legacy_pixels, legacy_controls)
-        v2 = spec.encode_latents(LatentEncodeBatch(torch.stack(v2_pixels).cuda(), [None, None], v2_refs, [False] * 2))
-        assert torch.equal(v2['latents'], legacy['latents'])
-        assert all(len(refs) == 1 for refs in v2['ref_latents'])
-        assert torch.equal(torch.stack([refs[0] for refs in v2['ref_latents']]), legacy['control_latents'])
 
     def test_dataset_path_with_references(self, tmp_path):
         torch.manual_seed(0)

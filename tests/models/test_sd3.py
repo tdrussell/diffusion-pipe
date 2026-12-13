@@ -1,5 +1,5 @@
 """SD3: the shared image model tests (image_model_tests.py), with tiny random models. Three text encoders: CLIP-L,
-CLIP-G and T5; the shared text tests look at CLIP-L, the legacy differential test at all three."""
+CLIP-G and T5; the shared text tests look at CLIP-L, the spec contract test at all three."""
 
 import pytest
 import torch

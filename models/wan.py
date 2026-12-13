@@ -14,7 +14,7 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from models.base import ComfyPipeline, ModelWrapper, PreprocessMediaFile, make_contiguous, randomize_parameters
+from models.base import ComfyPipeline, ModelWrapper, make_contiguous, randomize_parameters
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, get_t_distribution, slice_t_distribution, sample_t
 from utils.offloading import ModelOffloader
 import comfy.clip_vision
@@ -128,19 +128,7 @@ class WanPipeline(ComfyPipeline):
         self.t_dist = None
         self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
 
-    def get_preprocess_media_file_fn(self):
-        return PreprocessMediaFile(
-            self.config,
-            support_video=True,
-            framerate=self.framerate,
-            round_height=self.pixels_round_to_multiple,
-            round_width=self.pixels_round_to_multiple,
-        )
-
     # ---------------------------------------------------------------- caching
-
-    def get_dataset_spec(self):
-        return self.default_dataset_spec()
 
     def num_text_encoders(self):
         return 1

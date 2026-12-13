@@ -477,9 +477,6 @@ class SDXLPipeline(BasePipeline):
 
     # ---------------------------------------------------------------- caching
 
-    def get_dataset_spec(self):
-        return self.default_dataset_spec()
-
     def num_text_encoders(self):
         return 0
 

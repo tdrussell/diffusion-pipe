@@ -25,7 +25,7 @@ from accelerate import init_empty_weights
 from accelerate.utils import set_module_tensor_to_device
 
 from dataset_v2.spec import DatasetSpec, LatentEncodeBatch, TextEncodeBatch, TextEncoderSpec
-from models.base import BasePipeline, PreprocessMediaFile, make_contiguous
+from models.base import BasePipeline, make_contiguous
 from models.cosmos_predict2_modeling import MiniTrainDIT
 from utils.common import load_state_dict, AUTOCAST_DTYPE, is_main_process, iterate_safetensors, seeded_cpu_rng
 from utils.offloading import ModelOffloader
@@ -218,7 +218,6 @@ def _compute_text_embeddings(text_encoder, input_ids, attn_mask, is_generic_llm=
 
 class CosmosPredict2Pipeline(BasePipeline):
     name = 'cosmos_predict2'
-    framerate = 16
     # Part of the dataset_v2 cache fingerprints. Bump it when a code change alters what gets cached (latents or text
     # embeddings), so existing caches are recomputed.
     cache_version = 1
@@ -476,23 +475,6 @@ class CosmosPredict2Pipeline(BasePipeline):
         state_dict = {'net.'+k: v for k, v in state_dict.items()}
         safetensors.torch.save_file(state_dict, save_dir / 'model.safetensors', metadata={'format': 'pt'})
 
-    def get_preprocess_media_file_fn(self):
-        return PreprocessMediaFile(
-            self.config,
-            support_video=True,
-            framerate=self.framerate,
-        )
-
-    def get_call_vae_fn(self, vae):
-        def fn(tensor):
-            return self._vae_encode(tensor)
-        return fn
-
-    def get_call_text_encoder_fn(self, text_encoder):
-        def fn(captions, is_video):
-            return self._encode_text(captions)
-        return fn
-
     def _vae_encode(self, tensor):
         """tensor: float [B, 3, F, H, W] in [0, 1]."""
         p = next(self.vae.model.parameters())
@@ -576,7 +558,7 @@ class CosmosPredict2Pipeline(BasePipeline):
         self._vae = None
 
     def _encode_latents(self, batch: LatentEncodeBatch):
-        # uint8 [B, 3, 1, H, W] -> [0, 1], as ToTensor() did for the legacy cache.
+        # uint8 [B, 3, 1, H, W] -> float in [0, 1].
         return self._vae_encode(batch.pixels.float() / 255)
 
     def _load_text_encoder_to(self, device):

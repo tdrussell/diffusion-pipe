@@ -211,9 +211,6 @@ class ChromaPipeline(BasePipeline):
 
     # dataset_v2.
 
-    def get_dataset_spec(self):
-        return self.default_dataset_spec()
-
     def num_text_encoders(self):
         return 1
 

@@ -76,16 +76,12 @@ class Flux2Pipeline(ComfyPipeline):
 
     # ---------------------------------------------------------------- caching
 
-    def get_dataset_spec(self):
-        # References (control_path) are resized to the target size, as the legacy code did.
-        return self.default_dataset_spec()
-
     def num_text_encoders(self):
         return 1
 
     def _spec_encode_latents(self, batch):
-        # References are encoded like the target, into a list per item ([] without references). Caching batches items
-        # whose references have the same count and sizes.
+        # References (resized to the target size, the spec's default ref_sizing) are encoded like the target, into a
+        # list per item ([] without references). Caching batches items whose references have the same count and sizes.
         out = super()._spec_encode_latents(batch)
         ref_latents = [[] for _ in batch.refs]
         for j in range(len(batch.refs[0])):
@@ -94,22 +90,6 @@ class Flux2Pipeline(ComfyPipeline):
                 item_ref_latents.append(ref_latent)
         out['ref_latents'] = ref_latents
         return out
-
-    def get_call_vae_fn(self, vae):
-        """Encodes images; with a second argument (legacy dataset code), also a control image per item."""
-        parent_vae_fn = super().get_call_vae_fn(vae)
-
-        def fn(*args):
-            if len(args) == 1:
-                return parent_vae_fn(args[0])
-            elif len(args) == 2:
-                tensor, control_tensor = args
-                result = parent_vae_fn(tensor)
-                result['control_latents'] = parent_vae_fn(control_tensor)['latents']
-                return result
-            else:
-                raise RuntimeError(f'Unexpected number of args: {len(args)}')
-        return fn
 
     def get_call_text_encoder_fn(self, text_encoder):
         @torch.inference_mode()
@@ -220,9 +200,6 @@ class Flux2Pipeline(ComfyPipeline):
         # zeros, masked out as attention keys. key_mask covers text, image and reference tokens; empty when nothing is
         # masked, so attention runs without a mask.
         ref_latents = inputs.get('ref_latents')
-        if 'control_latents' in inputs:
-            # The legacy dataset code: one reference per item, stacked.
-            ref_latents = [[control_latents] for control_latents in inputs['control_latents']]
         num_refs = [len(item_refs) for item_refs in ref_latents] if ref_latents is not None else [0] * bs
         refs, ref_valid = [], []
         for j in range(max(num_refs)):

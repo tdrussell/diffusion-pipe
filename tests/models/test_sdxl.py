@@ -12,11 +12,9 @@ if not torch.cuda.is_available():
 
 import safetensors.torch  # noqa: E402
 
-from dataset_v2.spec import LatentEncodeBatch  # noqa: E402
 from models import sdxl  # noqa: E402
 from tests.models.dataset_path import cache_and_load, check_spec_pickles, encode_like_dataset_v2, write_image_dataset  # noqa: E402
 from tests.models.image_model_tests import BATCH_SIZE, CAPTIONS, NOT_LOADED  # noqa: E402
-from tests.models.legacy_differential import preprocess_legacy_and_v2  # noqa: E402
 from tests.models.saving import _save, save_full_model  # noqa: E402
 from tests.models.training_step import (  # noqa: E402
     CHECKPOINT_CONFIGS, check_gradients, check_pipeline_stage_boundaries, run_forward, run_micro_batch, run_training_step,
@@ -207,21 +205,6 @@ def test_spec():
     spec = model.get_dataset_spec()
     assert spec.text_encoders == [] and not spec.supports_video
     check_spec_pickles(model)
-
-
-@torch.no_grad()
-def test_v2_latents_match_legacy(tmp_path):
-    torch.manual_seed(0)
-    model = make_model('lora')
-    legacy, v2 = preprocess_legacy_and_v2(model, tmp_path, (LATENT_W * 8, LATENT_H * 8, 1))
-    spec = model.get_dataset_spec()
-    spec.load_vae('cuda')
-    torch.manual_seed(0)   # the VAE function samples the latent distribution
-    legacy_latents = model.get_call_vae_fn(model.get_vae())(legacy.pixels)['latents'].cpu()
-    torch.manual_seed(0)
-    v2_latents = spec.encode_latents(LatentEncodeBatch(v2.pixels.to('cuda'), [None, None], [[], []], [False] * 2))['latents'].cpu()
-    # float32 VAE: caching divides by 255 on the GPU, a last-bit difference (see the Cosmos-Predict2 test).
-    torch.testing.assert_close(v2_latents, legacy_latents, atol=1e-3, rtol=0)
 
 
 def test_training_step_from_encoders():

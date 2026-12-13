@@ -7,7 +7,7 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from models.base import ComfyPipeline, make_contiguous, maybe_pad, PreprocessMediaFile, randomize_parameters
+from models.base import ComfyPipeline, make_contiguous, maybe_pad, randomize_parameters
 from models.hunyuan_video import repad_text, token_refiner
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift
 from utils.offloading import ModelOffloader
@@ -39,13 +39,7 @@ class HunyuanVideo15Pipeline(ComfyPipeline):
         return [name for name in super().get_target_modules(target_model)
                 if not (last in name and ('.txt_attn.proj' in name or '.txt_mlp.' in name))]
 
-    def get_preprocess_media_file_fn(self):
-        return PreprocessMediaFile(self.config, support_video=True, framerate=self.framerate)
-
     # ---------------------------------------------------------------- caching
-
-    def get_dataset_spec(self):
-        return self.default_dataset_spec()
 
     def num_text_encoders(self):
         return 1

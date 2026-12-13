@@ -12,7 +12,7 @@ import torch.nn.functional as F
 import safetensors
 
 from models.base import (
-    CommonPipeline, ComfyPipeline, make_contiguous, ModelWrapper, PreprocessMediaFile, patch_comfy_vae,
+    CommonPipeline, ComfyPipeline, make_contiguous, ModelWrapper, patch_comfy_vae,
     randomize_parameters, _load_comfy_text_encoder,
 )
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, is_main_process, one_at_a_time
@@ -331,14 +331,7 @@ class LTX2Pipeline(ComfyPipeline):
         return [name for name in super().get_target_modules(target_model)
                 if not any(f'.{m}.' in name for m in AUDIO_BLOCK_MODULES)]
 
-    def get_preprocess_media_file_fn(self):
-        return PreprocessMediaFile(self.config, support_video=True, framerate=self.framerate, round_height=32,
-                                   round_width=32, round_frames=8)
-
     # ---------------------------------------------------------------- caching
-
-    def get_dataset_spec(self):
-        return self.default_dataset_spec()
 
     def num_text_encoders(self):
         return 1

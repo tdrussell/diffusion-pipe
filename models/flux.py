@@ -303,10 +303,6 @@ class FluxPipeline(BasePipeline):
 
     # dataset_v2.
 
-    def get_dataset_spec(self):
-        # References (control_path, Flux Kontext) are resized to the target size, as the legacy code did.
-        return self.default_dataset_spec()
-
     def num_text_encoders(self):
         return 2
 
@@ -333,9 +329,9 @@ class FluxPipeline(BasePipeline):
         return self.get_call_text_encoder_fn(self._text_encoder(i))(batch.captions, batch.is_video)
 
     def _spec_encode_latents(self, batch):
-        # uint8 [B, 3, 1, H, W] -> float [B, 3, H, W] in [0, 1], as the legacy preprocessing made them. References
-        # (Flux Kontext) are encoded the same way, into a list per item ([] without references). Caching batches items
-        # whose references have the same count and sizes.
+        # uint8 [B, 3, 1, H, W] -> float [B, 3, H, W] in [0, 1]. References (Flux Kontext; resized to the target size,
+        # the spec's default ref_sizing) are encoded the same way, into a list per item ([] without references).
+        # Caching batches items whose references have the same count and sizes.
         vae = self.vae
         latents = vae_encode(vae, batch.pixels.float().squeeze(2) / 255)
         ref_latents = [[] for _ in batch.refs]
@@ -420,21 +416,6 @@ class FluxPipeline(BasePipeline):
 
         save_file(flux_sd, save_dir / 'model.safetensors', metadata={"format": "pt"})
 
-    def get_call_vae_fn(self, vae):
-        def fn(*args):
-            if len(args) == 1:
-                tensor = args[0]
-                latents = vae_encode(vae, tensor)
-                return {'latents': latents}
-            elif len(args) == 2:
-                tensor, control_tensor = args
-                latents = vae_encode(vae, tensor)
-                control_latents = vae_encode(vae, control_tensor)
-                return {'latents': latents, 'control_latents': control_latents}
-            else:
-                raise RuntimeError(f'Unexpected number of args: {len(args)}')
-        return fn
-
     def get_call_text_encoder_fn(self, text_encoder):
         # Compared with the Diffusers pipeline's attributes: self.text_encoder etc. would load the encoder.
         p = self.diffusers_pipeline
@@ -517,9 +498,6 @@ class FluxPipeline(BasePipeline):
         # Reference images (Flux Kontext), placed as ComfyUI's default ("offset") method does: position index 1,
         # side by side in a 2D grid of positions that grows along its shorter side.
         ref_latents = inputs.get('ref_latents')
-        if 'control_latents' in inputs:
-            # The legacy dataset code: one reference per item, stacked.
-            ref_latents = [[control_latents] for control_latents in inputs['control_latents']]
         num_refs = [len(item_refs) for item_refs in ref_latents] if ref_latents is not None else [0] * bs
         # Items of a micro-batch can have different numbers of references (dataset directories with and without
         # control_path share buckets). Missing ones are zeros, masked out as attention keys, so each item attends to

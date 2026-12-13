@@ -1,4 +1,4 @@
-"""The per-model tests for image models on the generic dataset spec (CommonPipeline.default_dataset_spec), as a
+"""The per-model tests for image models on the generic dataset spec (CommonPipeline.get_dataset_spec), as a
 class to subclass per model: ComfyImageModelTests (comfy_image_model_tests.py) for ComfyPipeline models (see
 test_z_image.py), ImageModelTests with the hooks below for BasePipeline models (see test_auraflow.py).
 
@@ -9,9 +9,7 @@ test_cosmos_predict2.py describes each test.
 import pytest
 import torch
 
-from dataset_v2.spec import LatentEncodeBatch
 from tests.models.dataset_path import cache_and_load, check_spec_pickles, encode_like_dataset_v2, write_image_dataset
-from tests.models.legacy_differential import check_text_encoder_matches_legacy, preprocess_legacy_and_v2
 from tests.models.saving import check_adapter_saving, check_full_model_saving
 from tests.models.training_step import (
     CHECKPOINT_CONFIGS, check_gradients, check_pipeline_stage_boundaries, run_forward, run_micro_batch,
@@ -53,7 +51,6 @@ class ImageModelTests:
     # test_text_padding_is_invisible_to_diffusion_model's tolerance. bfloat16 rounding differs between sequence
     # lengths, more so for tiny random models with large activations.
     padding_atol = 2e-2
-    float32_vae = False               # the VAE runs in float32 (see test_v2_encoding_matches_legacy)
     # Saved key prefixes. The defaults are ComfyUI's format.
     adapter_key_prefix = 'diffusion_model.'
     adapter_peft_config = True        # PEFT's adapter_config.json is saved next to the adapter
@@ -284,34 +281,6 @@ class ImageModelTests:
             prediction = output[0] if isinstance(output, tuple) else output   # a tuple starts with the prediction
             outputs.append(prediction[0].float())
         torch.testing.assert_close(outputs[0], outputs[1], atol=self.padding_atol, rtol=2e-2)
-
-    @torch.no_grad()
-    def test_v2_encoding_matches_legacy(self, tmp_path):
-        torch.manual_seed(0)
-        model = self.make_model('lora', with_encoders=True)
-        target = (self.latent_w * self.spatial_compression, self.latent_h * self.spatial_compression, 1)
-
-        legacy, v2 = preprocess_legacy_and_v2(model, tmp_path, target)
-        spec = model.get_dataset_spec()
-        spec.load_vae('cuda')
-        # The same seed for both: some VAE functions sample the latent distribution.
-        torch.manual_seed(0)
-        legacy_latents = model.get_call_vae_fn(model.get_vae())(legacy.pixels)['latents'].cpu()
-        batch = LatentEncodeBatch(v2.pixels.to('cuda'), [None, None], [[], []], [False, False])
-        torch.manual_seed(0)
-        v2_latents = spec.encode_latents(batch)['latents'].cpu()
-        if self.float32_vae:
-            # Caching divides by 255 on the GPU, so some float32 pixel values differ in the last bit (see the
-            # Cosmos-Predict2 test): differences around 1e-4, where encoding bugs give orders of magnitude more.
-            torch.testing.assert_close(v2_latents, legacy_latents, atol=1e-3, rtol=0)
-        else:
-            # The VAE function casts pixels to bfloat16, which absorbs those last-bit differences.
-            assert torch.equal(v2_latents, legacy_latents)
-
-        for i, te_spec in enumerate(spec.text_encoders):
-            te_spec.load('cuda')   # on the GPU for both, as caching runs it
-            legacy_te = model.get_call_text_encoder_fn(model.get_text_encoders()[i])(CAPTIONS, [False] * len(CAPTIONS))
-            check_text_encoder_matches_legacy(te_spec, CAPTIONS, legacy_te)
 
     def test_spec_pickles(self):
         # Built as cache_dataset.py builds it: no diffusion model, VAE or text encoder loaded.

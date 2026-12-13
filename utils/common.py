@@ -7,7 +7,6 @@ import os
 
 import torch
 import deepspeed.comm.comm as dist
-import imageio
 from safetensors import safe_open
 
 
@@ -19,10 +18,6 @@ DTYPE_MAP = {
     'float8_e4m3fn': torch.float8_e4m3fn,
     'float8_e5m2': torch.float8_e5m2,
 }
-VIDEO_EXTENSIONS = set()
-for x in imageio.config.video_extensions:
-    VIDEO_EXTENSIONS.add(x.extension)
-    VIDEO_EXTENSIONS.add(x.extension.upper())
 AUTOCAST_DTYPE = None
 
 
@@ -112,14 +107,6 @@ def iterate_safetensors(path):
                 if key.endswith('scale_input') or key.endswith('scale_weight'):
                     raise ValueError('fp8_scaled weights are not supported. Please use bf16 or normal fp8 weights.')
                 yield key, f.get_tensor(key)
-
-
-def round_to_nearest_multiple(x, multiple):
-    return int(round(x / multiple) * multiple)
-
-
-def round_down_to_multiple(x, multiple):
-    return int((x // multiple) * multiple)
 
 
 def time_shift(mu: float, sigma: float, t: torch.Tensor):

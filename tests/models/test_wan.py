@@ -236,10 +236,6 @@ class I2VTests(WanTests):
         loss = run_micro_batch(model, micro_batch)
         assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
 
-    def test_v2_encoding_matches_legacy(self, tmp_path):
-        pytest.skip('compares image preprocessing; image-to-video trains on videos only (covered by TestWanT2V)')
-
-
 class TestWanI2V(I2VTests):
     """Wan 2.1 I2V: CLIP vision features of the first frame."""
     variant = 'wan_i2v'

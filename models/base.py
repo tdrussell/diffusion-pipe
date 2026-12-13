@@ -2,7 +2,6 @@ from functools import partial
 import json
 from pathlib import Path
 import re
-import tarfile
 from collections import defaultdict
 import types
 from utils.submodules import add_submodule_path
@@ -10,26 +9,21 @@ add_submodule_path('ComfyUI')
 
 import peft
 import torch
-import torchaudio
 from torch import nn
 import torch.nn.functional as F
 import safetensors.torch
-import torchvision
-from PIL import Image, ImageOps
-from torchvision import transforms
 import accelerate
 from diffusers import FlowMatchEulerDiscreteScheduler
 from tqdm import tqdm
 
 from dataset_v2.spec import DatasetSpec, LatentEncodeBatch, TextEncodeBatch, TextEncoderSpec
-from utils.common import is_main_process, VIDEO_EXTENSIONS, round_to_nearest_multiple, round_down_to_multiple, AUTOCAST_DTYPE, empty_cuda_cache
+from utils.common import is_main_process, AUTOCAST_DTYPE, empty_cuda_cache
 import comfy.utils
 import comfy.model_patcher
 import comfy.sd
 import comfy.sd1_clip
 from comfy.sd1_clip import SD1Tokenizer
 from comfy import model_management
-from comfy_api.latest import InputImpl
 
 # Avoids using comfy_kitchen RoPE implementations that don't have backward defined
 model_management.in_training = True
@@ -57,180 +51,6 @@ model_management.EXTRA_RESERVED_VRAM = 2000 * 1024 * 1024
 
 def make_contiguous(*values):
     return tuple(x.contiguous() if torch.is_tensor(x) else x for x in values)
-
-
-def convert_crop_and_resize(pil_img, width_and_height):
-    if pil_img.mode not in ['RGB', 'RGBA'] and 'transparency' in pil_img.info:
-        pil_img = pil_img.convert('RGBA')
-
-    # add white background for transparent images
-    if pil_img.mode == 'RGBA':
-        canvas = Image.new('RGBA', pil_img.size, (255, 255, 255))
-        canvas.alpha_composite(pil_img)
-        pil_img = canvas.convert('RGB')
-    else:
-        pil_img = pil_img.convert('RGB')
-
-    return ImageOps.fit(pil_img, width_and_height)
-
-
-class PreprocessMediaFile:
-    def __init__(self, config, support_video=False, support_audio=False, framerate=None, audio_sample_rate=None, round_height=16, round_width=16, round_frames=4):
-        self.config = config
-        self.video_clip_mode = config.get('video_clip_mode', 'single_beginning')
-        print(f'using video_clip_mode={self.video_clip_mode}')
-        self.pil_to_tensor = transforms.Compose([transforms.ToTensor()])
-        self.support_video = support_video
-        self.support_audio = support_audio
-        if self.support_audio:
-            self.support_video = True
-        self.framerate = framerate
-        print(f'using framerate={self.framerate}')
-        self.audio_sample_rate = audio_sample_rate
-        print(f'using audio_sample_rate={self.audio_sample_rate}')
-        self.round_height = round_height
-        self.round_width = round_width
-        self.round_frames = round_frames
-        if self.support_video:
-            assert self.framerate
-        if self.support_audio:
-            assert self.audio_sample_rate
-        self.tarfile_map = {}
-
-    def __del__(self):
-        for tar_f in self.tarfile_map.values():
-            tar_f.close()
-
-    def align_frames(self, frames):
-        return round_down_to_multiple(frames - 1, self.round_frames) + 1
-
-    # Resamples video tensor to convert to self.framerate
-    def convert_framerate(self, video: torch.Tensor, source_fps: float):
-        num_frames = video.shape[0]
-        max_frame_index = num_frames - 1
-        new_num_frames = int(num_frames * self.framerate / source_fps)
-        frames_to_sample = torch.linspace(0, max_frame_index, new_num_frames).to(torch.int32)
-        return video[frames_to_sample]
-
-    def convert_audio_sample_rate(self, audio: torch.Tensor, source_sample_rate: int):
-        if source_sample_rate != self.audio_sample_rate:
-            audio = torchaudio.functional.resample(audio, source_sample_rate, self.audio_sample_rate)
-        return audio
-
-    def extract_clips(self, video, audio, target_frames, video_clip_mode):
-        # video is (channels, num_frames, height, width)
-        frames = video.shape[1]
-        if frames < target_frames:
-            # Dataset code has long since required a 1-to-1 mapping (assert checked). So just fail here if this ever happens (I think maybe it can't happen anymore).
-            raise ValueError(f'video with shape {video.shape} has less frames ({frames}) than the target_frames {target_frames}')
-
-        if audio is not None:
-            target_audio_samples = int(target_frames / self.framerate * self.audio_sample_rate)
-            # TODO: can we handle this better? Probably caused by rounding, variable frame rate, framerate conversion, audio track that is a tiny bit too short in the underlying video, etc.
-            if audio.shape[-1] < target_audio_samples:
-                print(f'WARNING: audio length {audio.shape[-1]} is shorter than the required {target_audio_samples}. This can rarely happen. Padding with silence.')
-                audio = F.pad(audio, (0, target_audio_samples - audio.shape[-1]))
-
-        if video_clip_mode == 'single_beginning':
-            if audio is not None:
-                audio = audio[:, :, :target_audio_samples]
-            return [(video[:, :target_frames, ...], audio)]
-        elif video_clip_mode == 'single_middle':
-            if audio is not None:
-                audio_start = int((audio.shape[-1] - target_audio_samples) / 2)
-                audio = audio[:, :, audio_start:audio_start+target_audio_samples]
-            start = int((frames - target_frames) / 2)
-            assert frames-start >= target_frames
-            return [(video[:, start:start+target_frames, ...], audio)]
-        # elif video_clip_mode == 'multiple_overlapping':
-        #     # Extract multiple clips so we use the whole video for training.
-        #     # The clips might overlap a little bit. We never cut anything off the end of the video.
-        #     num_clips = ((frames - 1) // target_frames) + 1
-        #     start_indices = torch.linspace(0, frames-target_frames, num_clips).int()
-        #     return [video[:, i:i+target_frames, ...] for i in start_indices]
-        else:
-            raise NotImplementedError(f'video_clip_mode={video_clip_mode} is not recognized')
-
-    def __call__(self, spec, mask_filepath, size_bucket=None):
-        extension = Path(spec[1]).suffix
-        is_video = (extension in VIDEO_EXTENSIONS)
-
-        if spec[0] is None:
-            tar_f = None
-            filepath_or_file = str(spec[1])
-        else:
-            tar_filename = spec[0]
-            if tar_filename not in self.tarfile_map:
-                self.tarfile_map[tar_filename] = tarfile.TarFile(tar_filename)
-            tar_f = self.tarfile_map[tar_filename]
-            filepath_or_file = tar_f.extractfile(str(spec[1]))
-
-        audio = None
-        if is_video:
-            assert self.support_video
-            comfy_video = InputImpl.VideoFromFile(filepath_or_file)
-            components = comfy_video.get_components()
-            video = components.images  # [f, h, w, c]
-            video = video.movedim(-1, 1)  # need [f, c, h, w]
-            video = self.convert_framerate(video, float(components.frame_rate))
-            num_frames, _, height, width = video.shape
-            if self.support_audio and components.audio is not None:
-                audio = components.audio['waveform']
-                sample_rate = components.audio['sample_rate']
-                audio = self.convert_audio_sample_rate(audio, sample_rate)
-        else:
-            num_frames = 1
-            pil_img = Image.open(filepath_or_file)
-            height, width = pil_img.height, pil_img.width
-            video = [pil_img]
-
-        if size_bucket is not None:
-            size_bucket_width, size_bucket_height, size_bucket_frames = size_bucket
-        else:
-            size_bucket_width, size_bucket_height, size_bucket_frames = width, height, num_frames
-
-        height_rounded = round_to_nearest_multiple(size_bucket_height, self.round_height)
-        width_rounded = round_to_nearest_multiple(size_bucket_width, self.round_width)
-        frames_rounded = self.align_frames(size_bucket_frames)
-        resize_wh = (width_rounded, height_rounded)
-
-        if mask_filepath:
-            mask_img = Image.open(mask_filepath).convert('RGB')
-            img_hw = (height, width)
-            mask_hw = (mask_img.height, mask_img.width)
-            if mask_hw != img_hw:
-                raise ValueError(
-                    f'Mask shape {mask_hw} was not the same as image shape {img_hw}.\n'
-                    f'Image path: {spec[1]}\n'
-                    f'Mask path: {mask_filepath}'
-                )
-            mask_img = ImageOps.fit(mask_img, resize_wh)
-            mask = torchvision.transforms.functional.to_tensor(mask_img)[0].to(torch.float16)  # use first channel
-        else:
-            mask = None
-
-        resized_video = torch.empty((num_frames, 3, height_rounded, width_rounded))
-        for i, frame in enumerate(video):
-            if not isinstance(frame, Image.Image):
-                frame = torchvision.transforms.functional.to_pil_image(frame)
-            cropped_image = convert_crop_and_resize(frame, resize_wh)
-            tmp = self.pil_to_tensor(cropped_image)
-            resized_video[i, ...] = tmp
-
-        if hasattr(filepath_or_file, 'close'):
-            filepath_or_file.close()
-
-        if not self.support_video:
-            return [(resized_video.squeeze(0), None, mask)]
-
-        # (num_frames, channels, height, width) -> (channels, num_frames, height, width)
-        resized_video = torch.permute(resized_video, (1, 0, 2, 3))
-        if not is_video:
-            return [(resized_video, None, mask)]
-        else:
-            items = self.extract_clips(resized_video, audio, frames_rounded, self.video_clip_mode)
-            assert len(items) <= 1  # only support 0 or 1 extracted clip; dataset limitation
-            return [(item[0], item[1], mask) for item in items]
 
 
 # shared functionality between BasePipeline and ComfyPipeline
@@ -366,11 +186,11 @@ class CommonPipeline:
     def free_vae_and_te(self):
         pass
 
-    # dataset_v2 (design_docs/dataset_v2_design_doc.md §10). default_dataset_spec() builds the spec from the legacy
-    # hooks get_call_vae_fn / get_call_text_encoder_fn, for image and video models; a model opts in with
-    # `def get_dataset_spec(self): return self.default_dataset_spec()` (train.py and cache_dataset.py use dataset_v2
-    # for models that have get_dataset_spec). The spec's callables are methods of this object, which is pickled into
-    # the caching processes (one per GPU), so it must pickle without its weights: VAE and text encoders load lazily.
+    # The dataset spec (dataset_v2, design_docs/dataset_v2_design_doc.md §10). get_dataset_spec() builds a generic one
+    # on get_call_vae_fn / get_call_text_encoder_fn, for image and video models; models override what they need more
+    # of (references, audio, uncached text encoders). The spec's callables are methods of this object, which is pickled
+    # into the caching processes (one per GPU), so it must pickle without its weights: VAE and text encoders load
+    # lazily.
 
     # Part of the cache fingerprints. Bump it in a model when a code change alters what gets cached (latents or text
     # embeddings), so existing caches are recomputed.
@@ -387,7 +207,7 @@ class CommonPipeline:
                 'or set the micro-batch size to 1 (micro_batch_size_per_gpu, or image_micro_batch_size_per_gpu if set).'
             )
 
-    def default_dataset_spec(self):
+    def get_dataset_spec(self):
         # A video model (framerate set) caches videos too, at its framerate and frame rounding.
         video = self.framerate is not None
         latent_options = {'round': self.pixels_round_to_multiple}
@@ -455,9 +275,8 @@ class CommonPipeline:
         _unload_component(self.get_vae())
 
     def _spec_encode_latents(self, batch: LatentEncodeBatch):
-        # uint8 [B, 3, F, H, W] -> float in [0, 1], as the legacy preprocessing (ToTensor()) made them. A VAE that
-        # takes frames gets them [B, 3, F, H, W] (images as one frame), as the legacy preprocessing with support_video
-        # made them; others get images [B, 3, H, W].
+        # uint8 [B, 3, F, H, W] -> float in [0, 1]. A VAE that takes frames gets them [B, 3, F, H, W] (images as one
+        # frame); others get images [B, 3, H, W].
         pixels = batch.pixels.float() / 255
         if not self.vae_takes_frames():
             pixels = pixels.squeeze(2)
@@ -548,9 +367,6 @@ class BasePipeline(CommonPipeline):
     def save_model(self, save_dir, diffusers_sd):
         raise NotImplementedError()
 
-    def get_preprocess_media_file_fn(self):
-        return PreprocessMediaFile(self.config, support_video=False)
-
     def get_call_text_encoder_fn(self, text_encoder):
         raise NotImplementedError()
 
@@ -559,9 +375,6 @@ class BasePipeline(CommonPipeline):
 
     def to_layers(self):
         raise NotImplementedError()
-
-    def model_specific_dataset_config_validation(self, dataset_config):
-        pass
 
     # Get param groups that will be passed into the optimizer. Models can override this, e.g. SDXL
     # supports separate learning rates for unet and text encoders.
@@ -1029,9 +842,6 @@ class ComfyPipeline(CommonPipeline):
     def save_model(self, save_dir, sd):
         safetensors.torch.save_file(sd, save_dir / 'model.safetensors', metadata={'format': 'pt'})
 
-    def get_preprocess_media_file_fn(self):
-        return PreprocessMediaFile(self.config, support_video=False)
-
     def get_call_text_encoder_fn(self, text_encoder):
         te_idx = None
         for i, te in enumerate(self.text_encoders):
@@ -1097,9 +907,6 @@ class ComfyPipeline(CommonPipeline):
 
     def to_layers(self):
         raise NotImplementedError()
-
-    def model_specific_dataset_config_validation(self, dataset_config):
-        pass
 
     # Get param groups that will be passed into the optimizer. Models can override this, e.g. SDXL
     # supports separate learning rates for unet and text encoders.

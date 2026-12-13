@@ -7,7 +7,7 @@ import torch.nn.functional as F
 from einops import rearrange
 import peft
 
-from models.base import ComfyPipeline, make_contiguous, PreprocessMediaFile, randomize_parameters
+from models.base import ComfyPipeline, make_contiguous, randomize_parameters
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, is_main_process
 from utils.offloading import ModelOffloader
 import comfy.latent_formats
@@ -42,19 +42,6 @@ class Krea2Pipeline(ComfyPipeline):
                 if isinstance(submodule, nn.Linear):
                     target_modules.add(full_submodule_name)
         return list(target_modules)
-
-    def get_preprocess_media_file_fn(self):
-        return PreprocessMediaFile(
-            self.config,
-            # Qwen-Image VAE, so the latents need to be 5D with 1 frame
-            support_video=True,
-            framerate=16,  # doesn't matter but has to be set
-        )
-
-    def get_dataset_spec(self):
-        # An image model with a video VAE: latents are [C, 1, H, W] (the base class keeps the frame axis for video
-        # VAEs).
-        return self.default_dataset_spec()
 
     # Randomly initialized components for tests (see ComfyPipeline._init_random_diffusion_model).
 

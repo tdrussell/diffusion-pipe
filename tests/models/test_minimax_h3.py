@@ -61,7 +61,6 @@ class MinimaxTests(ComfyImageModelTests):
     spatial_compression = 16
     latent_frames = 1
     text_dim = TEXT_DIM
-    float32_vae = True   # pixels go to the VAE as float32 (it works in float16 or float32)
     dit_overrides = {}
 
     def init_random_diffusion_model(self, model):

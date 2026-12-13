@@ -6,7 +6,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from dataset_v2.spec import RefSizing
-from models.base import ComfyPipeline, PreprocessMediaFile, make_contiguous, randomize_parameters
+from models.base import ComfyPipeline, make_contiguous, randomize_parameters
 from models.hunyuan_video import repad_text
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift
 from utils.offloading import ModelOffloader
@@ -92,14 +92,10 @@ class QwenImagePipeline(ComfyPipeline):
         return [name for name in super().get_target_modules(target_model)
                 if not (name.startswith(last) and ('.attn.to_add_out' in name or '.txt_mlp.' in name))]
 
-    def get_preprocess_media_file_fn(self):
-        # Legacy dataset code. A video VAE: latents are 5D, with 1 frame.
-        return PreprocessMediaFile(self.config, support_video=True, framerate=1)
-
     # ---------------------------------------------------------------- caching
 
     def get_dataset_spec(self):
-        spec = self.default_dataset_spec()
+        spec = super().get_dataset_spec()
         if self.edit_mode is not None:
             # References are sized as ComfyUI's edit node of edit_mode sizes them, independent of the target.
             spec.ref_sizing = EDIT_MODES[self.edit_mode]['latent']

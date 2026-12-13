@@ -52,9 +52,6 @@ class ZImagePipeline(ComfyPipeline):
         self.latent_format = comfy.latent_formats.Flux()
         self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
 
-    def get_dataset_spec(self):
-        return self.default_dataset_spec()
-
     # Randomly initialized components for tests (see ComfyPipeline._init_random_diffusion_model).
 
     def init_random_diffusion_model(self, **unet_config_overrides):
