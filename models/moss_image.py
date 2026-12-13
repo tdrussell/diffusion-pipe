@@ -275,6 +275,9 @@ class InitialLayer(nn.Module):
         return getattr(self.model[0], name)
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
+    # The image RoPE depends on each caption's length (a Python value from the mask), so compiling would recompile for
+    # every new combination of lengths until the recompile limit. Little compute here (two text blocks).
+    @torch.compiler.disable
     def forward(self, inputs):
         x, timestep, context, context_mask = inputs
 
