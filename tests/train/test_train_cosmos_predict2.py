@@ -150,6 +150,14 @@ def test_fails_without_cache(tmp_path):
     assert 'trainable params' not in log, 'the error should come before the diffusion model is loaded'
 
 
+def test_caching_flags_point_to_cache_dataset(tmp_path):
+    # train.py's former caching flags are kept only to say where caching went.
+    config_path = write_toml(tmp_path / 'config.toml', make_config(tmp_path, 'anima', 'lora'))
+    returncode, log = launch_train(config_path, tmp_path / 'train.log', extra_args=['--regenerate_cache'])
+    assert returncode != 0, 'train.py accepted --regenerate_cache'
+    assert '--regenerate_cache: train.py no longer caches the dataset' in log and 'cache_dataset.py --config' in log, log[-3000:]
+
+
 two_gpus = pytest.mark.skipif(torch.cuda.device_count() < 2, reason='needs 2 GPUs')
 
 

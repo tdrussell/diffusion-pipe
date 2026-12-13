@@ -72,7 +72,7 @@ def _fail(what, returncode, log, log_path):
     raise AssertionError(f'{what} failed (exit {returncode}). Full log: {log_path}\n...\n{tail}')
 
 
-def launch_train(config_path, log_path, num_gpus=1, resume=False, timeout=900):
+def launch_train(config_path, log_path, num_gpus=1, resume=False, timeout=900, extra_args=()):
     """Launch `deepspeed train.py` from the repo root and wait. Returns (exit code or 'timeout', log text)."""
     deepspeed_bin = Path(sys.executable).parent / 'deepspeed'
     port = str(free_port())
@@ -84,6 +84,7 @@ def launch_train(config_path, log_path, num_gpus=1, resume=False, timeout=900):
     ]
     if resume:
         cmd.append('--resume_from_checkpoint')
+    cmd.extend(extra_args)
     return _run_logged(cmd, log_path, timeout)
 
 
