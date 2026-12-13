@@ -24,12 +24,7 @@ def spec_from_training_config(config: dict):
     # Normalize the way train.py does, and set AUTOCAST_DTYPE before the model module is imported.
     config = normalize_config(config)
     common.AUTOCAST_DTYPE = config['model']['dtype']
-    cls = get_model_class(model_type)
-    if not hasattr(cls, 'get_dataset_spec'):
-        raise NotImplementedError(
-            f'Model type {model_type!r} ({cls.__name__}) does not implement get_dataset_spec() yet, so it cannot be '
-            'used with cache_dataset.py. train.py caches the dataset itself for this model.')
-    return cls(config).get_dataset_spec()
+    return get_model_class(model_type)(config).get_dataset_spec()
 
 
 def plain(obj):

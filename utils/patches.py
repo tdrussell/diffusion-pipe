@@ -23,8 +23,6 @@ except ModuleNotFoundError:
     from torch import inf
 from deepspeed.accelerator import get_accelerator
 
-from . import reduction
-
 from comfy.ldm.flux.layers import DoubleStreamBlock, SingleStreamBlock, apply_mod
 from comfy.ldm.flux.math import attention
 
@@ -409,9 +407,6 @@ def apply_patches():
     # reallocated when the requested dtype differs, otherwise int64 tensors in the inter-stage tuple
     # get corrupted to float on middle stages and the grad send/recv counts diverge -> NCCL deadlock.
     PipelineEngine._allocate_or_extend_buffers = _allocate_or_extend_buffers
-
-    # Efficiently send Tensors across Queues and Pipes when using the third-party multiprocess library.
-    reduction.init_reductions()
 
     # Remove pin_memory=True which is causing failures in some cases when using torch compile.
     torch._inductor.runtime.triton_heuristics.CachingAutotuner.copy_args_to_cpu_if_needed = copy_args_to_cpu_if_needed

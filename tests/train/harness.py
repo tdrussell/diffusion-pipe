@@ -1,6 +1,6 @@
 """Model-agnostic helpers for end-to-end tests that run train.py under the deepspeed launcher.
 
-The tests run in a subprocess exactly as a user would launch training (and caching, for dataset_v2), so they cover
+The tests run in a subprocess exactly as a user would cache the dataset and launch training, so they cover
 config handling, dataset caching, the dataloader, DeepSpeed, eval, saving, and checkpoint resume. Models are built
 from the test-only `[model.random_init]` config key, so no weight files are needed.
 """
@@ -96,7 +96,7 @@ def run_train(config_path, log_path, num_gpus=1, resume=False, timeout=900):
 
 
 def run_cache(config_path, log_path, num_gpus=1, timeout=600):
-    """Run `python cache_dataset.py` (dataset_v2 caching) from the repo root on num_gpus GPUs, and fail the test with
+    """Run `python cache_dataset.py` from the repo root on num_gpus GPUs, and fail the test with
     the log tail if it fails. Returns the full log text."""
     cmd = [sys.executable, 'cache_dataset.py', '--config', str(config_path), '--num_gpus', str(num_gpus)]
     returncode, log = _run_logged(cmd, log_path, timeout)

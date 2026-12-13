@@ -66,7 +66,7 @@ def normalize_config(raw_config: dict) -> dict:
     """A normalized copy of a training config as loaded from TOML; `raw_config` is left unchanged.
 
     The JSON round trip turns inline TOML tables (which aren't picklable) into plain dicts: the config ends up in
-    objects that are sent to other processes (legacy caching workers, dataset_v2 caching processes).
+    objects that are sent to other processes (the dataset_v2 caching processes).
     """
     config = json.loads(json.dumps(raw_config))
     set_config_defaults(config)
