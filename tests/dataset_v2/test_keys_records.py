@@ -120,6 +120,27 @@ def test_unbatch():
         records.unbatch({'b': [1]}, 3)
 
 
+def test_strip_padding():
+    emb = torch.arange(12.).reshape(4, 3)
+    pairs = (('emb', 'mask'),)
+    # Padding at the end or at the start: only the masked-in rows are kept, in order. Other keys are untouched.
+    for mask, rows in ([1, 1, 0, 0], [0, 1]), ([0, 0, 1, 1], [2, 3]):
+        out = records.strip_padding({'emb': emb, 'mask': torch.tensor(mask), 'other': 'x'}, pairs)
+        assert torch.equal(out['emb'], emb[rows]) and torch.equal(out['mask'], torch.ones(2, dtype=torch.int64))
+        assert out['other'] == 'x'
+    # Nothing to strip: the same tensors.
+    full = {'emb': emb, 'mask': torch.ones(4, dtype=torch.bool)}
+    assert records.strip_padding(full, pairs)['emb'] is emb
+    # All padding (e.g. HunyuanVideo 1.5's ByT5 embeddings of a caption without quoted text): empty.
+    assert records.strip_padding({'emb': emb, 'mask': torch.zeros(4)}, pairs)['emb'].shape == (0, 3)
+    with pytest.raises(ValueError, match="'mask'"):
+        records.strip_padding({'emb': emb}, pairs)
+    with pytest.raises(ValueError, match='its mask'):
+        records.strip_padding({'emb': emb, 'mask': torch.ones(3)}, pairs)
+    with pytest.raises(ValueError, match='its mask'):
+        records.strip_padding({'emb': emb, 'mask': torch.ones(1, 4)}, pairs)
+
+
 def test_reserved_keys():
     with pytest.raises(ValueError, match='mask'):
         records.check_output_keys({'mask': 1}, 'latents')

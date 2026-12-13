@@ -86,3 +86,13 @@ gets round(F * 5 / 3) audio latent frames, also for a single frame. Training pac
 every image, without audio tokens (as the legacy code did), a sequence the model never sees at inference. The
 alternative is silent audio (the encoded zero waveform), which teaches the model that such videos are silent. Which
 is better for videos that merely lack a track is open. Found 2026-12-12, not acted on.
+
+## MiniMax H3 tests: the tiny random audio VAE writes NaN into some cached audio latent frames
+
+In `tests/models/test_minimax_h3.py::TestMinimaxH3Curve::test_video_dataset_path`, the cached audio latents of the
+video with audio (32 channels x 2 x 37 frames) are NaN in frames 31, 32 and 35, in every channel, on every run. The
+`TestMinimaxH3` variant, whose random weights differ, has none. The test passes only because the random window of audio
+frames the micro-batch takes misses them: drawing one more random number before loading moves the window onto them,
+and `assert torch.isfinite(audio).all()` fails. Not known whether it is an artifact of random weights (activations
+overflowing) or something in the audio encoding path (the waveform's end, a log of zero) that real weights could hit
+too. Found 2026-12-13, not acted on.

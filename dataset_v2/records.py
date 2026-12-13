@@ -139,6 +139,29 @@ def unbatch(outputs: dict, batch_size: int, what: str = 'model output') -> list[
     return result
 
 
+def strip_padding(rec: dict, padding_masks, what: str = 'model output') -> dict:
+    """One item's encoder output without its padding: for each (embeddings key, mask key) pair, the embeddings [L, ...]
+    and mask [L] cut to the positions where the mask is nonzero (wherever the padding is, start or end)."""
+    rec = dict(rec)
+    for emb_key, mask_key in padding_masks:
+        for k in (emb_key, mask_key):
+            if k not in rec:
+                raise ValueError(f'{what}: padding_masks names key {k!r}, which the output lacks')
+        emb, mask = rec[emb_key], rec[mask_key]
+        if not (torch.is_tensor(emb) and torch.is_tensor(mask) and mask.dim() == 1 and emb.dim() >= 1
+                and emb.shape[0] == mask.shape[0]):
+            raise ValueError(f'{what}: {emb_key!r} must be a tensor [L, ...] and {mask_key!r} its mask [L]; got '
+                             f'{_describe(emb)} and {_describe(mask)}')
+        keep = mask != 0
+        if not keep.all():
+            rec[emb_key], rec[mask_key] = emb[keep.to(emb.device)], mask[keep]
+    return rec
+
+
+def _describe(v):
+    return f'shape {tuple(v.shape)}' if torch.is_tensor(v) else type(v).__name__
+
+
 def check_output_keys(outputs: dict, what: str, other_keys=()):
     for k in outputs:
         if k in RESERVED_KEYS:

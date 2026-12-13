@@ -519,6 +519,7 @@ class TextEncoderSpec:
     ref_sizing: RefSizing | None = None
     depends_on_resolution: bool = False
     cached: bool = True                # False: not cached; the model encodes raw captions at train time (trainable TE)
+    padding_masks: tuple = ()          # (embeddings key, mask key) pairs: cache only the tokens the mask marks
 
 @dataclass
 class DatasetSpec:
@@ -534,6 +535,8 @@ class DatasetSpec:
     ref_sizing: RefSizing = RefSizing('match_target')
     text_encoders: list[TextEncoderSpec] = field(default_factory=list)
 ```
+
+Text encoders encode captions in batches, padded to the longest. A text encoder that returns a mask marking each caption's tokens declares the pair in `padding_masks`, and caching stores each item's embeddings cut to those tokens (`records.strip_padding`), with the mask then all ones. Without it, an item's cached embeddings would carry the padding of whichever batch it was encoded in, and every training step would compute on it (padded text tokens cost about as much as real ones: MOSS-Image at 512px, 100 vs 400 text tokens per image, is 1.71 vs 2.22 s per step). Models that pad every caption to a fixed length, without a mask, declare nothing. `ComfyPipeline` declares `(text_embeds_<i>, attention_mask_<i>)`, which every ComfyUI-based model returns, and includes the pairs in the text encoder fingerprint.
 
 Spec validation (at load): a text encoder with `uses_refs` must set `ref_sizing`, and `ref_sizing = match_target` requires `depends_on_resolution=True`, because match-target references depend on the target size, which is only in the TE key via `res_part`.
 

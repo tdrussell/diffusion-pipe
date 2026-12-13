@@ -43,6 +43,10 @@ class TextEncoderSpec:
     ref_sizing: RefSizing | None = None
     depends_on_resolution: bool = False
     cached: bool = True                # False: not cached; the model encodes raw captions at train time
+    # (embeddings key, mask key) pairs of encode's output: embeddings [L, ...] per item and a mask [L] marking the
+    # caption's tokens. Captions are encoded in batches padded to the longest; caching stores each item's embeddings
+    # cut to the tokens its mask marks (and the mask, then all ones), not the padding (records.strip_padding).
+    padding_masks: tuple = ()
 
 
 @dataclass

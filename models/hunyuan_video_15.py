@@ -50,6 +50,9 @@ class HunyuanVideo15Pipeline(ComfyPipeline):
     def num_text_encoders(self):
         return 1
 
+    def text_padding_masks(self, i):
+        return (*super().text_padding_masks(i), ('byt5_embeds_0', 'byt5_attention_mask_0'))
+
     def get_call_text_encoder_fn(self, text_encoder):
         @torch.inference_mode()
         def fn(captions: list[str], is_video: list[bool]):

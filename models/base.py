@@ -393,17 +393,20 @@ class CommonPipeline:
         latent_options = {'round': self.pixels_round_to_multiple}
         if video:
             latent_options.update(framerate=self.framerate, round_frames=self.round_frames)
-        text_encoders = [
-            TextEncoderSpec(
+        text_encoders = []
+        for i in range(self.num_text_encoders()):
+            padding_masks = self.text_padding_masks(i)
+            # Caches from before the padding was stripped don't match.
+            fp_options = {'padding_masks': padding_masks} if padding_masks else {}
+            text_encoders.append(TextEncoderSpec(
                 # Store folder te_<i>_<name>. Names must differ; the first keeps the name it had when models had one.
                 name='text_encoder' if i == 0 else f'text_encoder_{i + 1}',
-                fingerprint=self.dataset_cache_fingerprint(f'text_encoder_{i}'),
+                fingerprint=self.dataset_cache_fingerprint(f'text_encoder_{i}', **fp_options),
                 load=partial(self._spec_load_text_encoder, i),
                 unload=partial(self._spec_unload_text_encoder, i),
                 encode=partial(self._spec_encode_text, i),
-            )
-            for i in range(self.num_text_encoders())
-        ]
+                padding_masks=padding_masks,
+            ))
         return DatasetSpec(
             model_name=self.name,
             latent_fingerprint=self.dataset_cache_fingerprint('vae', **latent_options),
@@ -421,6 +424,11 @@ class CommonPipeline:
     def num_text_encoders(self):
         # Override in models whose get_text_encoders() loads them: the spec is built in processes that never encode.
         return len(self.get_text_encoders())
+
+    def text_padding_masks(self, i):
+        """TextEncoderSpec.padding_masks for text encoder i: the (embeddings key, mask key) pairs of its output whose
+        padding the cache leaves out. Empty by default: some models pad every caption to a fixed length, without a mask."""
+        return ()
 
     def dataset_cache_fingerprint(self, component, **options):
         """Everything that determines a component's cached outputs (D4 in DATASET_V2_MIGRATION.md): the model,
@@ -914,6 +922,11 @@ class ComfyPipeline(CommonPipeline):
         if isinstance(state.get('latent_format'), type):
             state['latent_format'] = state['latent_format']()
         self.__dict__.update(state)
+
+    def text_padding_masks(self, i):
+        # Every ComfyPipeline text encoder function returns text_embeds_<i> with attention_mask_<i>, which marks the
+        # caption's tokens (tests/models: test_text_padding_is_invisible_to_text_encoder).
+        return ((f'text_embeds_{i}', f'attention_mask_{i}'),)
 
     def cache_fingerprint_options(self, component):
         if component == 'vae':

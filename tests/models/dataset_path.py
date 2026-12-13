@@ -89,4 +89,18 @@ def cache_and_load(model, root, dataset_top, directory, micro_batch_size, gradie
     run_caching([ds_cfg], spec, opts, num_procs=1, device_type='cuda')
     batch_cfg = BatchConfig(micro_batch_size, None, gradient_accumulation_steps, 1)
     dataset = TrainingDataset(ds_cfg, without_callables(spec), batch_cfg, iteration_order_dir=str(root / 'orders'))
+    check_no_cached_text_padding(dataset, spec)
     return TrainerDataLoader(dataset, model, NO_PIPELINE_ENGINE, gradient_accumulation_steps)
+
+
+def check_no_cached_text_padding(dataset, spec):
+    """The text embeddings the spec declares with a mask (TextEncoderSpec.padding_masks) are cached without padding,
+    though captions are encoded in batches padded to the longest. Leaves the RNG state as it was, so that the test's
+    loading and training draw what they would without this check."""
+    pairs = [pair for te in spec.text_encoders for pair in te.padding_masks]
+    with torch.random.fork_rng(devices=[]):
+        for g in range(dataset.n_examples):
+            example = dataset.load_example(g)
+            for emb_key, mask_key in pairs:
+                emb, mask = example[emb_key], example[mask_key]
+                assert mask.dim() == 1 and len(emb) == len(mask) and bool(mask.all()), (emb_key, emb.shape, mask)

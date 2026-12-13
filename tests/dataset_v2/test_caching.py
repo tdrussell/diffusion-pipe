@@ -76,6 +76,25 @@ def test_end_to_end(testdata, tmp_path, nprocs):
     assert torch.equal(t.get_uncond_record(0, False)['te_emb'], fake_te_embedding(''))
 
 
+@pytest.mark.parametrize('te', ['padded', 'padded_left'])
+def test_text_embeddings_cached_without_padding(testdata, tmp_path, te):
+    # Captions of different lengths are encoded in one batch, padded to the longest; the cache keeps each caption's
+    # own tokens (TextEncoderSpec.padding_masks).
+    log = CallLog(str(tmp_path / 'calls'))
+    spec = make_spec(log.path, tes=(te,))
+    ds = ds_config(testdata, AR, [{'path': 'images', 'mask_path': 'masks'}])
+    cache(ds, spec)
+    t = tds(ds, spec, tmp_path)
+    examples = all_examples(t) + [t.get_uncond_record(0, False)]
+    lengths = set()
+    for ex in examples:
+        emb = fake_te_embedding(ex.get('caption', ''))
+        assert torch.equal(ex['padte_emb'], emb)
+        assert torch.equal(ex['padte_mask'], torch.ones(len(emb), dtype=torch.int64))
+        lengths.add(len(emb))
+    assert len(lengths) > 1, 'the captions must differ in length for the batch to be padded'
+
+
 def test_two_ranks_same_plan(testdata, tmp_path):
     import shutil
     spec = make_spec(str(tmp_path / 'calls'))

@@ -107,6 +107,28 @@ class FakeTE:
         }
 
 
+class FakePaddedTE(FakeTE):
+    """Like a real text encoder: a batch's embeddings padded to its longest caption (with nonzero values, at the end
+    or at the start), and a mask marking each caption's tokens. Declare padding_masks=PADDED_TE_PADDING_MASKS."""
+
+    def __init__(self, log_path, name='padte', salt='', pad_left=False):
+        super().__init__(log_path, name, salt)
+        self.pad_left = pad_left
+
+    def encode(self, batch):
+        self.log.write(self.name, len(batch.captions))
+        embs = [fake_te_embedding(c, v, self.salt) for c, v in zip(batch.captions, batch.is_video)]
+        n = max(len(e) for e in embs)
+        out, masks = torch.full((len(embs), n, embs[0].shape[1]), -1.0), torch.zeros(len(embs), n, dtype=torch.int64)
+        for i, e in enumerate(embs):
+            rows = slice(n - len(e), n) if self.pad_left else slice(0, len(e))
+            out[i, rows], masks[i, rows] = e, 1
+        return {f'{self.name}_emb': out, f'{self.name}_mask': masks}
+
+
+PADDED_TE_PADDING_MASKS = (('padte_emb', 'padte_mask'),)
+
+
 class FakeRefTE(FakeTE):
     def encode(self, batch):
         self.log.write(self.name, len(batch.captions))
@@ -146,6 +168,9 @@ def make_spec(log_path, kind='vae', video=False, audio=False, tes=('basic',), mo
                                   ref_sizing=RefSizing('match_target'), depends_on_resolution=True))
         elif t == 'res':
             tspecs.append(te_spec(FakeResTE(log_path, 'reste', te_salt), depends_on_resolution=True))
+        elif t in ('padded', 'padded_left'):
+            tspecs.append(te_spec(FakePaddedTE(log_path, 'padte', te_salt, pad_left=t == 'padded_left'),
+                                  padding_masks=PADDED_TE_PADDING_MASKS))
         elif t == 'uncached':
             tspecs.append(te_spec(FakeTE(log_path, 'trainte', te_salt), cached=False))
         else:

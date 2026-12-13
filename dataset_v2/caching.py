@@ -634,6 +634,7 @@ class RankRunner:
                 records.check_output_keys(out, f'text encoder {i} ({te.name})', other)
                 self.output_keys[kind] = set(out)
             for x, rec in zip(part, records.unbatch(out, len(part), f'text encoder {i}')):
+                rec = records.strip_padding(rec, te.padding_masks, f'text encoder {i} ({te.name})')
                 self.writer(x[0][0]).append(x[0][1], records.encode(rec))
 
     # -------------------------------------------------- plans
