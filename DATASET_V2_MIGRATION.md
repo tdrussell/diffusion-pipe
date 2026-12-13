@@ -1044,8 +1044,7 @@ Only after every model implements `get_dataset_spec()` and the user agrees:
 - Docs:
   - Rewrite `examples/dataset.toml` for v2 keys and update `examples/main_example.toml` (`caching_num_workers`,
     `num_dataloader_workers`, no `uncond_fraction` / `map_num_proc` / `video_clip_mode` in the training config).
-  - README: the training workflow now has a caching step; add a dated "Recent changes" entry (caches must be
-    regenerated, dataset configs changed, runs started before the switch can't be resumed, per D2).
+  - README: user will update the recent changes section. Edit anything else that needs changing.
   - `docs/dataset_v2.md`: drop the "not yet wired into train.py" status line.
   - AGENTS.md: architecture section (`utils/dataset.py`, `utils/cache.py`), the `UNCOND_FRACTION` / `NUM_PROC`
     gotcha, and the cache-affecting-changes gotcha (now: bump the model's `cache_version`).
