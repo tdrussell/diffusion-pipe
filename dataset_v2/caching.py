@@ -601,16 +601,14 @@ class RankRunner:
                 continue
             buf.append((w, refs))
             if len(buf) >= chunk:
-                self._encode_te_chunk(i, te, buf, bs)
-                bar.update(len(buf))
+                self._encode_te_chunk(i, te, buf, bs, bar)
                 buf = []
         if buf:
-            self._encode_te_chunk(i, te, buf, bs)
-            bar.update(len(buf))
+            self._encode_te_chunk(i, te, buf, bs, bar)
         bar.close()
 
     @torch.no_grad()
-    def _encode_te_chunk(self, i, te, buf, bs):
+    def _encode_te_chunk(self, i, te, buf, bs, bar):
         buf.sort(key=lambda x: len(x[0][2]))
         for s in range(0, len(buf), bs):
             part = buf[s:s + bs]
@@ -636,6 +634,7 @@ class RankRunner:
             for x, rec in zip(part, records.unbatch(out, len(part), f'text encoder {i}')):
                 rec = records.strip_padding(rec, te.padding_masks, f'text encoder {i} ({te.name})')
                 self.writer(x[0][0]).append(x[0][1], records.encode(rec))
+            bar.update(len(part))
 
     # -------------------------------------------------- plans
     def plans(self):
