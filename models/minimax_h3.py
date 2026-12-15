@@ -118,6 +118,7 @@ def _segments(bounds, seq_len):
     text_end, audio_end, video_end = bounds
     segments = [(0, text_end, ROW_TEXT), (text_end, audio_end, ROW_AUDIO), (audio_end, video_end, ROW_VIDEO),
                 (video_end, seq_len, ROW_VIDEO)]
+    # TODO: I saw it hitting recompile limits with this as the last reason
     return [s for s in segments if s[1] > s[0]]
 
 
@@ -203,7 +204,7 @@ def _empty_if_none(x, device):
 
 class MinimaxH3Pipeline(ComfyPipeline):
     name = 'minimax_h3'
-    checkpointable_layers = ['TransformerLayer']
+    checkpointable_layers = ['InitialLayer', 'TransformerLayer']
     adapter_target_modules = ['DiTBlock', 'RefinerBlock']
     keep_in_high_precision = ['time_embedder', 'audio_patch_proj', 'condition_proj', 'final_layer', 'rope.inv_freq', 'token_refiner', 'video_patch_proj', 'adaln_t_table']
     framerate = FRAMERATE
