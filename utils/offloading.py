@@ -40,6 +40,21 @@ def synchronize_device(device: torch.device):
         torch.mps.synchronize()
 
 
+def _weight_storage(weight):
+    """The tensor holding a weight's data. For a quantized weight (comfy-kitchen QuantizedTensor) that's _qdata, which
+    is what block swapping moves; its scale stays on the GPU. Ask this tensor for the device: a QuantizedTensor keeps
+    reporting the device it was created on after its _qdata moves, so weight.device and module.to() can't be trusted
+    for it."""
+    return weight._qdata if hasattr(weight, '_qdata') else weight.data
+
+
+def _same_storage_layout(a, b):
+    if hasattr(a, '_qdata') != hasattr(b, '_qdata'):
+        return False
+    sa, sb = _weight_storage(a), _weight_storage(b)
+    return sa.shape == sb.shape and sa.dtype == sb.dtype
+
+
 def swap_weight_devices_cuda(device: torch.device, layer_to_cpu: nn.Module, layer_to_cuda: nn.Module):
     assert layer_to_cpu.__class__ == layer_to_cuda.__class__
 
@@ -57,13 +72,13 @@ def swap_weight_devices_cuda(device: torch.device, layer_to_cpu: nn.Module, laye
             continue
         if (weight_to_cuda := getattr(module_to_cuda, 'weight', None)) is not None:
             weight_to_cpu = modules_to_cpu[module_to_cuda_name].weight if module_to_cuda_name in modules_to_cpu else None
-            if weight_to_cpu is not None and weight_to_cpu.shape == weight_to_cuda.shape:
-                if hasattr(weight_to_cuda, '_qdata'):
-                    weight_swap_jobs.append((weight_to_cpu, weight_to_cuda, weight_to_cpu._qdata))
-                else:
-                    weight_swap_jobs.append((weight_to_cpu, weight_to_cuda, weight_to_cpu.data))
+            # The outgoing weight's GPU memory is reused for the incoming one, so both must be stored alike: both
+            # quantized or both not (one layer can be quantized in one block and not in another), same storage shape
+            # and dtype.
+            if weight_to_cpu is not None and _same_storage_layout(weight_to_cpu, weight_to_cuda):
+                weight_swap_jobs.append((weight_to_cpu, weight_to_cuda, _weight_storage(weight_to_cpu)))
             else:
-                if weight_to_cuda.data.device.type != device.type:
+                if _weight_storage(weight_to_cuda).device.type != device.type:
                     # print(
                     #     f"Module {module_to_cuda_name} not found in CPU model or shape mismatch, so not swapping and moving to device"
                     # )
@@ -197,6 +212,11 @@ class Offloader:
         if self.debug:
             print(f"[{self.block_type}] Waited for block {block_idx}: {time.perf_counter()-start_time:.2f}s")
 
+    def _wait_all_moves(self):
+        # In submission order: the moves run one at a time in the thread pool.
+        for block_idx in list(self.futures):
+            self._wait_blocks_move(block_idx)
+
 
 class ModelOffloader(Offloader):
     """
@@ -272,9 +292,16 @@ class ModelOffloader(Offloader):
         return backward_hook
 
     def prepare_block_devices_before_forward(self):
+        # A forward-only pass (eval) leaves the moves for its last blocks running in the background. They must be done
+        # before the weights are placed below, or they race with it and strand weights on the wrong device (int8
+        # dequant device mismatch) or corrupt them (NaN gradients).
+        self._wait_all_moves()
+
         if self.blocks_to_swap is None or self.blocks_to_swap == 0:
             for block in self.blocks:
                 block.to(self.device)
+                weights_to_device(block, self.device)  # block.to() skips quantized weights (see _weight_storage)
+            synchronize_device(self.device)
             return
 
         if self.debug:
