@@ -181,6 +181,20 @@ def block_forward(block, x, t_emb, bounds, rope, mask):
     return _gate(x, gate_mlp, block.mlp(h), bounds)
 
 
+_comfy_dit_block_forward = comfy.ldm.minimax.model.DiTBlock.forward
+
+
+def _dit_block_forward(self, *args, batched=False, **kwargs):
+    """block(..., batched=True) runs block_forward. Training calls blocks through their __call__ rather than calling
+    block_forward on them directly, so that module hooks fire: block swapping moves blocks back to the GPU in backward
+    from full backward hooks on them. Anything else gets ComfyUI's forward."""
+    if batched:
+        return block_forward(self, *args, **kwargs)
+    return _comfy_dit_block_forward(self, *args, **kwargs)
+
+comfy.ldm.minimax.model.DiTBlock.forward = _dit_block_forward
+
+
 def token_refiner_forward(refiner, x, mask):
     """ComfyUI's TokenRefiner, batched, with a key mask for the captions' padding."""
     for block in refiner.blocks:
@@ -647,7 +661,8 @@ class TransformerLayer(nn.Module):
         h, t_emb, rope, mask, bounds, sigma_bits, shape, *uncond = inputs
 
         self.offloader.wait_for_block(self.block_idx)
-        h = block_forward(self.block, h, t_emb, bounds.tolist(), rope, mask if mask.numel() else None)
+        # Through the block's __call__ (see _dit_block_forward): block swapping's backward hooks are on it.
+        h = self.block(h, t_emb, bounds.tolist(), rope, mask if mask.numel() else None, batched=True)
         if uncond:
             h_u, rope_u, mask_u, bounds_u = uncond
             # With 'unsloth' activation checkpointing, the recomputation in backward gets None for the unconditional
