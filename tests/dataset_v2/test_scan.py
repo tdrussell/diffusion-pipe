@@ -173,3 +173,61 @@ def test_cache_root_and_listing_dir(testdata, tmp_path):
     assert not os.path.exists(testdata / 'images' / 'cache')
     import json
     assert json.load(open(os.path.join(d.cache_dir, 'source.json')))['path'] == d.path
+
+
+def _dot_tar(path, members):
+    """A tar like `tar -cf x.tar .` writes: a `./` directory entry, then names starting with `./`."""
+    import tarfile
+    from make_testdata import _tar_add
+    with tarfile.open(path, 'w') as tf:
+        ti = tarfile.TarInfo('.')
+        ti.type = tarfile.DIRTYPE
+        tf.addfile(ti)
+        for name, data in members:
+            _tar_add(tf, name, data)
+
+
+def test_tar_member_names_are_normalized(tmp_path):
+    from make_testdata import image_bytes
+    d_path = tmp_path / 'ds'
+    d_path.mkdir()
+    _dot_tar(d_path / 'x.tar', [
+        ('./a.jpg', image_bytes(64, 48, label='first a')),
+        ('./a.txt', b'caption a'),
+        ('./sub//b.png', image_bytes(32, 32, 'PNG')),
+        ('../evil.jpg', image_bytes(16, 16)),
+        ('./.hidden.jpg', image_bytes(16, 16)),
+        ('a.jpg', image_bytes(80, 60, label='second a')),   # same name as ./a.jpg: the last entry wins
+    ])
+    d = dcfg(tmp_path, path='ds')
+    rows = by_path(ensure_manifest(d, threads=2))
+    assert sorted(rows) == ['x.tar/a.jpg', 'x.tar/sub/b.png']
+    assert rows['x.tar/a.jpg'].raw_captions == ['caption a']
+    reader = SourceReader(d.path, LocalStorage())
+    from PIL import Image
+    import io
+    assert Image.open(io.BytesIO(reader.read_item(rows['x.tar/a.jpg']))).size == (80, 60)
+    # Paths with ./ (as in manifests listed before names were normalized) still resolve.
+    assert reader.read_path('x.tar/./a.txt') == b'caption a'
+    assert reader.read_path('x.tar/a.txt') == b'caption a'
+
+
+@pytest.mark.parametrize('file_a', ['x.tar/a.jpg', 'x.tar/./a.jpg'])
+def test_metadata_finds_members_of_dot_tars(tmp_path, file_a):
+    import json
+    from make_testdata import image_bytes
+    d_path = tmp_path / 'ds'
+    d_path.mkdir()
+    _dot_tar(d_path / 'x.tar', [('./a.jpg', image_bytes(64, 48)), ('./b.jpg', image_bytes(64, 48)),
+                                ('./b.txt', b'sidecar b')])
+    (d_path / 'metadata.jsonl').write_text('\n'.join(json.dumps(r) for r in [
+        {'file': file_a, 'caption': 'meta a'},
+        {'file': 'x.tar/b.jpg'},
+    ]))
+    d = dcfg(tmp_path, path='ds', metadata_file='metadata.jsonl')
+    rows = by_path(ensure_manifest(d, threads=2))   # no "missing" warning: both are found
+    assert sorted(rows) == ['x.tar/a.jpg', 'x.tar/b.jpg']
+    assert rows['x.tar/a.jpg'].raw_captions == ['meta a']
+    assert rows['x.tar/b.jpg'].raw_captions == ['sidecar b']
+    assert all(r.container_offset >= 0 for r in rows.values())
+

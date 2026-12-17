@@ -61,6 +61,16 @@ def stem_key(path: str) -> str:
 # ---------------------------------------------------------------- containers
 
 
+def normalize_member_name(name: str) -> str | None:
+    """Container member name → the name used in item paths: `.` and empty components dropped (`./a//b.jpg` →
+    `a/b.jpg`), matching what `posixpath.normpath` does to metadata file paths. None for names with `..` or nothing
+    left."""
+    parts = [p for p in name.split('/') if p not in ('', '.')]
+    if not parts or '..' in parts:
+        return None
+    return '/'.join(parts)
+
+
 @dataclass(frozen=True)
 class MemberInfo:
     name: str
@@ -69,17 +79,26 @@ class MemberInfo:
 
 
 class TarHandler:
-    """Uncompressed tar: walk headers only; members are read as byte ranges of the tar file."""
+    """Uncompressed tar: walk headers only; members are read as byte ranges of the tar file.
+
+    Member names are normalized (`normalize_member_name`), so a tar made with `tar -cf x.tar .` (names like
+    `./a.jpg`) gives the item path `x.tar/a.jpg`. Names with `..` are skipped. If a name appears more than once,
+    the last entry wins, as when extracting."""
 
     @staticmethod
     def list_members(fileobj) -> Iterator[MemberInfo]:
+        members = {}
         try:
             with tarfile.open(fileobj=fileobj, mode='r:') as tf:
                 for ti in tf:
-                    if ti.isreg():
-                        yield MemberInfo(ti.name, ti.offset_data, ti.size)
+                    if not ti.isreg():
+                        continue
+                    name = normalize_member_name(ti.name)
+                    if name is not None:
+                        members[name] = MemberInfo(name, ti.offset_data, ti.size)
         except tarfile.ReadError as e:
             raise ListingError(f'cannot read tar (compressed or corrupt tars are not supported): {e}') from e
+        yield from members.values()
 
 
 CONTAINER_SUFFIXES = {'.tar': TarHandler}
@@ -157,7 +176,8 @@ class SourceReader:
         f, member = self.resolve(path)
         if member is None:
             return self.storage.read_bytes(f)
-        mi = self._member_map(f).get(member)
+        # Normalized, so paths in manifests listed before names were normalized (`x.tar/./a.png`) still resolve.
+        mi = self._member_map(f).get(normalize_member_name(member) or member)
         if mi is None:
             raise FileNotFoundError(f'{member} not found in {f}')
         return self.storage.read_bytes(f, mi.data_offset, mi.size)
@@ -392,7 +412,7 @@ def scan_directory(d: DirectoryConfig, storage=None, threads: int = 32) -> tuple
                 return None
             return Entry(rel, st.size, st.mtime_ns)
         try:
-            mi = reader._member_map(f).get(member)
+            mi = reader._member_map(f).get(normalize_member_name(member) or member)
         except FileNotFoundError:
             return None
         if mi is None:
