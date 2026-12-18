@@ -1,5 +1,6 @@
 """Storage interface + LocalStorage (design §6). All cache and source file I/O goes through this."""
 import os
+import re
 import shutil
 import threading
 from collections import OrderedDict
@@ -243,3 +244,66 @@ def default_storage() -> LocalStorage:
     if _default is None:
         _default = LocalStorage()
     return _default
+
+
+# ---------------------------------------------------------------- disk type
+
+
+def is_rotational(path: str, sys_root: str = '/sys', mountinfo: str = '/proc/self/mountinfo') -> bool | None:
+    """Whether `path` is on a spinning disk, from Linux sysfs. None when unknown (not Linux, a network or virtual
+    filesystem, or a device not visible here)."""
+    try:
+        dev = os.stat(path).st_dev
+    except OSError:
+        return None
+    return _dev_is_rotational(dev, os.path.realpath(path), sys_root, mountinfo)
+
+
+def _dev_is_rotational(dev: int, realpath: str, sys_root: str, mountinfo: str) -> bool | None:
+    if os.major(dev) != 0:
+        dev_dir = os.path.join(sys_root, 'dev', 'block', f'{os.major(dev)}:{os.minor(dev)}')
+    else:
+        # Anonymous device number (btrfs, among others): find the device from the mount's source instead.
+        name = _mount_source_device(realpath, mountinfo)
+        if name is None:
+            return None
+        dev_dir = os.path.join(sys_root, 'class', 'block', name)
+    dev_dir = os.path.realpath(dev_dir)
+    # A partition has no queue/ of its own; its parent directory is the whole disk.
+    for d in (dev_dir, os.path.dirname(dev_dir)):
+        try:
+            with open(os.path.join(d, 'queue', 'rotational')) as f:
+                return f.read().strip() == '1'
+        except OSError:
+            continue
+    return None
+
+
+def _mount_source_device(realpath: str, mountinfo: str) -> str | None:
+    """Block device name (e.g. 'sda1') of the mount containing realpath, if its source is a /dev path."""
+    try:
+        with open(mountinfo) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    best, source = -1, None
+    for line in lines:
+        fields = line.split(' ')
+        if '-' not in fields:
+            continue
+        sep = fields.index('-')
+        if len(fields) < 5 or len(fields) < sep + 3:
+            continue
+        mp = _unescape_mountinfo(fields[4])
+        if (realpath == mp or realpath.startswith(mp.rstrip('/') + '/')) and len(mp) > best:
+            best, source = len(mp), _unescape_mountinfo(fields[sep + 2])
+    if source is None or not source.startswith('/dev/'):
+        return None
+    if os.path.exists(source):
+        source = os.path.realpath(source)   # /dev/mapper/x -> /dev/dm-0
+    return os.path.basename(source)
+
+
+def _unescape_mountinfo(s: str) -> str:
+    # mountinfo escapes space, tab, newline and backslash as \ooo octal.
+    return re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), s)

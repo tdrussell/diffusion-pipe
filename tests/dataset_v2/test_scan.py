@@ -231,3 +231,29 @@ def test_metadata_finds_members_of_dot_tars(tmp_path, file_a):
     assert rows['x.tar/b.jpg'].raw_captions == ['sidecar b']
     assert all(r.container_offset >= 0 for r in rows.values())
 
+
+
+def test_tar_sidecar_captions_read_by_offset(testdata, monkeypatch):
+    # Captions inside a tar are read at the offsets found when listing, without walking the tar's headers again.
+    def no_walk(self, container):
+        raise AssertionError(f'walked {container} again')
+    monkeypatch.setattr(SourceReader, '_member_map', no_walk)
+    rows = by_path(ensure_manifest(dcfg(testdata, path='images'), threads=4))
+    assert rows['shards/0001.tar/x/a.jpg'].raw_captions == ['tar image a']
+
+
+def test_scan_threads_for(monkeypatch):
+    from dataset_v2 import scan
+    monkeypatch.setattr(scan, 'is_rotational', lambda p: True)
+    assert scan.scan_threads_for('/x', None) == 1
+    assert scan.scan_threads_for('/x', 8) == 8      # an explicit setting wins
+    for v in (False, None):
+        monkeypatch.setattr(scan, 'is_rotational', lambda p, v=v: v)
+        assert scan.scan_threads_for('/x', None) == scan.DEFAULT_SCAN_THREADS
+
+
+def test_listing_on_rotational_disk(testdata, monkeypatch):
+    from dataset_v2 import scan
+    monkeypatch.setattr(scan, 'is_rotational', lambda p: True)
+    m = ensure_manifest(dcfg(testdata, path='images'))
+    assert m.meta['num_items'] == 12

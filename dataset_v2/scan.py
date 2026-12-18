@@ -17,7 +17,7 @@ import pyarrow as pa
 
 from .config import DirectoryConfig
 from .keys import h128, item_revision
-from .storage import LocalStorage, default_storage
+from .storage import LocalStorage, default_storage, is_rotational
 from .store import read_arrow, table_to_bytes
 
 LISTING_VERSION = 1
@@ -35,6 +35,10 @@ REJECTED_SUFFIXES = ('.tar.gz', '.tgz')
 
 MEDIA_IMAGE = 0
 MEDIA_VIDEO = 1
+
+# Threads for listing when scan_threads is not set: 1 on a spinning disk, where parallel reads of different files make
+# the head seek back and forth; otherwise 4 (header parsing holds the GIL, so more threads gain nothing).
+DEFAULT_SCAN_THREADS = 4
 
 
 class ListingError(RuntimeError):
@@ -236,6 +240,16 @@ def _log(msg):
     print(f'[dataset_v2] {msg}', flush=True)
 
 
+def scan_threads_for(path: str, threads: int | None) -> int:
+    """threads if set; otherwise 1 on a spinning disk, else DEFAULT_SCAN_THREADS."""
+    if threads is not None:
+        return threads
+    if is_rotational(path):
+        _log(f'{path}: on a spinning disk, listing with 1 thread (set scan_threads to override)')
+        return 1
+    return DEFAULT_SCAN_THREADS
+
+
 def _stem_map(entries: list[Entry], where: str) -> dict:
     """stem key → Entry for the image files of a control or mask folder."""
     out = {}
@@ -375,9 +389,12 @@ def _read_metadata_rows(reader: SourceReader, path: str) -> list[dict]:
 META_KNOWN = {'file', 'caption', 'weight', 'refs', 'mask', 'width', 'height', 'frames', 'fps'}
 
 
-def scan_directory(d: DirectoryConfig, storage=None, threads: int = 32) -> tuple[pa.Table, dict]:
-    """List one directory. Returns (manifest table sorted by path, skipped counts)."""
+def scan_directory(d: DirectoryConfig, storage=None, threads: int | None = None) -> tuple[pa.Table, dict]:
+    """List one directory. Returns (manifest table sorted by path, skipped counts). threads=None: chosen per
+    source path by scan_threads_for."""
     storage = storage or default_storage()
+    path_threads = threads
+    threads = scan_threads_for(d.path, path_threads)
     reader = SourceReader(d.path, storage)
     skipped = {'missing_file': 0, 'missing_mask': 0}
     where = d.name()
@@ -457,12 +474,13 @@ def scan_directory(d: DirectoryConfig, storage=None, threads: int = 32) -> tuple
     ctrl_maps = []
     for k, cp in enumerate(d.control_paths):
         cr = SourceReader(cp, storage)
-        ents = list_tree(cp, storage, cr, threads)
+        ents = list_tree(cp, storage, cr, scan_threads_for(cp, path_threads))
         ctrl_maps.append((cp, _stem_map(ents, f'{where} control_path {cp}')))
     mask_map = None
     if d.mask_path:
         mr = SourceReader(d.mask_path, storage)
-        mask_map = _stem_map(list_tree(d.mask_path, storage, mr, threads), f'{where} mask_path {d.mask_path}')
+        mask_map = _stem_map(list_tree(d.mask_path, storage, mr, scan_threads_for(d.mask_path, path_threads)),
+                             f'{where} mask_path {d.mask_path}')
 
     # ---- captions (parallel reads)
     def caption_for(p):
@@ -480,7 +498,8 @@ def scan_directory(d: DirectoryConfig, storage=None, threads: int = 32) -> tuple
             sc = stat_path(sk + CAPTION_EXTENSION)
         if sc is None:
             return []
-        return [reader.read_path(sc.path).decode('utf-8', errors='replace').strip()]
+        # By the offset found when listing: read_path would walk the tar's headers again to find the member.
+        return [reader.read_item(sc).decode('utf-8', errors='replace').strip()]
 
     with ThreadPoolExecutor(threads) as pool:
         captions = list(pool.map(caption_for, paths))
@@ -607,7 +626,8 @@ def check_cache_writable(d: DirectoryConfig):
         raise PermissionError(f'{d.name()}: cache directory {target} is not writable{hint}')
 
 
-def ensure_manifest(d: DirectoryConfig, storage=None, rescan: bool = False, threads: int = 32, log=_log) -> Manifest:
+def ensure_manifest(d: DirectoryConfig, storage=None, rescan: bool = False, threads: int | None = None,
+                    log=_log) -> Manifest:
     """Rank 0: trust an existing manifest, or list (again). Returns the current manifest."""
     storage = storage or default_storage()
     check_cache_writable(d)

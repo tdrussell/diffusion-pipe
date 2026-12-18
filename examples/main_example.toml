@@ -97,8 +97,9 @@ caching_batch_size = 1
 #text_encoder_caching_batch_size = 1
 # Processes per GPU that decode and resize images and videos for caching (default 8).
 #caching_num_workers = 8
-# Threads for listing the dataset (file sizes, captions, tar headers; default 32).
-#scan_threads = 32
+# Threads for listing the dataset (captions, tar headers). Default: 1 for a directory on a spinning disk, where
+# parallel reads make the disk seek back and forth, otherwise 4.
+#scan_threads = 4
 
 # Dataloader worker processes per GPU during training (default 2).
 #num_dataloader_workers = 2

@@ -133,7 +133,8 @@ caching_batch_size = 8                   # VAE batch size for images
 video_caching_batch_size = 1             # VAE batch size for videos
 text_encoder_caching_batch_size = 32     # defaults to caching_batch_size
 caching_num_workers = 8                  # CPU decode workers per GPU during caching
-scan_threads = 32                        # I/O threads for listing (stat, caption reads, tar headers)
+scan_threads = 4                         # I/O threads for listing (caption reads, tar headers); default: 1 on a
+                                         # spinning disk (sysfs `queue/rotational`), else 4
 num_dataloader_workers = 2               # training-time workers per rank (pixel-space models want more)
 ```
 

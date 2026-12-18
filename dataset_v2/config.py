@@ -370,7 +370,7 @@ class TrainingDataConfig:
     video_caching_batch_size: int = 1
     text_encoder_caching_batch_size: int = 32
     caching_num_workers: int = 8
-    scan_threads: int = 32
+    scan_threads: int | None = None
     num_dataloader_workers: int = 2
     iteration_order_dir: str | None = None
 
@@ -416,7 +416,7 @@ def parse_training_config(cfg: dict, base_dir: str | None = None) -> TrainingDat
         video_caching_batch_size=int(cfg.get('video_caching_batch_size', 1)),
         text_encoder_caching_batch_size=int(cfg.get('text_encoder_caching_batch_size', cbs)),
         caching_num_workers=int(cfg.get('caching_num_workers', 8)),
-        scan_threads=int(cfg.get('scan_threads', 32)),
+        scan_threads=int(cfg['scan_threads']) if cfg.get('scan_threads') is not None else None,
         num_dataloader_workers=int(cfg.get('num_dataloader_workers', 2)),
         iteration_order_dir=cfg.get('iteration_order_dir'),
     )

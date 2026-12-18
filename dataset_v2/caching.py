@@ -52,7 +52,7 @@ class CacheOptions:
     video_caching_batch_size: int = 1
     text_encoder_caching_batch_size: int = 32
     caching_num_workers: int = 8
-    scan_threads: int = 32
+    scan_threads: int | None = None     # None: per source disk (scan.scan_threads_for)
     commit_interval_s: float = 30.0
     pack_size_bytes: int = 2 << 30
     max_pending_bytes: int = 4 << 30
