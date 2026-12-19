@@ -88,6 +88,8 @@ tag_shuffle_variants = 0                 # (dir) N>0: replace each caption with 
 tag_shuffle_delimiter = ', '             # (dir)
 skip_empty_caption = true                # (dir) items with NO caption source are skipped; false = use ''
 caption_dropout = 0.0                    # (dir) probability of replacing the text conditioning with the empty caption at train time
+# caption_fn = 'file.py:build'           # (dir) build captions at train time (§12.5); only with uncached text encoders
+# caption_fn_args = {}                   # (dir) keyword arguments for caption_fn
 
 # ---------------- Sampling ----------------
 sampling = 'fixed'                       # (top) 'fixed' | 'random'
@@ -652,6 +654,16 @@ For each example: read the latent record (`Storage.read_bytes(pack, offset, leng
 
 ### 12.5 Caption dropout
 Per example: `drop = rng.random() < caption_dropout`. The RNG is derived from `(seed, 4, s, slot)` (fixed mode uses the global batch counter *s*), so it is reproducible and resumable. When `drop` is true, use `te{i}_uncond_row` for every cached text encoder and set `caption = ''`. Eval datasets force `caption_dropout = 0`. For text encoders with `uses_refs`, the uncond record is `('', same refs)`, precomputed per item during caching only when `caption_dropout > 0` (§9.5).
+
+**`caption_fn`** (`caption_fn.py`). When a directory sets it, each example that is not dropped gets its caption from
+`caption_fn(caption, extra, rng, **caption_fn_args)`, where `caption` is the processed caption from the plan, `extra`
+the item's extra columns, and `rng` is derived from `(seed, 5, s, slot)`. The function runs in the dataloader workers,
+is imported lazily in each process (cached per process, so the dataset still pickles), and must return a `str`. It is
+not part of any fingerprint: the plan's captions and the cache are unchanged, which is only correct because
+`TrainingDataset` refuses `caption_fn` when the spec has any cached text encoder (the cached embeddings would not
+match the built caption). It is also imported once when `TrainingDataset` is built, so a bad reference fails before
+training starts. Eval datasets run it too (with their own dataset config); their captions are the same at every eval
+because `s` restarts.
 
 ### 12.6 DataLoader wrapper and checkpoint state
 `DataLoaderWrapper` keeps the legacy `PipelineDataLoader` behavior: infinite iteration, yielding gradient-accumulation micro-batches one at a time, epoch tracking, and `sync_epoch`. It is rebuilt around these pieces:

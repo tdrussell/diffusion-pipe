@@ -79,6 +79,18 @@ frame_buckets = [1, 33]
 # (dir) Probability of training an example with the empty caption instead of its own (unconditional training).
 # caption_dropout = 0.0
 
+# (dir) Build each caption at training time with your own Python function, e.g. to assemble it from metadata columns
+# with random choices every time an image comes up. 'module:function' (importable from the repo root) or
+# 'file.py:function' (relative to this file). It is called as
+#     function(caption, extra, rng, **caption_fn_args) -> str
+# with the processed caption, the item's extra metadata columns as a dict (see metadata_file), and a
+# numpy.random.Generator seeded by (seed, step, position in the batch). It runs in the dataloader workers, so it must
+# not import model code. Not called for examples that caption_dropout empties. Needs a model that encodes captions at
+# training time (Cosmos-Predict2 / Anima with cache_text_embeddings = false); training stops with an error otherwise.
+# caption_fn = 'my_captions.py:build'
+# (dir) Keyword arguments for caption_fn.
+# caption_fn_args = {tag_dropout = 0.1}
+
 # ---------------- Sampling ----------------
 
 # How examples are drawn. 'fixed' (default): every example once per repeat per epoch, in a seeded order. 'random':

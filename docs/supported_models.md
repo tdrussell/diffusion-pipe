@@ -437,6 +437,8 @@ Notes:
   - Setting `llm_adapter_lr=0` disables training it entirely. This probably makes training more stable for small datasets.
   - If you have a larger dataset or a lot of brand-new concepts, you can try training the llm_adapter and see if it helps.
 
+Text embeddings are cached by default. With `cache_text_embeddings = false` in `[model]`, the text encoder runs at training time on each batch's captions instead, which is what the dataset's `caption_fn` needs (see [dataset_v2.md](dataset_v2.md)). It costs some speed and memory (the text encoder stays on the GPU).
+
 Anima LoRAs are saved in ComfyUI format.
 
 

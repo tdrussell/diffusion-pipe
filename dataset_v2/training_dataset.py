@@ -8,8 +8,9 @@ import warnings
 import numpy as np
 import torch
 
+from . import caption_fn as caption_fns
 from . import records
-from .config import BatchConfig, DatasetConfig, with_eval_overrides
+from .config import BatchConfig, ConfigError, DatasetConfig, with_eval_overrides
 from .media import preprocess_item
 from .plan import load_plan
 from .sampling import (DirView, FixedSampler, RandomSampler, build_fixed_order, default_order_dir,
@@ -97,6 +98,15 @@ class TrainingDataset(torch.utils.data.Dataset):
         self.seed = dataset_cfg.seed
         self.storage = storage or default_storage()
         self._readers = {}
+        uses_caption_fn = [d for d in dataset_cfg.directories if d.caption_fn]
+        if uses_caption_fn:
+            cached = [te.name for _, te in spec.cached_text_encoders()]
+            if cached:
+                raise ConfigError(f'{uses_caption_fn[0].name()}: caption_fn builds captions at training time, but this model '
+                                 f'caches the embeddings of text encoder(s) {cached}; turn text embedding caching off '
+                                 '(the model\'s config) or remove caption_fn')
+            for d in uses_caption_fn:
+                caption_fns.load(d.caption_fn)      # fail now, not in a dataloader worker
 
         # Canonical directory order (by d_hash): toml order never changes ids.
         ordered = sorted(dataset_cfg.directories, key=lambda d: d.d_hash())
@@ -221,9 +231,19 @@ class TrainingDataset(torch.utils.data.Dataset):
             p, o, l = x.te_rec[i]
             out.update(self._read(x.plan.te_pack_paths[i][int(p[r])], o[r], l[r]))
         out['_hw'] = (int(x.m_h[m]), int(x.m_w[m]))
-        out['caption'] = '' if drop else x.captions[int(x.e_caption[e])].as_py()
         out['is_video'] = is_video
         out['extra'] = {k: c[item_idx].as_py() for k, c in x.extra_cols.items()}
+        out['caption'] = '' if drop else self.build_caption(x, x.captions[int(x.e_caption[e])].as_py(), out['extra'], s, slot)
+        return out
+
+    def build_caption(self, x: _Dir, caption: str, extra: dict, s: int, slot: int) -> str:
+        d = x.d
+        if not d.caption_fn:
+            return caption
+        rng = np.random.default_rng([self.seed, 5, int(s), int(slot)])
+        out = caption_fns.load(d.caption_fn)(caption, dict(extra), rng, **d.caption_fn_args)
+        if not isinstance(out, str):
+            raise TypeError(f'caption_fn {d.caption_fn!r} returned {type(out).__name__}, not str')
         return out
 
     def get_uncond_record(self, te_index: int, is_video: bool) -> dict:

@@ -10,6 +10,7 @@ cached with cache_dataset.py first.
 """
 
 import pytest
+import toml
 import torch
 from safetensors import safe_open
 
@@ -172,3 +173,36 @@ def test_train_and_resume_data_parallel(tmp_path):
 @two_gpus
 def test_train_and_resume_pipeline_parallel(tmp_path):
     train_and_resume(tmp_path, 'anima', 'lora', num_gpus=2, pipeline_stages=2, gradient_accumulation_steps=2)
+
+
+CAPTION_FN = '''
+import os
+
+def build(caption, extra, rng, log, suffix):
+    out = f'{caption}, {suffix} {int(rng.integers(1000))}'
+    with open(log, 'a') as f:
+        f.write(f'{os.getpid()}\\t{out}\\n')
+    return out
+'''
+
+
+def test_caption_fn_with_uncached_text_embeddings(tmp_path):
+    # caption_fn builds each caption in the dataloader workers; the model encodes it at train time.
+    config = make_config(tmp_path, 'anima', 'lora')
+    config['model']['cache_text_embeddings'] = False
+    log_path = tmp_path / 'captions.log'
+    (tmp_path / 'fns.py').write_text(CAPTION_FN)
+    dataset = toml.load(config['dataset'])
+    dataset['caption_fn'] = str(tmp_path / 'fns.py') + ':build'
+    dataset['caption_fn_args'] = {'log': str(log_path), 'suffix': 'built'}
+    write_toml(config['dataset'], dataset)
+    config_path = write_toml(tmp_path / 'config.toml', config)
+    run_cache(config_path, tmp_path / 'cache.log')
+    run_train(config_path, tmp_path / 'train.log')
+    lines = log_path.read_text().splitlines()
+    # 3 steps x 2 examples, plus what the workers prefetched.
+    assert len(lines) >= 6, lines
+    assert all('\tbuilt ' in line or ', built ' in line for line in lines), lines
+    captions = {line.split('\t', 1)[1].rsplit(', built ', 1)[0] for line in lines}
+    assert captions <= set(TRAIN_CAPTIONS), captions
+    check_finite_series(read_scalars(only_run_dir(config['output_dir'])), 'train/loss', range(1, FIRST_RUN_STEPS + 1))

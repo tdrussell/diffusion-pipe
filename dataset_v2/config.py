@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 import numpy as np
 import toml
 
+from .caption_fn import CaptionFnError
+from .caption_fn import resolve as resolve_caption_fn
 from .keys import h128
 
 
@@ -22,7 +24,8 @@ RES_KEYS = ('resolutions',) + AR_KEYS
 DIR_KEYS = {
     'resolutions', 'min_ar', 'max_ar', 'num_ar_buckets', 'ar_buckets', 'frame_buckets', 'size_buckets',
     'video_clip_mode', 'caption_prefix', 'tag_shuffle_variants', 'tag_shuffle_delimiter', 'skip_empty_caption',
-    'caption_dropout', 'num_repeats', 'sampling_weight', 'control_path', 'mask_path', 'metadata_file',
+    'caption_dropout', 'caption_fn', 'caption_fn_args', 'num_repeats', 'sampling_weight', 'control_path', 'mask_path',
+    'metadata_file',
 }
 DIR_ONLY_KEYS = {'path'}
 TOP_ONLY_KEYS = {'sampling', 'seed', 'cache_root', 'directory'}
@@ -71,6 +74,8 @@ class DirectoryConfig:
     sampling_weight: float
     cache_dir: str
     index: int                      # position in the toml (for messages only)
+    caption_fn: str | None = None   # 'module:function' or '/abs/file.py:function' (see caption_fn.py)
+    caption_fn_args: dict = field(default_factory=dict, hash=False)
 
     @property
     def num_resolutions(self) -> int:
@@ -272,6 +277,17 @@ def parse_dataset_config(cfg: dict, base_dir: str | None = None, source: str | N
         if sampling == 'fixed' and sampling_weight != 1.0:
             warnings.warn(f'{where}: sampling_weight is ignored in fixed sampling mode')
             sampling_weight = 1.0
+        caption_fn = get('caption_fn')
+        if caption_fn is not None:
+            try:
+                caption_fn = resolve_caption_fn(caption_fn, base_dir)
+            except CaptionFnError as e:
+                raise ConfigError(f'{where}: {e}') from None
+        caption_fn_args = get('caption_fn_args', {})
+        if not isinstance(caption_fn_args, dict):
+            raise ConfigError(f'{where}: caption_fn_args must be a table')
+        if caption_fn_args and caption_fn is None:
+            raise ConfigError(f'{where}: caption_fn_args is set but caption_fn is not')
         tsv = int(get('tag_shuffle_variants', 0))
         if tsv < 0:
             raise ConfigError(f'{where}: tag_shuffle_variants must be >= 0')
@@ -303,6 +319,7 @@ def parse_dataset_config(cfg: dict, base_dir: str | None = None, source: str | N
             skip_empty_caption=bool(get('skip_empty_caption', True)), caption_dropout=caption_dropout,
             num_repeats=num_repeats, sampling_weight=sampling_weight,
             cache_dir=cache_dir_for(path, cache_root), index=i,
+            caption_fn=caption_fn, caption_fn_args=dict(caption_fn_args),
         ))
 
     modes = {d.mode for d in directories}

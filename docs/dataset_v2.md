@@ -39,6 +39,8 @@ tag_shuffle_variants = 0            # N > 0: each caption becomes N tag-shuffled
 tag_shuffle_delimiter = ', '
 skip_empty_caption = true           # items with no caption source are skipped (false: use '')
 caption_dropout = 0.0               # probability of training with the empty caption
+# caption_fn = 'my_captions.py:build'              # build captions at training time; see below
+# caption_fn_args = {tag_dropout = 0.1}            # keyword arguments for caption_fn
 
 sampling = 'fixed'                  # 'fixed' (epochs) or 'random' (weighted)
 num_repeats = 1                     # fixed mode; fractional allowed
@@ -60,6 +62,22 @@ Source layouts: folders searched recursively with `.txt` caption sidecars; uncom
 convention; `.tar.gz` is rejected); or a metadata file with columns `file`, `caption` (str or list), `weight`,
 `refs` (list of paths), `mask`, `width`/`height`/`frames`/`fps` (size hints), plus any scalar columns, which are passed
 through to batches as `batch['extra'][name]`.
+
+`caption_fn` builds each example's caption at training time, every time the example is loaded, for captions that
+should change from one epoch to the next (random tag dropout, choosing between several caption styles, ...). It is
+`'module:function'` (importable from the repo root) or `'file.py:function'` (relative to the dataset config), called in
+the dataloader workers as
+
+```python
+def build(caption: str, extra: dict, rng: numpy.random.Generator, **caption_fn_args) -> str: ...
+```
+
+`caption` is the processed caption (prefix and tag shuffling applied), `extra` the item's extra metadata columns, and
+`rng` is seeded by `(seed, step, position in the global batch)`, so runs are reproducible and resume exactly. Examples
+emptied by `caption_dropout` skip it. The function must not import model code (that would initialize CUDA in every
+worker). Only models that encode captions at training time can use it: Cosmos-Predict2 and Anima with
+`cache_text_embeddings = false` in `[model]`. With cached text embeddings, training stops with an error. Changing
+`caption_fn` or its arguments needs no re-caching.
 
 ## Cache location
 
