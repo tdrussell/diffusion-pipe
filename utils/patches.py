@@ -417,7 +417,11 @@ def apply_patches():
     # Remove pin_memory=True which is causing failures in some cases when using torch compile.
     torch._inductor.runtime.triton_heuristics.CachingAutotuner.copy_args_to_cpu_if_needed = copy_args_to_cpu_if_needed
 
-    # Fix training issues caused by in-place tensor modification and backward pass (+= operations).
+    # Fix training issues caused by in-place tensor modification and backward pass (+= operations). Used by Flux2,
+    # HunyuanVideo and HunyuanVideo 1.5. Still needed as of ComfyUI 74eb0c4b8 (2026-11): without it, their tests/models
+    # training-step tests fail with in-place autograd errors. Apart from that, these copies differ from ComfyUI's
+    # forwards only in ignoring a weight file's per-block attention config (preferred_attention), and in skipping the
+    # fused adaln kernel ComfyUI uses outside training (modulated_norm).
     from comfy.ldm.flux.layers import DoubleStreamBlock, SingleStreamBlock
     DoubleStreamBlock.forward = double_stream_forward
     SingleStreamBlock.forward = single_stream_forward
