@@ -373,7 +373,9 @@ def _read_metadata_rows(reader: SourceReader, path: str) -> list[dict]:
     data = reader.read_path(path)
     if path.endswith('.parquet'):
         import pyarrow.parquet as pq
-        return pq.read_table(io.BytesIO(data)).to_pylist()
+        # use_threads=False: with pyarrow 26.0.1, a threaded read from an in-memory buffer makes the process abort
+        # at exit ("terminate called without an active exception", exit 134), even long after the read.
+        return pq.read_table(io.BytesIO(data), use_threads=False).to_pylist()
     rows = []
     for ln, line in enumerate(data.decode('utf-8').splitlines()):
         line = line.strip()
