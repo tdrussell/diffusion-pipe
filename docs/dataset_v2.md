@@ -48,6 +48,14 @@ sampling_weight = 1.0               # random mode; per-directory multiplier
 seed = 0
 # cache_root = '/fast/disk/cache'
 
+# Inline eval splits (all overridable per [[directory]]; no re-caching when changed):
+# eval_size = 1000                  # or eval_fraction = 0.01 (items held out from training)
+# eval_train_size = 1000            # or eval_train_fraction = 0.01 (items from remaining training items)
+# eval_resolutions = [1024]         # subset of resolutions to evaluate on (default: all)
+# eval_name = 'eval'                # eval dataset name; directories with the same name are merged
+# eval_train_name = 'eval_train'    # default: '<eval_name>_train'
+# eval_seed = 0                     # default: seed
+
 [[directory]]
 path = '/data/images'
 # control_path = ['/data/ctrlA', '/data/ctrlB']   # reference images, matched by relative path stem
@@ -84,6 +92,29 @@ emptied by `caption_dropout` skip it. The function must not import model code (t
 worker). Only models that encode captions at training time can use it: Cosmos-Predict2 and Anima with
 `cache_text_embeddings = false` in `[model]`. With cached text embeddings, training stops with an error. Changing
 `caption_fn` or its arguments needs no re-caching.
+
+## Inline eval splits
+
+Instead of splitting files on disk into separate eval datasets, you can hold out an `eval` set and/or sample an
+`eval_train` set (a fixed subset of the training items, for a seed-stabilized training loss curve) directly in
+`dataset.toml`:
+
+- `eval_size` / `eval_fraction` (mutually exclusive at the same level): items held out from training and excluded
+  across all resolutions.
+- `eval_train_size` / `eval_train_fraction`: items drawn from the remaining training items (always disjoint from
+  `eval`; `eval_train_fraction` is a fraction of the remaining training items).
+- `eval_resolutions`: optional subset of `resolutions` to evaluate on (useful for multi-res training, e.g.
+  `resolutions = [512, 1024]`, `eval_resolutions = [1024]`). Not used with `size_buckets`.
+- `eval_name` (default `'eval'`) and `eval_train_name` (default `'<eval_name>_train'`): directories sharing a name
+  are combined into one eval dataset; different names are tracked separately. Directories with neither size nor
+  fraction set (or overridden to `0`) do not participate in eval.
+- `eval_seed` (default `seed`): seed for the deterministic path-hash split.
+
+Splits happen at the item level (so multiple resolutions or caption variants of the same item never leak across train
+and eval) using a keyed blake2b hash of each item's relative path, so adding/removing files on `--rescan` keeps the
+split stable. Eval splits share the training plan and cache, always run with fixed sampling, `num_repeats = 1`, and
+`caption_dropout = 0`, and can be combined with external `eval_datasets` in the training config (names must not
+collide). Changing any `eval_*` setting needs no re-caching.
 
 ## Cache location
 

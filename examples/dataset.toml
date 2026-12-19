@@ -100,6 +100,18 @@ frame_buckets = [1, 33]
 # Seed for all shuffling, sampling and caption dropout.
 # seed = 0
 
+# ---------------- Inline eval splits ----------------
+
+# (dir) Split held-out eval and/or seed-stabilized eval_train sets directly from the training dataset without
+# duplicating files or re-caching. Splits are deterministic by item path hash (stable across --rescan) and happen at
+# the item level, so multi-res or multi-caption copies never leak between train and eval.
+# eval_size = 1000                  # or eval_fraction = 0.01 (held out from training across all resolutions)
+# eval_train_size = 1000            # or eval_train_fraction = 0.01 (drawn from remaining training items)
+# eval_resolutions = [1024]         # optional subset of resolutions for eval (default: all)
+# eval_name = 'eval'                # directories with the same eval_name are grouped; different names track separately
+# eval_train_name = 'eval_train'    # defaults to '<eval_name>_train'
+# eval_seed = 0                     # defaults to seed; set independently to keep eval fixed across training seeds
+
 # ---------------- Cache location ----------------
 
 # By default each directory is cached in <path>/cache/. Paths inside are relative, so the dataset folder can be moved.

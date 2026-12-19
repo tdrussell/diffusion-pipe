@@ -162,3 +162,79 @@ def test_eval_batch_config_defaults():
 def test_training_config_legacy_keys(key):
     with pytest.raises(ConfigError, match=key):
         parse_training_config({'dataset': '/x.toml', key: 1})
+
+
+def test_eval_split_config_and_grouping(dirs):
+    from dataset_v2.plan import dir_plan_settings
+    base_ds = parse({
+        'resolutions': [512, 1024], 'min_ar': 0.5, 'max_ar': 2.0, 'num_ar_buckets': 3,
+        'directory': [{'path': 'a'}, {'path': 'b'}],
+    }, dirs)
+    assert not base_ds.has_eval_splits
+    assert base_ds.inline_eval_specs() == {}
+
+    # Top-level defaults, per-dir overrides, opt-out dir with different resolutions, and separate eval_name.
+    (dirs / 'c').mkdir()
+    ds = parse({
+        'resolutions': [512, 1024], 'min_ar': 0.5, 'max_ar': 2.0, 'num_ar_buckets': 3,
+        'seed': 7, 'eval_fraction': 0.05, 'eval_train_fraction': 0.05, 'eval_resolutions': [1024],
+        'directory': [
+            {'path': 'a', 'eval_name': 'eval_a', 'eval_size': 100},
+            {'path': 'b', 'eval_name': 'eval_b', 'eval_train_size': 50, 'eval_seed': 99},
+            {'path': 'c', 'resolutions': [256], 'eval_size': 0, 'eval_train_size': 0},
+        ],
+    }, dirs)
+    assert ds.has_eval_splits
+    a, b, c = ds.directories
+    assert a.eval_size == 100 and a.eval_fraction is None
+    assert a.eval_train_fraction == 0.05 and a.eval_train_size is None
+    assert a.eval_name == 'eval_a' and a.eval_train_name == 'eval_a_train'
+    assert a.eval_resolutions == ((1024, 1024),) and a.eval_seed == 7
+    assert b.eval_fraction == 0.05 and b.eval_train_size == 50 and b.eval_seed == 99
+    assert b.eval_name == 'eval_b' and b.eval_train_name == 'eval_b_train'
+    assert not c.has_eval_split and c.eval_resolutions == ()
+
+    # Eval split settings must not invalidate directory hash or plan settings.
+    assert a.d_hash() == base_ds.directories[0].d_hash()
+    assert dir_plan_settings(a) == dir_plan_settings(base_ds.directories[0])
+
+    specs = ds.inline_eval_specs()
+    assert list(specs.keys()) == ['eval_a', 'eval_a_train', 'eval_b', 'eval_b_train']
+    assert [d.path for d in specs['eval_a'][0].directories] == [a.path] and specs['eval_a'][1] == 'eval'
+    assert [d.path for d in specs['eval_a_train'][0].directories] == [a.path] and specs['eval_a_train'][1] == 'eval_train'
+    assert [d.path for d in specs['eval_b'][0].directories] == [b.path] and specs['eval_b'][1] == 'eval'
+    assert [d.path for d in specs['eval_b_train'][0].directories] == [b.path] and specs['eval_b_train'][1] == 'eval_train'
+
+    # Shared eval_name merges directories into one eval dataset.
+    merged = parse({
+        'resolutions': [512], 'eval_size': 10, 'eval_train_size': 10,
+        'directory': [{'path': 'a'}, {'path': 'b'}],
+    }, dirs).inline_eval_specs()
+    assert list(merged.keys()) == ['eval', 'eval_train']
+    assert len(merged['eval'][0].directories) == 2
+    assert len(merged['eval_train'][0].directories) == 2
+
+
+@pytest.mark.parametrize('cfg,msg', [
+    ({'resolutions': [512], 'eval_size': 10, 'eval_fraction': 0.1, 'directory': [{'path': 'a'}]}, 'cannot both be set'),
+    ({'resolutions': [512], 'eval_train_size': 10, 'eval_train_fraction': 0.1, 'directory': [{'path': 'a'}]}, 'cannot both be set'),
+    ({'resolutions': [512], 'directory': [{'path': 'a', 'eval_size': 5, 'eval_fraction': 0.1}]}, 'cannot both be set'),
+    ({'resolutions': [512], 'eval_size': -1, 'directory': [{'path': 'a'}]}, 'eval_size'),
+    ({'resolutions': [512], 'eval_size': True, 'directory': [{'path': 'a'}]}, 'eval_size'),
+    ({'resolutions': [512], 'eval_fraction': 1.0, 'directory': [{'path': 'a'}]}, 'eval_fraction'),
+    ({'resolutions': [512], 'eval_fraction': -0.1, 'directory': [{'path': 'a'}]}, 'eval_fraction'),
+    ({'resolutions': [512], 'eval_train_fraction': 1.1, 'directory': [{'path': 'a'}]}, 'eval_train_fraction'),
+    ({'resolutions': [512], 'eval_size': 5, 'eval_resolutions': [1024], 'directory': [{'path': 'a'}]}, 'subset'),
+    ({'size_buckets': [[512, 512, 1]], 'eval_size': 5, 'eval_resolutions': [512], 'directory': [{'path': 'a'}]}, 'size_buckets'),
+    ({'resolutions': [512], 'eval_size': 5, 'eval_train_size': 5, 'eval_name': 'x', 'eval_train_name': 'x',
+      'directory': [{'path': 'a'}]}, 'collide'),
+    ({'resolutions': [512], 'directory': [
+        {'path': 'a', 'eval_size': 5, 'eval_name': 'foo'},
+        {'path': 'b', 'eval_train_size': 5, 'eval_train_name': 'foo'},
+    ]}, 'collide'),
+    ({'resolutions': [512], 'eval_size': 5, 'eval_name': '  ', 'directory': [{'path': 'a'}]}, 'eval_name'),
+    ({'resolutions': [512], 'eval_seed': True, 'directory': [{'path': 'a'}]}, 'eval_seed'),
+])
+def test_eval_split_validation_errors(dirs, cfg, msg):
+    with pytest.raises(ConfigError, match=msg):
+        parse(cfg, dirs)

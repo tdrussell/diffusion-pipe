@@ -1,4 +1,5 @@
-"""Fixed iteration order and random sampling (design §12.2, §12.3)."""
+"""Fixed iteration order, random sampling, and deterministic item-level eval splits (design §12.2, §12.3)."""
+import hashlib
 import json
 import math
 import os
@@ -10,6 +11,7 @@ import numpy as np
 from .keys import h128, h128_int64
 
 ORDER_VERSION = 1
+SPLIT_VERSION = 1
 
 
 def default_order_dir() -> str:
@@ -27,11 +29,121 @@ class DirView:
     n_examples: int
     media_offset: int
     n_media: int
+    example_mask: np.ndarray | None = None    # bool[n_examples] when split/filtered; None = all examples
+    split_key: object = None                  # included in order_fingerprint when not None
+
+
+def split_fingerprint(plan_fp: str, d_hash: int, split_settings: tuple) -> str:
+    return h128('split', plan_fp, int(d_hash), list(split_settings), SPLIT_VERSION).hex()
+
+
+def _resolve_split_count(size: int | None, frac: float | None, total: int, what: str, dir_name: str) -> int:
+    if size is not None:
+        return int(size)
+    if frac is not None:
+        n = int(round(frac * total))
+        if frac > 0 and n == 0:
+            raise ValueError(f'{dir_name}: {what}_fraction={frac} rounds to 0 items out of {total}')
+        return n
+    return 0
+
+
+def compute_item_split(paths: list[str], d_hash: int, eval_seed: int,
+                       eval_size: int | None, eval_fraction: float | None,
+                       eval_train_size: int | None, eval_train_fraction: float | None,
+                       dir_name: str = '') -> tuple[np.ndarray, np.ndarray]:
+    """Deterministically select (eval_items, eval_train_items) item-row indices for one directory.
+
+    Each item is hashed by its relative path with keyed blake2b-64 so membership stays stable across rescans.
+    `eval_items` takes the smallest hashes (held out from train); `eval_train_items` takes the largest hashes
+    among the remaining training items, so the two sets are always disjoint and independent.
+    """
+    n_items = len(paths)
+    n_eval = _resolve_split_count(eval_size, eval_fraction, n_items, 'eval', dir_name)
+    if n_eval > 0 and n_eval >= n_items:
+        raise ValueError(
+            f'{dir_name}: eval split requests {n_eval} items, leaving no training items (valid items: {n_items})')
+    n_train = n_items - n_eval
+    n_eval_train = _resolve_split_count(eval_train_size, eval_train_fraction, n_train, 'eval_train', dir_name)
+    if n_eval_train > n_train:
+        raise ValueError(
+            f'{dir_name}: eval_train split requests {n_eval_train} items, but only {n_train} training items '
+            f'remain after holding out {n_eval} eval items')
+    if n_eval == 0 and n_eval_train == 0:
+        empty = np.zeros(0, np.int64)
+        return empty, empty
+
+    key = h128('eval_split', int(eval_seed), int(d_hash))
+    b2b = hashlib.blake2b
+    from_bytes = int.from_bytes
+    hs = np.fromiter(
+        (from_bytes(b2b(p.encode('utf-8'), digest_size=8, key=key).digest(), 'little') for p in paths),
+        dtype=np.uint64, count=n_items,
+    )
+
+    if n_eval > 0:
+        part = np.argpartition(hs, n_eval - 1)
+        thresh = hs[part[n_eval - 1]]
+        less = np.flatnonzero(hs < thresh)
+        eq = np.flatnonzero(hs == thresh)
+        eval_items = np.sort(np.concatenate([less, eq[:n_eval - len(less)]])).astype(np.int64)
+    else:
+        eval_items = np.zeros(0, np.int64)
+
+    if n_eval_train == 0:
+        eval_train_items = np.zeros(0, np.int64)
+    else:
+        train_mask = np.ones(n_items, dtype=bool)
+        train_mask[eval_items] = False
+        train_idx = np.flatnonzero(train_mask)
+        if n_eval_train == len(train_idx):
+            eval_train_items = train_idx.astype(np.int64)
+        else:
+            th = hs[train_idx]
+            pos = len(th) - n_eval_train
+            part = np.argpartition(th, pos)
+            thresh = th[part[pos]]
+            greater = train_idx[th > thresh]
+            eq = train_idx[th == thresh]
+            need = n_eval_train - len(greater)
+            tail = eq[-need:] if need > 0 else np.zeros(0, np.int64)
+            eval_train_items = np.sort(np.concatenate([greater, tail])).astype(np.int64)
+
+    return eval_items, eval_train_items
+
+
+def load_or_build_item_split(order_dir: str, split_fp: str, is_builder: bool, barrier_fn, build_fn):
+    """Rank 0 computes and caches (eval_items, eval_train_items) under order_dir/splits/<split_fp>/."""
+    d = os.path.join(order_dir, 'splits', split_fp)
+    sj = os.path.join(d, 'split.json')
+    if is_builder and not os.path.exists(sj):
+        eval_items, eval_train_items = build_fn()
+        os.makedirs(d, exist_ok=True)
+        for name, arr in (('eval.npy', eval_items), ('eval_train.npy', eval_train_items)):
+            tmp = os.path.join(d, f'{name}.tmp.{os.getpid()}')
+            with open(tmp, 'wb') as f:
+                np.save(f, arr)
+            os.replace(tmp, os.path.join(d, name))
+        tmp = sj + f'.tmp.{os.getpid()}'
+        with open(tmp, 'w') as f:
+            json.dump({'split_fp': split_fp, 'n_eval': int(len(eval_items)),
+                       'n_eval_train': int(len(eval_train_items))}, f, indent=1)
+        os.replace(tmp, sj)
+    if barrier_fn is not None:
+        barrier_fn()
+    if not os.path.exists(sj):
+        raise RuntimeError(f'eval split {d} missing (built by rank 0)')
+    return np.load(os.path.join(d, 'eval.npy')), np.load(os.path.join(d, 'eval_train.npy'))
 
 
 def order_fingerprint(dirs: list, bucket_gbs: dict, seed: int) -> str:
     """bucket_gbs: {bucket key tuple: GBS}."""
-    return h128('order', sorted([(d.plan_fp, float(d.num_repeats)) for d in dirs]),
+    dir_entries = [
+        (d.plan_fp, float(d.num_repeats)) if d.split_key is None
+        else (d.plan_fp, float(d.num_repeats), d.split_key)
+        for d in dirs
+    ]
+    return h128('order', sorted(dir_entries, key=repr),
                 sorted([(list(k), int(v)) for k, v in bucket_gbs.items()], key=repr), int(seed), ORDER_VERSION).hex()
 
 
@@ -40,11 +152,14 @@ def build_fixed_order(dirs: list, example_bucket: np.ndarray, bucket_keys: list,
     Returns (order int64, batches int64 [n, 2], stats dict)."""
     ids = []
     for d in dirs:
-        base = np.arange(d.ex_offset, d.ex_offset + d.n_examples, dtype=np.int64)
+        if d.example_mask is None:
+            base = np.arange(d.ex_offset, d.ex_offset + d.n_examples, dtype=np.int64)
+        else:
+            base = d.ex_offset + np.flatnonzero(d.example_mask).astype(np.int64)
         k = int(math.floor(d.num_repeats))
         frac = d.num_repeats - k
         parts = [base] * k
-        n_sub = int(round(frac * d.n_examples))
+        n_sub = int(round(frac * len(base)))
         if n_sub > 0:
             rng = np.random.default_rng([seed, d.d_hash, 1])
             parts.append(np.sort(rng.choice(base, size=n_sub, replace=False)))
@@ -156,6 +271,7 @@ class RandomSampler:
         self.entries, self.cums, self.mass = [], [], np.zeros(nb)
         for b in range(nb):
             e = order[starts[b]:ends[b]]
+            e = e[media_mass[e] > 0]
             c = np.cumsum(media_mass[e], dtype=np.float64)
             self.entries.append(e)
             self.cums.append(c)
@@ -164,15 +280,16 @@ class RandomSampler:
         w = self.mass / self.gbs
         if w.sum() <= 0:
             raise ValueError('random sampling: total sampling mass is zero')
-        self.bucket_cum = np.cumsum(w)
+        self.active_buckets = np.flatnonzero(w > 0)
+        self.bucket_cum = np.cumsum(w[self.active_buckets])
         p = w / w.sum()
         self.mean_gbs = float((p * self.gbs).sum())
         self.nominal_len = int(math.ceil(n_images / self.mean_gbs)) if n_images else 0
 
     def global_batch(self, s: int) -> np.ndarray:
         rng = np.random.default_rng([self.seed, 3, int(s)])
-        b = int(np.searchsorted(self.bucket_cum, rng.random() * self.bucket_cum[-1], 'right'))
-        b = min(b, len(self.gbs) - 1)
+        idx = int(np.searchsorted(self.bucket_cum, rng.random() * self.bucket_cum[-1], 'right'))
+        b = int(self.active_buckets[min(idx, len(self.active_buckets) - 1)])
         n = int(self.gbs[b])
         c = self.cums[b]
         pick = np.searchsorted(c, rng.random(n) * c[-1], 'right')

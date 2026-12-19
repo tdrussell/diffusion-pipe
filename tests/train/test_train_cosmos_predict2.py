@@ -208,3 +208,61 @@ def test_caption_fn_with_uncached_text_embeddings(tmp_path):
     captions = {line.split('\t', 1)[1].rsplit(', built ', 1)[0] for line in lines}
     assert captions <= set(TRAIN_CAPTIONS), captions
     check_finite_series(read_scalars(only_run_dir(config['output_dir'])), 'train/loss', range(1, FIRST_RUN_STEPS + 1))
+
+
+def test_inline_eval_splits_e2e(tmp_path):
+    # Single dataset config with two directories:
+    # - dir_a: multi-res [64, 96], eval_resolutions = [96], eval_name = 'eval_a', eval_size = 2, eval_train_size = 2
+    # - dir_b: opts out of eval completely
+    # Plus sampling = 'random' and caption_dropout > 0 (eval splits share the training plan and force fixed + dropout=0).
+    dir_a, _ = make_image_dir(tmp_path / 'dir_a', [(80, 80)] * 6, [f'img a {i}' for i in range(6)])
+    dir_b, _ = make_image_dir(tmp_path / 'dir_b', [(80, 80)] * 4, [f'img b {i}' for i in range(4)])
+    ds_path = write_toml(tmp_path / 'dataset.toml', {
+        'resolutions': [64, 96],
+        'min_ar': 0.5,
+        'max_ar': 2.0,
+        'num_ar_buckets': 3,
+        'sampling': 'random',
+        'caption_dropout': 0.2,
+        'eval_resolutions': [96],
+        'directory': [
+            {'path': str(dir_a), 'eval_name': 'eval_a', 'eval_size': 2, 'eval_train_size': 2},
+            {'path': str(dir_b)},
+        ],
+    })
+    config = {
+        'output_dir': str(tmp_path / 'output'),
+        'dataset': str(ds_path),
+        'epochs': 100,
+        'max_steps': FIRST_RUN_STEPS,
+        'micro_batch_size_per_gpu': 1,
+        'eval_micro_batch_size_per_gpu': 1,
+        'pipeline_stages': 1,
+        'gradient_accumulation_steps': 2,
+        'eval_gradient_accumulation_steps': 1,
+        'gradient_clipping': 1.0,
+        'eval_every_n_steps': EVAL_EVERY,
+        'eval_before_first_step': True,
+        'save_every_n_steps': SAVE_EVERY,
+        'activation_checkpointing': True,
+        'partition_method': 'parameters',
+        'save_dtype': 'bfloat16',
+        'model': {
+            'type': 'anima',
+            'dtype': 'bfloat16',
+            'llm_path': 'random_init',
+            'random_init': random_init_config('anima'),
+        },
+        'adapter': {'type': 'lora', 'rank': 4, 'dtype': 'bfloat16'},
+        'optimizer': {'type': 'adamw', 'lr': 1e-4, 'weight_decay': 0.01},
+        'iteration_order_dir': str(tmp_path / 'iteration_orders'),
+    }
+    config_path = write_toml(tmp_path / 'config.toml', config)
+    run_cache(config_path, tmp_path / 'cache.log', num_gpus=1)
+    log = run_train(config_path, tmp_path / 'train.log', num_gpus=1)
+    assert "inline eval split 'eval_a' (eval): 2 examples" in log
+    assert "inline eval split 'eval_a_train' (eval_train): 2 examples" in log
+    scalars = read_scalars(only_run_dir(config['output_dir']))
+    check_finite_series(scalars, 'train/loss', range(1, FIRST_RUN_STEPS + 1))
+    check_finite_series(scalars, 'eval_a/loss', [0, 2])
+    check_finite_series(scalars, 'eval_a_train/loss', [0, 2])

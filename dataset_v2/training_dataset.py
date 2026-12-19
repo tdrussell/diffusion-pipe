@@ -6,6 +6,7 @@ import time
 import warnings
 
 import numpy as np
+import pyarrow as pa
 import torch
 
 from . import caption_fn as caption_fns
@@ -13,8 +14,8 @@ from . import records
 from .config import BatchConfig, ConfigError, DatasetConfig, with_eval_overrides
 from .media import preprocess_item
 from .plan import load_plan
-from .sampling import (DirView, FixedSampler, RandomSampler, build_fixed_order, default_order_dir,
-                       load_or_build_fixed_order, order_fingerprint)
+from .sampling import (DirView, FixedSampler, RandomSampler, build_fixed_order, compute_item_split, default_order_dir,
+                       load_or_build_fixed_order, load_or_build_item_split, order_fingerprint, split_fingerprint)
 from .scan import SourceReader
 from .storage import default_storage
 from .store import NO_PACK, col_np
@@ -56,6 +57,7 @@ class _Dir:
         self.manifest = plan.manifest
         m, e, it = plan.media, plan.examples, plan.items
         self.m_item_row = col_np(m, 'item_row')
+        self.m_res_idx = col_np(m, 'res_idx')
         self.m_w, self.m_h, self.m_f = col_np(m, 'w'), col_np(m, 'h'), col_np(m, 'frames')
         self.m_kind, self.m_area = col_np(m, 'bucket_kind'), col_np(m, 'bucket_area')
         self.m_pack, self.m_off, self.m_len = col_np(m, 'pack_id'), col_np(m, 'offset'), col_np(m, 'length')
@@ -80,11 +82,22 @@ class TrainingDataset(torch.utils.data.Dataset):
     `batch_cfg.grad_accum` micro-batches, each collated from its own examples."""
 
     def __init__(self, dataset_cfg: DatasetConfig, spec, batch_cfg: BatchConfig, dp_rank: int = 0, dp_world: int = 1,
-                 barrier_fn=None, is_eval: bool = False, iteration_order_dir: str | None = None, storage=None):
+                 barrier_fn=None, is_eval: bool = False, iteration_order_dir: str | None = None, storage=None,
+                 split: str | None = None):
         if batch_cfg.dp_world != dp_world:
             from dataclasses import replace
             batch_cfg = replace(batch_cfg, dp_world=dp_world)
-        if is_eval:
+        if split not in (None, 'train', 'eval', 'eval_train'):
+            raise ValueError(f"split must be None, 'train', 'eval', or 'eval_train', got {split!r}")
+        if split is None and not is_eval and dataset_cfg.has_eval_splits:
+            split = 'train'
+        if split in ('eval', 'eval_train'):
+            is_eval = True
+        elif split == 'train' and is_eval:
+            raise ValueError("split='train' cannot be used with is_eval=True")
+        if is_eval and split is None:
+            if dataset_cfg.has_eval_splits:
+                raise ConfigError('standalone eval dataset cannot define inline eval splits')
             dataset_cfg = with_eval_overrides(dataset_cfg)
             if dataset_cfg.sampling != 'fixed':
                 raise ValueError('eval datasets must use fixed sampling')
@@ -93,8 +106,9 @@ class TrainingDataset(torch.utils.data.Dataset):
         self.batch_cfg = batch_cfg
         self.dp_rank, self.dp_world = dp_rank, dp_world
         self.is_eval = is_eval
+        self.split = split
         self.grad_accum = batch_cfg.grad_accum
-        self.mode = dataset_cfg.sampling
+        self.mode = 'fixed' if split in ('eval', 'eval_train') else dataset_cfg.sampling
         self.seed = dataset_cfg.seed
         self.storage = storage or default_storage()
         self._readers = {}
@@ -113,7 +127,62 @@ class TrainingDataset(torch.utils.data.Dataset):
         self.dirs = [_Dir(k, d, load_plan(d, spec)) for k, d in enumerate(ordered)]
         self.ex_off = np.cumsum([0] + [x.n_examples for x in self.dirs]).astype(np.int64)
         self.media_off = np.cumsum([0] + [x.n_media for x in self.dirs]).astype(np.int64)
-        self.n_examples = int(self.ex_off[-1])
+
+        order_dir = iteration_order_dir or default_order_dir()
+        item_masks, example_masks, split_keys = [], [], []
+        if split is not None:
+            for x in self.dirs:
+                d = x.d
+                n_items = len(x.i_item_idx)
+                if d.has_eval_split:
+                    s_fp = split_fingerprint(x.plan.plan_fp, d.d_hash(), d.eval_split_settings())
+
+                    def _build_split(x=x, d=d):
+                        paths = x.manifest.table.column('path').take(pa.array(x.i_item_idx, pa.int64())).to_pylist()
+                        return compute_item_split(
+                            paths, d.d_hash(), d.eval_seed, d.eval_size, d.eval_fraction,
+                            d.eval_train_size, d.eval_train_fraction, d.name(),
+                        )
+
+                    eval_items, eval_train_items = load_or_build_item_split(
+                        order_dir, s_fp, dp_rank == 0, barrier_fn, _build_split)
+                    if split == 'train':
+                        im = np.ones(n_items, dtype=bool)
+                        im[eval_items] = False
+                        sk = ('train', s_fp) if len(eval_items) else None
+                    elif split == 'eval':
+                        im = np.zeros(n_items, dtype=bool)
+                        im[eval_items] = True
+                        eff_res = [list(r) for r in (d.eval_resolutions or d.resolutions)]
+                        sk = ('eval', s_fp, eff_res)
+                    else:
+                        im = np.zeros(n_items, dtype=bool)
+                        im[eval_train_items] = True
+                        eff_res = [list(r) for r in (d.eval_resolutions or d.resolutions)]
+                        sk = ('eval_train', s_fp, eff_res)
+                elif split == 'train':
+                    im, sk = None, None
+                else:
+                    im, sk = np.zeros(n_items, dtype=bool), (split, 'empty')
+
+                if im is None:
+                    em = None
+                else:
+                    mm = im[x.m_item_row]
+                    if split in ('eval', 'eval_train') and d.eval_resolutions:
+                        allowed = [d.resolutions.index(r) for r in d.eval_resolutions]
+                        mm = mm & np.isin(x.m_res_idx, allowed)
+                    em = mm[x.e_media]
+                item_masks.append(im)
+                example_masks.append(em)
+                split_keys.append(sk)
+        else:
+            item_masks = [None] * len(self.dirs)
+            example_masks = [None] * len(self.dirs)
+            split_keys = [None] * len(self.dirs)
+
+        self.n_examples = sum(int(m.sum()) if m is not None else x.n_examples
+                              for x, m in zip(self.dirs, example_masks))
 
         # Global bucket table.
         codes = [_bucket_codes(x.m_kind, x.m_w, x.m_h, x.m_f, x.m_area) for x in self.dirs]
@@ -124,8 +193,11 @@ class TrainingDataset(torch.utils.data.Dataset):
         self.bucket_per_rank = np.array([batch_cfg.per_rank(bucket_side(k), k[2]) for k in self.bucket_keys], np.int64)
         self.bucket_gbs = self.bucket_per_rank * dp_world
 
-        views = [DirView(x.d.d_hash(), x.plan.plan_fp, x.d.num_repeats, x.d.sampling_weight, int(self.ex_off[k]),
-                         x.n_examples, int(self.media_off[k]), x.n_media) for k, x in enumerate(self.dirs)]
+        views = [DirView(x.d.d_hash(), x.plan.plan_fp,
+                         1.0 if split in ('eval', 'eval_train') else x.d.num_repeats,
+                         x.d.sampling_weight, int(self.ex_off[k]), x.n_examples, int(self.media_off[k]), x.n_media,
+                         example_masks[k], split_keys[k])
+                 for k, x in enumerate(self.dirs)]
         self.order_fp = None
         if self.mode == 'fixed':
             gbs_map = {k: int(g) for k, g in zip(self.bucket_keys, self.bucket_gbs)}
@@ -138,7 +210,7 @@ class TrainingDataset(torch.utils.data.Dataset):
                 return build_fixed_order(views, ex_bucket.astype(np.int64), self.bucket_keys, self.bucket_gbs, self.seed)
 
             order, batches, self.order_meta = load_or_build_fixed_order(
-                iteration_order_dir or default_order_dir(), self.order_fp, dp_rank == 0, barrier_fn, build)
+                order_dir, self.order_fp, dp_rank == 0, barrier_fn, build)
             self.sampler = FixedSampler(order, batches, self.seed)
             self.n_batches = self.sampler.n_batches
             if self.n_batches == 0:
@@ -149,11 +221,16 @@ class TrainingDataset(torch.utils.data.Dataset):
             n_images = 0
             for k, x in enumerate(self.dirs):
                 m_i = x.d.sampling_weight * x.i_weight.astype(np.float64)
+                im = item_masks[k]
+                if im is not None:
+                    m_i = np.where(im, m_i, 0.0)
+                    n_images += int(im.sum())
+                else:
+                    n_images += len(x.i_weight)
                 n_res = x.i_media_count[x.m_item_row].astype(np.float64)
                 mass.append(m_i[x.m_item_row] / n_res)
                 ex_start.append(x.m_ex_start.astype(np.int64) + self.ex_off[k])
                 ex_count.append(x.m_ex_count.astype(np.int64))
-                n_images += len(x.i_weight)
             self.sampler = RandomSampler(np.concatenate(mass), self.media_bucket, self.bucket_gbs,
                                          np.concatenate(ex_start), np.concatenate(ex_count), n_images, self.seed)
             self.n_batches = self.sampler.nominal_len
@@ -224,7 +301,7 @@ class TrainingDataset(torch.utils.data.Dataset):
             if self.spec.audio_sample_rate:
                 out['audio_pixels'] = mt.audio
             out['ref_pixels'] = mt.refs
-        drop = self.dropout_draw(s, slot, x.d.caption_dropout)
+        drop = False if self.is_eval else self.dropout_draw(s, slot, x.d.caption_dropout)
         for i in x.te_rec:
             rows = x.e_te_u[i] if drop else x.e_te[i]
             r = int(rows[e])

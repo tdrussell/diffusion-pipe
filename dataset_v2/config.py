@@ -26,6 +26,8 @@ DIR_KEYS = {
     'video_clip_mode', 'caption_prefix', 'tag_shuffle_variants', 'tag_shuffle_delimiter', 'skip_empty_caption',
     'caption_dropout', 'caption_fn', 'caption_fn_args', 'num_repeats', 'sampling_weight', 'control_path', 'mask_path',
     'metadata_file', 'caption_columns',
+    'eval_size', 'eval_fraction', 'eval_train_size', 'eval_train_fraction',
+    'eval_name', 'eval_train_name', 'eval_resolutions', 'eval_seed',
 }
 DIR_ONLY_KEYS = {'path'}
 TOP_ONLY_KEYS = {'sampling', 'seed', 'cache_root', 'directory'}
@@ -77,10 +79,33 @@ class DirectoryConfig:
     caption_fn: str | None = None   # 'module:function' or '/abs/file.py:function' (see caption_fn.py)
     caption_fn_args: dict = field(default_factory=dict, hash=False)
     caption_columns: tuple = ()     # metadata columns whose non-null values are the item's captions, in order
+    eval_size: int | None = None
+    eval_fraction: float | None = None
+    eval_train_size: int | None = None
+    eval_train_fraction: float | None = None
+    eval_name: str = 'eval'
+    eval_train_name: str = 'eval_train'
+    eval_resolutions: tuple = ()    # subset of resolutions for eval; empty = all resolutions
+    eval_seed: int = 0
 
     @property
     def num_resolutions(self) -> int:
         return 1 if self.mode == 'sized' else len(self.resolutions)
+
+    @property
+    def has_eval(self) -> bool:
+        return self.eval_size is not None or self.eval_fraction is not None
+
+    @property
+    def has_eval_train(self) -> bool:
+        return self.eval_train_size is not None or self.eval_train_fraction is not None
+
+    @property
+    def has_eval_split(self) -> bool:
+        return self.has_eval or self.has_eval_train
+
+    def eval_split_settings(self):
+        return (self.eval_seed, self.eval_size, self.eval_fraction, self.eval_train_size, self.eval_train_fraction)
 
     def listing_settings(self):
         s = (self.path, list(self.control_paths), self.mask_path, self.metadata_file)
@@ -105,6 +130,25 @@ class DatasetConfig:
     seed: int
     cache_root: str | None
     source: str | None = None
+
+    @property
+    def has_eval_splits(self) -> bool:
+        return any(d.has_eval_split for d in self.directories)
+
+    def inline_eval_specs(self) -> dict:
+        """Return {name: (DatasetConfig, role)} for inline eval splits (role in ('eval', 'eval_train')),
+        grouped by eval_name / eval_train_name in order of first appearance."""
+        import dataclasses
+        groups = {}
+        for d in self.directories:
+            if d.has_eval:
+                groups.setdefault(d.eval_name, ('eval', []))[1].append(d)
+            if d.has_eval_train:
+                groups.setdefault(d.eval_train_name, ('eval_train', []))[1].append(d)
+        return {
+            name: (dataclasses.replace(self, directories=tuple(ds)), role)
+            for name, (role, ds) in groups.items()
+        }
 
 
 def _sanitize(name: str) -> str:
@@ -174,6 +218,31 @@ def _check_unknown(d: dict, allowed: set, where: str):
             raise ConfigError(msg)
 
 
+def _parse_split_amount(top: dict, d: dict, size_key: str, frac_key: str, allow_one: bool, where: str):
+    if size_key in d and frac_key in d:
+        raise ConfigError(f'{where}: {size_key} and {frac_key} cannot both be set')
+    if size_key in d:
+        size, frac = d[size_key], None
+    elif frac_key in d:
+        size, frac = None, d[frac_key]
+    else:
+        size, frac = top.get(size_key), top.get(frac_key)
+    if size is not None:
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+            raise ConfigError(f'{where}: {size_key} must be a non-negative integer')
+        size = None if size == 0 else int(size)
+    if frac is not None:
+        if isinstance(frac, bool) or not isinstance(frac, (int, float)) or math.isnan(float(frac)):
+            raise ConfigError(f'{where}: {frac_key} must be a number')
+        frac = float(frac)
+        hi_ok = frac <= 1.0 if allow_one else frac < 1.0
+        if not (0.0 <= frac and hi_ok):
+            bound = '[0, 1]' if allow_one else '[0, 1)'
+            raise ConfigError(f'{where}: {frac_key} must be in {bound}')
+        frac = None if frac == 0.0 else frac
+    return size, frac
+
+
 def parse_dataset_config(cfg: dict, base_dir: str | None = None, source: str | None = None) -> DatasetConfig:
     """Parse a dataset.toml dict. Relative paths are resolved against base_dir (default: cwd)."""
     base_dir = base_dir or os.getcwd()
@@ -182,6 +251,12 @@ def parse_dataset_config(cfg: dict, base_dir: str | None = None, source: str | N
     for k in DIR_ONLY_KEYS:
         if k in cfg:
             raise ConfigError(f'dataset config: {k!r} must be set inside a [[directory]] table')
+    if 'eval_size' in cfg and 'eval_fraction' in cfg:
+        raise ConfigError('dataset config (top level): eval_size and eval_fraction cannot both be set')
+    if 'eval_train_size' in cfg and 'eval_train_fraction' in cfg:
+        raise ConfigError('dataset config (top level): eval_train_size and eval_train_fraction cannot both be set')
+    if 'eval_resolutions' in cfg:
+        _normalize_resolutions(cfg['eval_resolutions'], 'dataset config (top level): eval_resolutions')
 
     sampling = cfg.get('sampling', 'fixed')
     if sampling not in ('fixed', 'random'):
@@ -323,6 +398,39 @@ def parse_dataset_config(cfg: dict, base_dir: str | None = None, source: str | N
                 raise ConfigError(f'{where}: caption_columns needs a metadata_file')
             caption_columns = tuple(cc)
 
+        eval_size, eval_fraction = _parse_split_amount(cfg, d, 'eval_size', 'eval_fraction', False, where)
+        eval_train_size, eval_train_fraction = _parse_split_amount(
+            cfg, d, 'eval_train_size', 'eval_train_fraction', True, where)
+        eval_name = get('eval_name', 'eval')
+        if not isinstance(eval_name, str) or not eval_name.strip():
+            raise ConfigError(f'{where}: eval_name must be a non-empty string')
+        if 'eval_train_name' in d:
+            eval_train_name = d['eval_train_name']
+        elif 'eval_name' in d:
+            eval_train_name = f'{eval_name}_train'
+        elif 'eval_train_name' in cfg:
+            eval_train_name = cfg['eval_train_name']
+        else:
+            eval_train_name = f'{eval_name}_train'
+        if not isinstance(eval_train_name, str) or not eval_train_name.strip():
+            raise ConfigError(f'{where}: eval_train_name must be a non-empty string')
+        eval_seed_raw = get('eval_seed', seed)
+        if isinstance(eval_seed_raw, bool) or not isinstance(eval_seed_raw, int):
+            raise ConfigError(f'{where}: eval_seed must be an integer')
+        eval_seed = int(eval_seed_raw)
+        participates_eval = (eval_size is not None or eval_fraction is not None
+                             or eval_train_size is not None or eval_train_fraction is not None)
+        er_raw = get('eval_resolutions')
+        eval_resolutions = ()
+        if er_raw is not None and (participates_eval or 'eval_resolutions' in d):
+            if mode == 'sized':
+                raise ConfigError(f'{where}: eval_resolutions cannot be used with size_buckets')
+            eval_resolutions = _normalize_resolutions(er_raw, f'{where}: eval_resolutions')
+            extra_res = [r for r in eval_resolutions if r not in resolutions]
+            if extra_res:
+                raise ConfigError(f'{where}: eval_resolutions {extra_res} must be a subset of resolutions '
+                                  f'{list(resolutions)}')
+
         directories.append(DirectoryConfig(
             path=path, control_paths=control_paths, mask_path=mask_path, metadata_file=metadata_file,
             mode=mode, resolutions=resolutions, ars=ars, frame_buckets=frame_buckets, size_buckets=size_buckets,
@@ -332,6 +440,9 @@ def parse_dataset_config(cfg: dict, base_dir: str | None = None, source: str | N
             num_repeats=num_repeats, sampling_weight=sampling_weight,
             cache_dir=cache_dir_for(path, cache_root), index=i,
             caption_fn=caption_fn, caption_fn_args=dict(caption_fn_args), caption_columns=caption_columns,
+            eval_size=eval_size, eval_fraction=eval_fraction, eval_train_size=eval_train_size,
+            eval_train_fraction=eval_train_fraction, eval_name=eval_name, eval_train_name=eval_train_name,
+            eval_resolutions=eval_resolutions, eval_seed=eval_seed,
         ))
 
     modes = {d.mode for d in directories}
@@ -344,6 +455,11 @@ def parse_dataset_config(cfg: dict, base_dir: str | None = None, source: str | N
         if k in seen:
             raise ConfigError(f'{d.name()}: same path and listing settings as [[directory]] #{seen[k]}; use num_repeats instead')
         seen[k] = d.index
+    eval_names = {d.eval_name for d in directories if d.has_eval}
+    eval_train_names = {d.eval_train_name for d in directories if d.has_eval_train}
+    overlap = eval_names & eval_train_names
+    if overlap:
+        raise ConfigError(f'dataset config: eval_name and eval_train_name cannot collide ({sorted(overlap)[0]!r})')
 
     return DatasetConfig(directories=tuple(directories), sampling=sampling, seed=seed, cache_root=cache_root, source=source)
 

@@ -12,7 +12,7 @@ import torch
 
 from dataset_v2.caching import CacheOptions, CachingError, run_caching, run_gc
 from dataset_v2.legacy import LegacyCacheError
-from dataset_v2.config import BatchConfig, load_dataset_config, load_training_config, with_eval_overrides
+from dataset_v2.config import BatchConfig, ConfigError, load_dataset_config, load_training_config, with_eval_overrides
 from models.registry import check_model_type, get_model_class
 from utils import common
 from utils.config import normalize_config
@@ -59,9 +59,20 @@ def parse_args(argv=None):
 def main(argv=None, spec_factory=spec_from_training_config):
     args = parse_args(argv)
     config, tcfg = load_training_config(args.config)
-    datasets = [load_dataset_config(tcfg.dataset)]
-    for _, path in tcfg.eval_datasets:
-        datasets.append(with_eval_overrides(load_dataset_config(path)))
+    train_ds = load_dataset_config(tcfg.dataset)
+    datasets = [train_ds]
+    inline_names = set(train_ds.inline_eval_specs())
+    seen_eval_names = set()
+    for name, path in tcfg.eval_datasets:
+        ds = load_dataset_config(path)
+        if ds.has_eval_splits:
+            raise ConfigError(f'eval dataset {name!r} ({path}): eval_datasets configs cannot define inline eval splits')
+        if name in seen_eval_names:
+            raise ConfigError(f'duplicate eval dataset name {name!r}')
+        if name in inline_names:
+            raise ConfigError(f'inline eval split {name!r} collides with an entry in eval_datasets')
+        seen_eval_names.add(name)
+        datasets.append(with_eval_overrides(ds))
     if spec_factory is spec_from_training_config:
         check_model_type(config.get('model', {}).get('type'))     # here, rather than once per caching process
     if args.gc:

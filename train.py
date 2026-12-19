@@ -19,7 +19,7 @@ from tqdm import tqdm
 import numpy as np
 
 from utils import common
-from dataset_v2.config import BatchConfig, load_dataset_config, parse_training_config, with_eval_overrides
+from dataset_v2.config import BatchConfig, ConfigError, load_dataset_config, parse_training_config, with_eval_overrides
 from dataset_v2.plan import load_plan
 from dataset_v2.spec import without_callables
 from dataset_v2.training_dataset import TrainingDataset
@@ -149,6 +149,10 @@ def _evaluate(model_engine, eval_dataloaders, tb_writer, step, eval_gradient_acc
 
     start = time.time()
     for name, eval_dataloader in eval_dataloaders.items():
+        seed = get_rank()
+        random.seed(seed)
+        torch.manual_seed(seed)
+        np.random.seed(seed)
         losses = []
         for quantile in TIMESTEP_QUANTILES_FOR_EVAL:
             loss = evaluate_single(model_engine, eval_dataloader, eval_gradient_accumulation_steps, quantile, pbar=pbar)
@@ -177,10 +181,6 @@ def evaluate(model, model_engine, eval_dataloaders, tb_writer, step, eval_gradie
     empty_cuda_cache()
     model.prepare_block_swap_inference(disable_block_swap=disable_block_swap)
     with torch.no_grad(), isolate_rng():
-        seed = get_rank()
-        random.seed(seed)
-        torch.manual_seed(seed)
-        np.random.seed(seed)
         _evaluate(model_engine, eval_dataloaders, tb_writer, step, eval_gradient_accumulation_steps)
     empty_cuda_cache()
     model.prepare_block_swap_training()
@@ -212,34 +212,50 @@ def check_removed_caching_options(args, config):
 
 def load_dataset_configs(config, config_path):
     """Parse the dataset keys of the training config and every dataset config. Returns (training data config,
-    train dataset config, {eval name: eval dataset config})."""
+    train dataset config, {eval name: eval dataset config}, {inline eval name: (dataset config, role)})."""
     tcfg = parse_training_config(config, base_dir=os.path.dirname(os.path.realpath(config_path)))
     train_cfg = load_dataset_config(tcfg.dataset)
-    eval_cfgs = {name: with_eval_overrides(load_dataset_config(path)) for name, path in tcfg.eval_datasets}
-    return tcfg, train_cfg, eval_cfgs
+    eval_cfgs = {}
+    for name, path in tcfg.eval_datasets:
+        ds = load_dataset_config(path)
+        if ds.has_eval_splits:
+            raise ConfigError(f'eval dataset {name!r} ({path}): eval_datasets configs cannot define inline eval splits')
+        if name in eval_cfgs:
+            raise ConfigError(f'duplicate eval dataset name {name!r}')
+        eval_cfgs[name] = with_eval_overrides(ds)
+    inline_eval_specs = train_cfg.inline_eval_specs()
+    for name in inline_eval_specs:
+        if name in eval_cfgs:
+            raise ConfigError(f'inline eval split {name!r} collides with an entry in eval_datasets')
+    return tcfg, train_cfg, eval_cfgs, inline_eval_specs
 
 
-def build_dataloaders(tcfg, train_cfg, eval_cfgs, spec, model, model_engine):
+def build_dataloaders(tcfg, train_cfg, eval_cfgs, spec, model, model_engine, inline_eval_specs=None):
     dp_rank = model_engine.grid.get_data_parallel_rank()
     dp_world = model_engine.grid.get_data_parallel_world_size()
     # Workers never need the model's callables, and must not import the model module (CUDA, ComfyUI).
     spec = without_callables(spec)
 
-    def make(ds_cfg, batch_cfg, is_eval):
+    def make(ds_cfg, batch_cfg, is_eval, split=None):
         return TrainingDataset(ds_cfg, spec, batch_cfg, dp_rank=dp_rank, dp_world=dp_world, barrier_fn=dist.barrier,
-                               is_eval=is_eval, iteration_order_dir=tcfg.iteration_order_dir)
+                               is_eval=is_eval, iteration_order_dir=tcfg.iteration_order_dir, split=split)
 
     train_batch_cfg = BatchConfig.from_training_config(tcfg, dp_world)
     assert train_batch_cfg.grad_accum == model_engine.gradient_accumulation_steps()
-    train_dataloader = TrainerDataLoader(
-        make(train_cfg, train_batch_cfg, False), model, model_engine, num_workers=tcfg.num_dataloader_workers,
-    )
+    train_ds = make(train_cfg, train_batch_cfg, False, split='train' if train_cfg.has_eval_splits else None)
+    train_dataloader = TrainerDataLoader(train_ds, model, model_engine, num_workers=tcfg.num_dataloader_workers)
+    eval_batch_cfg = BatchConfig.for_eval(tcfg, dp_world)
     # No workers for eval: reset() after each of the timestep quantiles would restart them.
     eval_dataloaders = {
-        name: TrainerDataLoader(make(ds_cfg, BatchConfig.for_eval(tcfg, dp_world), True), model, model_engine,
-                                num_workers=0)
+        name: TrainerDataLoader(make(ds_cfg, eval_batch_cfg, True), model, model_engine, num_workers=0)
         for name, ds_cfg in eval_cfgs.items()
     }
+    for name, (ds_cfg, role) in (inline_eval_specs or {}).items():
+        ds = make(ds_cfg, eval_batch_cfg, True, split=role)
+        if is_main_process():
+            print(f'[dataset_v2] inline eval split {name!r} ({role}): {ds.n_examples} examples, '
+                  f'{len(ds)} eval batches across {len(ds.dirs)} dir(s)')
+        eval_dataloaders[name] = TrainerDataLoader(ds, model, model_engine, num_workers=0)
     return train_dataloader, eval_dataloaders
 
 
@@ -291,7 +307,7 @@ if __name__ == '__main__':
 
     # The dataset is cached beforehand by cache_dataset.py.
     check_removed_caching_options(args, config)
-    tcfg, train_dataset_cfg, eval_dataset_cfgs = load_dataset_configs(config, args.config)
+    tcfg, train_dataset_cfg, eval_dataset_cfgs, inline_eval_specs = load_dataset_configs(config, args.config)
     dataset_spec = model.get_dataset_spec()
     if not args.test_sample:
         # Fail now, before loading the diffusion model, if caching hasn't been done for the current config.
@@ -608,7 +624,7 @@ if __name__ == '__main__':
          model_engine.first_last_stage_group = dist.new_group(ranks=[grid.pp_group[0], grid.pp_group[-1]])
 
     train_dataloader, eval_dataloaders = build_dataloaders(
-        tcfg, train_dataset_cfg, eval_dataset_cfgs, dataset_spec, model, model_engine)
+        tcfg, train_dataset_cfg, eval_dataset_cfgs, dataset_spec, model, model_engine, inline_eval_specs)
 
     # Might be useful because we set things in fp16 / bf16 without explicitly enabling Deepspeed fp16 mode.
     # Unsure if really needed.
