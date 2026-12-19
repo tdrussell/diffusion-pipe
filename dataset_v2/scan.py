@@ -345,7 +345,10 @@ def listing_fingerprint(d: DirectoryConfig) -> str:
     if d.metadata_file:
         st = os.stat(d.metadata_file)
         mf = (d.metadata_file, st.st_size, st.st_mtime_ns)
-    return h128('listing', d.path, list(d.control_paths), d.mask_path, mf, LISTING_VERSION).hex()
+    key = ['listing', d.path, list(d.control_paths), d.mask_path, mf, LISTING_VERSION]
+    if d.caption_columns:   # appended only when set, so listings made without it keep their fingerprint
+        key.append(('caption_columns', list(d.caption_columns)))
+    return h128(*key).hex()
 
 
 def listing_dir(d: DirectoryConfig) -> str:
@@ -391,6 +394,31 @@ def _read_metadata_rows(reader: SourceReader, path: str) -> list[dict]:
 META_KNOWN = {'file', 'caption', 'weight', 'refs', 'mask', 'width', 'height', 'frames', 'fps'}
 
 
+def _check_caption_columns(d: DirectoryConfig, rows: list, where: str):
+    """caption_columns must name columns of the metadata file other than the reserved ones, and replaces its
+    caption column. Without it (and without caption_fn), a file whose captions are only in caption_* columns
+    is an error rather than training on empty captions."""
+    if not rows:
+        return
+    keys = set().union(*(r.keys() for r in rows))
+    has_caption = any(r.get('caption') is not None for r in rows)
+    if d.caption_columns:
+        reserved = [c for c in d.caption_columns if c in META_KNOWN and c != 'caption']
+        if reserved:
+            raise ListingError(f'{where}: caption_columns: {reserved} are reserved metadata columns')
+        missing = [c for c in d.caption_columns if c not in keys]
+        if missing:
+            raise ListingError(f'{where}: caption_columns: {missing} not in the metadata file')
+        if has_caption and 'caption' not in d.caption_columns:
+            raise ListingError(f'{where}: the metadata file has a caption column, which caption_columns replaces; '
+                               f"add 'caption' to caption_columns or drop the column")
+    elif not d.caption_fn and not has_caption:
+        wide = sorted(k for k in keys if k.startswith('caption_'))
+        if wide:
+            raise ListingError(f'{where}: the metadata file has no caption column but has {wide}: list the ones to '
+                               f'train on in caption_columns (or build captions with caption_fn)')
+
+
 def scan_directory(d: DirectoryConfig, storage=None, threads: int | None = None) -> tuple[pa.Table, dict]:
     """List one directory. Returns (manifest table sorted by path, skipped counts). threads=None: chosen per
     source path by scan_threads_for."""
@@ -415,6 +443,7 @@ def scan_directory(d: DirectoryConfig, storage=None, threads: int | None = None)
     sidecars = {}         # stem key -> Entry
     if d.metadata_file:
         meta_rows = _read_metadata_rows(reader, d.metadata_file)
+        _check_caption_columns(d, meta_rows, where)
     else:
         for e in list_tree(d.path, storage, reader, threads, exclude, progress_desc=f'listing {d.path}'):
             mt = media_type_of(e.path)
@@ -487,7 +516,13 @@ def scan_directory(d: DirectoryConfig, storage=None, threads: int | None = None)
     # ---- captions (parallel reads)
     def caption_for(p):
         r = meta_by_path.get(p)
-        if r is not None and r.get('caption') is not None:
+        if r is not None and d.caption_columns:
+            caps = [r[c] for c in d.caption_columns if r.get(c) is not None]
+            if not all(isinstance(c, str) for c in caps):
+                raise ListingError(f'{where}: caption_columns values for {p!r} must be strings')
+            if caps:
+                return caps
+        elif r is not None and r.get('caption') is not None:
             c = r['caption']
             if isinstance(c, str):
                 return [c]
@@ -567,7 +602,7 @@ def scan_directory(d: DirectoryConfig, storage=None, threads: int | None = None)
         cols['hint_frames'].append(r.get('frames'))
         cols['hint_fps'].append(None if r.get('fps') is None else float(r['fps']))
         for k, v in r.items():
-            if k in META_KNOWN:
+            if k in META_KNOWN or k in d.caption_columns:
                 continue
             if v is not None and not isinstance(v, (bool, int, float, str)):
                 raise ListingError(f'{where}: extra metadata column {k!r} must be a scalar (bool/int/float/str), got {type(v).__name__}')

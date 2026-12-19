@@ -25,7 +25,7 @@ DIR_KEYS = {
     'resolutions', 'min_ar', 'max_ar', 'num_ar_buckets', 'ar_buckets', 'frame_buckets', 'size_buckets',
     'video_clip_mode', 'caption_prefix', 'tag_shuffle_variants', 'tag_shuffle_delimiter', 'skip_empty_caption',
     'caption_dropout', 'caption_fn', 'caption_fn_args', 'num_repeats', 'sampling_weight', 'control_path', 'mask_path',
-    'metadata_file',
+    'metadata_file', 'caption_columns',
 }
 DIR_ONLY_KEYS = {'path'}
 TOP_ONLY_KEYS = {'sampling', 'seed', 'cache_root', 'directory'}
@@ -76,13 +76,16 @@ class DirectoryConfig:
     index: int                      # position in the toml (for messages only)
     caption_fn: str | None = None   # 'module:function' or '/abs/file.py:function' (see caption_fn.py)
     caption_fn_args: dict = field(default_factory=dict, hash=False)
+    caption_columns: tuple = ()     # metadata columns whose non-null values are the item's captions, in order
 
     @property
     def num_resolutions(self) -> int:
         return 1 if self.mode == 'sized' else len(self.resolutions)
 
     def listing_settings(self):
-        return (self.path, list(self.control_paths), self.mask_path, self.metadata_file)
+        s = (self.path, list(self.control_paths), self.mask_path, self.metadata_file)
+        # Added only when set, so directories without it keep their d_hash (and their sampling streams).
+        return s + (list(self.caption_columns),) if self.caption_columns else s
 
     def d_hash(self) -> int:
         """Stable id for this directory, independent of its position in the toml."""
@@ -310,6 +313,15 @@ def parse_dataset_config(cfg: dict, base_dir: str | None = None, source: str | N
                 raise ConfigError(f'{where}: metadata_file {metadata_file} does not exist')
             if not metadata_file.endswith(('.parquet', '.jsonl')):
                 raise ConfigError(f'{where}: metadata_file must be .parquet or .jsonl')
+        cc = get('caption_columns')
+        caption_columns = ()
+        if cc is not None:
+            if (not isinstance(cc, list) or not cc or not all(isinstance(c, str) and c for c in cc)
+                    or len(set(cc)) != len(cc)):
+                raise ConfigError(f'{where}: caption_columns must be a non-empty list of distinct column names')
+            if metadata_file is None:
+                raise ConfigError(f'{where}: caption_columns needs a metadata_file')
+            caption_columns = tuple(cc)
 
         directories.append(DirectoryConfig(
             path=path, control_paths=control_paths, mask_path=mask_path, metadata_file=metadata_file,
@@ -319,7 +331,7 @@ def parse_dataset_config(cfg: dict, base_dir: str | None = None, source: str | N
             skip_empty_caption=bool(get('skip_empty_caption', True)), caption_dropout=caption_dropout,
             num_repeats=num_repeats, sampling_weight=sampling_weight,
             cache_dir=cache_dir_for(path, cache_root), index=i,
-            caption_fn=caption_fn, caption_fn_args=dict(caption_fn_args),
+            caption_fn=caption_fn, caption_fn_args=dict(caption_fn_args), caption_columns=caption_columns,
         ))
 
     modes = {d.mode for d in directories}

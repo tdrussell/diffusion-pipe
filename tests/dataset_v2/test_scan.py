@@ -257,3 +257,86 @@ def test_listing_on_rotational_disk(testdata, monkeypatch):
     monkeypatch.setattr(scan, 'is_rotational', lambda p: True)
     m = ensure_manifest(dcfg(testdata, path='images'))
     assert m.meta['num_items'] == 12
+
+
+def _caption_columns_ds(tmp_path, rows, fmt='jsonl'):
+    import json
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from make_testdata import image_bytes
+    d_path = tmp_path / 'ds'
+    d_path.mkdir(exist_ok=True)
+    for name in ('a', 'b', 'c'):
+        (d_path / f'{name}.jpg').write_bytes(image_bytes(64, 48))
+    (d_path / 'c.txt').write_text('sidecar c')
+    if fmt == 'jsonl':
+        (d_path / 'metadata.jsonl').write_text('\n'.join(json.dumps(r) for r in rows))
+    else:
+        pq.write_table(pa.Table.from_pylist(rows), d_path / 'metadata.parquet')
+    return f'metadata.{fmt}'
+
+
+WIDE_ROWS = [
+    {'file': 'a.jpg', 'caption_short': 'a short', 'caption_long': 'a long', 'score': 1},
+    {'file': 'b.jpg', 'caption_short': None, 'caption_long': 'b long', 'score': 2},
+    {'file': 'c.jpg', 'caption_short': None, 'caption_long': None, 'score': 3},
+]
+
+
+@pytest.mark.parametrize('fmt', ['jsonl', 'parquet'])
+def test_caption_columns(tmp_path, fmt):
+    mf = _caption_columns_ds(tmp_path, WIDE_ROWS, fmt)
+    d = dcfg(tmp_path, path='ds', metadata_file=mf, caption_columns=['caption_long', 'caption_short'])
+    rows = by_path(ensure_manifest(d, threads=2))
+    assert rows['a.jpg'].raw_captions == ['a long', 'a short']        # in caption_columns order
+    assert rows['b.jpg'].raw_captions == ['b long']                   # nulls left out
+    assert rows['c.jpg'].raw_captions == ['sidecar c']                # none: falls back like a null caption
+    assert rows['a.jpg'].extra == {'score': 1}                        # caption columns aren't extra
+    # Only the listed columns are captions; the others stay extra columns.
+    d1 = dcfg(tmp_path, path='ds', metadata_file=mf, caption_columns=['caption_short'])
+    rows = by_path(ensure_manifest(d1, threads=2))
+    assert rows['a.jpg'].raw_captions == ['a short'] and rows['b.jpg'].raw_captions == []
+    assert rows['a.jpg'].extra == {'score': 1, 'caption_long': 'a long'}
+    # A different caption_columns is a different listing and directory id; unset keeps the old ones.
+    plain = dcfg(tmp_path, path='ds', metadata_file=mf)
+    assert len({listing_dir(x) for x in (d, d1, plain)}) == 3
+    assert len({x.d_hash() for x in (d, d1, plain)}) == 3
+    assert plain.listing_settings() == (plain.path, [], None, plain.metadata_file)
+
+
+def test_caption_columns_errors(tmp_path):
+    from dataset_v2.config import ConfigError
+    mf = _caption_columns_ds(tmp_path, WIDE_ROWS)
+    for cc, match in [([], 'non-empty list'), ('caption_long', 'non-empty list'), (['x', 'x'], 'distinct'),
+                      ([''], 'non-empty list')]:
+        with pytest.raises(ConfigError, match=match):
+            dcfg(tmp_path, path='ds', metadata_file=mf, caption_columns=cc)
+    with pytest.raises(ConfigError, match='needs a metadata_file'):
+        dcfg(tmp_path, path='ds', caption_columns=['caption_long'])
+    for cc, match in [(['caption_lng'], r"\['caption_lng'\] not in the metadata file"),
+                      (['weight'], 'reserved')]:
+        with pytest.raises(ListingError, match=match):
+            ensure_manifest(dcfg(tmp_path, path='ds', metadata_file=mf, caption_columns=cc), threads=2)
+    # caption_columns replaces the caption column: one that isn't listed is an error, a listed one is a column.
+    mf = _caption_columns_ds(tmp_path, [dict(r, caption=f'{r["file"]} plain') for r in WIDE_ROWS])
+    with pytest.raises(ListingError, match='caption_columns replaces'):
+        ensure_manifest(dcfg(tmp_path, path='ds', metadata_file=mf, caption_columns=['caption_long']), threads=2)
+    d = dcfg(tmp_path, path='ds', metadata_file=mf, caption_columns=['caption', 'caption_long'])
+    assert by_path(ensure_manifest(d, threads=2))['b.jpg'].raw_captions == ['b.jpg plain', 'b long']
+    # Non-string values.
+    mf = _caption_columns_ds(tmp_path, [{'file': 'a.jpg', 'caption_long': ['x']}])
+    with pytest.raises(ListingError, match='must be strings'):
+        ensure_manifest(dcfg(tmp_path, path='ds', metadata_file=mf, caption_columns=['caption_long']), threads=2)
+
+
+def test_caption_star_columns_without_caption_columns_is_error(tmp_path):
+    mf = _caption_columns_ds(tmp_path, WIDE_ROWS)
+    with pytest.raises(ListingError, match=r"no caption column but has \['caption_long', 'caption_short'\]"):
+        ensure_manifest(dcfg(tmp_path, path='ds', metadata_file=mf), threads=2)
+    # A caption_fn builds the captions itself, so the columns may be its input.
+    rows = by_path(ensure_manifest(dcfg(tmp_path, path='ds', metadata_file=mf, caption_fn='json:dumps'), threads=2))
+    assert rows['c.jpg'].raw_captions == ['sidecar c'] and rows['a.jpg'].extra['caption_long'] == 'a long'
+    # With a caption column, caption_* columns are ordinary extra columns.
+    mf = _caption_columns_ds(tmp_path, [dict(r, caption='plain') for r in WIDE_ROWS])
+    rows = by_path(ensure_manifest(dcfg(tmp_path, path='ds', metadata_file=mf), threads=2))
+    assert rows['a.jpg'].raw_captions == ['plain'] and rows['a.jpg'].extra['caption_short'] == 'a short'

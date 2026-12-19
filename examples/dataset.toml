@@ -128,6 +128,9 @@ path = '/home/anon/data/images/grayscale'
 # Instead of caption files: a .jsonl or .parquet file with a `file` column and optional `caption` (string or list),
 # `weight` (random sampling), `refs` (list of reference images) and `mask` columns.
 #metadata_file = 'metadata.jsonl'
+# (dir) With a metadata_file that has one caption column per kind: the columns whose non-null values are each item's
+# captions (caption variants, in this order). Replaces the `caption` column; the listed columns aren't extra columns.
+#caption_columns = ['caption_short', 'caption_long']
 
 # (dir) How many repeats for 1 epoch, in 'fixed' sampling. The dataset will act like it is duplicated this many times.
 # The semantics of this are the same as sd-scripts: num_repeats=1 means one epoch is a single pass over all examples
