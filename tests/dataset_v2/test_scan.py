@@ -357,3 +357,25 @@ def test_no_caption_but_text_columns_is_error(tmp_path):
     mf = _caption_columns_ds(tmp_path, [dict(r, caption='plain') for r in WIDE_ROWS])
     rows = by_path(ensure_manifest(dcfg(tmp_path, path='ds', metadata_file=mf), threads=2))
     assert rows['a.jpg'].raw_captions == ['plain'] and rows['a.jpg'].extra['caption_short'] == 'a short'
+
+
+def test_manifest_uses_large_string_for_captions_and_extra(tmp_path):
+    """Caption and string extra columns use 64-bit large_string offsets so multi-million-row manifests
+    don't hit Arrow's 2 GiB string array limit."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    ds = tmp_path / 'ds'
+    ds.mkdir()
+    (ds / 'a.jpg').write_bytes(b'x')
+    mf = str(tmp_path / 'meta.parquet')
+    pq.write_table(pa.table({
+        'file': pa.array(['a.jpg'], pa.large_string()),
+        'caption': pa.array(['hello'], pa.large_string()),
+        'long_caption': pa.array(['long text'], pa.large_string()),
+        'score': pa.array([42], pa.int64()),
+    }), mf)
+    m = ensure_manifest(dcfg(tmp_path, path='ds', metadata_file=mf), threads=2)
+    assert m.table.schema.field('raw_captions').type == pa.list_(pa.large_string())
+    assert m.table.schema.field('extra_long_caption').type == pa.large_string()
+    assert pa.types.is_integer(m.table.schema.field('extra_score').type)

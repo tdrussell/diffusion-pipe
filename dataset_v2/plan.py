@@ -248,8 +248,11 @@ class FragmentBuilder:
 
     def tables(self) -> dict:
         def tbl(cols):
-            return pa.table({k: pa.array(v) if v else pa.array([], type=pa.int64() if k != 'text' else pa.string())
-                             for k, v in cols.items()})
+            return pa.table({
+                k: pa.array(v, pa.large_string()) if k == 'text'
+                else (pa.array(v) if v else pa.array([], type=pa.int64()))
+                for k, v in cols.items()
+            })
         return {'items': tbl(self.items), 'media': tbl(self.media), 'examples': tbl(self.examples),
                 'captions': tbl(self.captions)}
 
@@ -310,7 +313,7 @@ def concat_fragments(storage, d: DirectoryConfig, spec, plan_fp: str, manifest: 
             if dropout:
                 ex_cols[f'te{i}_uncond_row'] = pa.array([], pa.uint64())
         out['examples'] = pa.table(ex_cols)
-        out['captions'] = pa.table({'text': pa.array([], pa.string())})
+        out['captions'] = pa.table({'text': pa.array([], pa.large_string())})
         te_records = {i: (np.zeros(0, np.uint32), np.zeros(0, np.uint64), np.zeros(0, np.uint32)) for i, _ in tes}
         lat_packs = []
         te_pack_names = {i: [] for i, _ in tes}

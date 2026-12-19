@@ -270,7 +270,7 @@ def _stem_map(entries: list[Entry], where: str) -> dict:
 MANIFEST_BASE_FIELDS = [
     ('path', pa.string()), ('container_offset', pa.int64()), ('container_size', pa.int64()),
     ('size', pa.int64()), ('mtime_ns', pa.int64()), ('media_type', pa.int8()),
-    ('raw_captions', pa.list_(pa.string())), ('weight', pa.float32()), ('mask', pa.string()),
+    ('raw_captions', pa.list_(pa.large_string())), ('weight', pa.float32()), ('mask', pa.string()),
     ('refs', pa.list_(pa.string())), ('ref_revisions', pa.list_(pa.binary(16))), ('mask_revision', pa.binary(16)),
     ('hint_width', pa.int64()), ('hint_height', pa.int64()), ('hint_frames', pa.int64()), ('hint_fps', pa.float64()),
 ]
@@ -422,7 +422,10 @@ def _check_some_caption(d: DirectoryConfig, m: 'Manifest'):
         return
     if (pc.sum(pc.list_value_length(m.table['raw_captions'])).as_py() or 0) > 0:
         return
-    text_cols = sorted(c[len('extra_'):] for c in m.extra_cols if pa.types.is_string(m.table.schema.field(c).type))
+    text_cols = sorted(
+        c[len('extra_'):] for c in m.extra_cols
+        if pa.types.is_string(m.table.schema.field(c).type) or pa.types.is_large_string(m.table.schema.field(c).type)
+    )
     if text_cols:
         raise ListingError(f'{d.name()}: no item has a caption, but the metadata file has string columns '
                            f'{text_cols}: list the ones to train on in caption_columns (or build captions with '
@@ -620,7 +623,11 @@ def scan_directory(d: DirectoryConfig, storage=None, threads: int | None = None)
 
     arrays = {name: pa.array(cols[name], typ) for name, typ in MANIFEST_BASE_FIELDS}
     for k in sorted(extra_cols):
-        arrays[f'extra_{k}'] = pa.array([extra_cols[k].get(p) for p in paths])
+        vals = [extra_cols[k].get(p) for p in paths]
+        if any(isinstance(v, str) for v in vals) and all(v is None or isinstance(v, str) for v in vals):
+            arrays[f'extra_{k}'] = pa.array(vals, pa.large_string())
+        else:
+            arrays[f'extra_{k}'] = pa.array(vals)
     table = pa.table(arrays)
     if skipped['missing_mask'] and mask_map is not None:
         _log(f'{where}: {skipped["missing_mask"]} items have no mask')
