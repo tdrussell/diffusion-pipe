@@ -97,6 +97,16 @@ num_repeats = 1                          # (dir) fixed mode only; float allowed 
 sampling_weight = 1.0                    # (dir) random mode only; multiplier (see §12.3)
 seed = 0                                 # (top) all shuffles and samplers derive from this
 
+# ---------------- Inline eval splits (§12.8) ----------------
+# eval_size = 1000                       # (dir) items held out from training; mutually exclusive with eval_fraction at same level
+# eval_fraction = 0.01                   # (dir) fraction of valid items in [0, 1)
+# eval_train_size = 1000                 # (dir) items from remaining training items; mutually exclusive with eval_train_fraction
+# eval_train_fraction = 0.01             # (dir) fraction of remaining training items in [0, 1]
+# eval_resolutions = [1024]              # (dir) optional subset of resolutions for eval (default: all)
+# eval_name = 'eval'                     # (dir) eval dataset name; directories with the same name are merged
+# eval_train_name = 'eval_train'         # (dir) defaults to '<eval_name>_train'
+# eval_seed = 0                          # (dir) defaults to seed
+
 # ---------------- Cache placement ----------------
 # cache_root = '/fast/disk/dp_cache'     # (top) default: <directory path>/cache
 
@@ -119,6 +129,7 @@ Validation rules. All of these are errors raised at config load, with a message 
 - Unknown keys: error. This catches typos and stale legacy keys; the message lists the legacy-key mapping from §16.
 - A `path` that doesn't exist or isn't a directory. Two `[[directory]]` entries with the same resolved path and the same listing settings: error (almost certainly a mistake; use `num_repeats` instead).
 - `.tar.gz` / `.tgz` files found during listing: error, since they can't be read with random access (§5.2).
+- Inline eval splits: `eval_size` and `eval_fraction` (or `eval_train_size` and `eval_train_fraction`) both set at the same level; negative sizes, `eval_fraction` outside `[0, 1)`, `eval_train_fraction` outside `[0, 1]`; `eval_resolutions` used with `size_buckets` or not a subset of the directory's `resolutions` (a top-level `eval_resolutions` is ignored on directories that opt out of eval); `eval_name` colliding with `eval_train_name` across active directories, or colliding with an entry in `eval_datasets`; inline eval splits defined inside a standalone `eval_datasets` config.
 
 Duplicate resolutions are removed (exact duplicates only), and the list is sorted.
 
@@ -627,8 +638,9 @@ No hashing happens at training startup.
 ## 12. Training-time dataset (`sampling.py`, `training_dataset.py`)
 
 ### 12.1 Global view
-`TrainingDataset(dataset_cfg, spec, batch_cfg, dp_rank, dp_world, barrier_fn, is_eval=False)`:
+`TrainingDataset(dataset_cfg, spec, batch_cfg, dp_rank, dp_world, barrier_fn, is_eval=False, split=None)`:
 - Loads each directory's plan, and gives each directory an id `d` and offsets that turn its local rows into global ones. Directories are put in a canonical order (sorted by `d_hash`, §12.2) before assigning ids, so the order of `[[directory]]` entries never changes global ids or cached iteration orders. Arrays are not concatenated; a small offset table maps global row → (directory, local row) with `searchsorted`.
+- When `dataset_cfg` defines inline eval splits (§12.8), `split` is `'train'` (default when `is_eval=False`), `'eval'`, or `'eval_train'`. Splitting filters only the sampler's active items/examples — the underlying plan tables and global offsets are unchanged.
 - Builds the **global bucket table**: unique `(kind, w, h, frames)` for exact buckets and `(kind, area, frames)` for free ones, gathered across all directories. Each media row gets a global bucket id (an in-memory int32 array of length = total media rows; at most 40M × 4 B = 160 MB).
 - `batch_cfg`: `micro_bs(bucket) -> int` (nearest-resolution lookup, and the image override when frames == 1), `grad_accum`, `dp_world`. `GBS(b) = micro_bs(b) * grad_accum * dp_world`.
 
@@ -637,7 +649,7 @@ No hashing happens at training startup.
 1. For each directory *d*, take its examples (global ids). Repeats: `k = floor(num_repeats)` full copies, plus a seeded random subset of size `round(frac * n_d)` (`rng = default_rng([seed, d_hash, 1])`, with `d_hash` derived from the resolved path so that reordering `[[directory]]` entries doesn't change anything).
 2. Group by global bucket. For each bucket *b*: concatenate, shuffle with `default_rng([seed, bucket_hash])`, truncate to a multiple of `GBS(b)` (log dropped counts, and warn if a bucket drops entirely), and split into batches. With repeats, two copies of the same example can land in one global batch; this is intended, so don't add constrained shuffling.
 3. Store `order.npy` (int64 example ids, laid out bucket by bucket) and `batches.npy` (`[n_batches, 2]`: start, size), plus `order.json` (fingerprint, counts, per-bucket table).
-   Location: `~/.cache/diffusion-pipe/iteration_orders/<order_fp>/`, overridable with `iteration_order_dir` in the training config. `order_fp = h128(sorted plan_fps, num_repeats per dir, GBS per bucket, seed, code version)`.
+   Location: `~/.cache/diffusion-pipe/iteration_orders/<order_fp>/`, overridable with `iteration_order_dir` in the training config. `order_fp = h128(sorted plan_fps, num_repeats per dir[, split key when split], GBS per bucket, seed, code version)`.
    Rank 0 builds it if missing; the other ranks wait at `barrier_fn()` and then memory-map it.
 
 **Order per epoch**: `perm_e = default_rng([seed, 2, e]).permutation(n_batches)`. This is computed on demand and costs milliseconds even with millions of batches; each worker caches the last two.
@@ -648,9 +660,9 @@ No hashing happens at training startup.
 The thing sampled is the **image**. Per-image mass `m_i = sampling_weight(dir(i)) * weight_i`. This is a multiplier relative to uniform random sampling over images, so a directory's share is `Σ_{i∈d} m_i / Σ_all m_i`. The resolution of an image and its caption are each chosen uniformly.
 
 Precompute at load time:
-- Media-entry mass `μ_e = m_i / n_res(i)`.
-- Per bucket: entries `E_b`, the cumulative sum of `μ` (float64), and bucket mass `M_b`.
-- Bucket choice weights `M_b / GBS(b)`, so that the expected number of *examples* drawn from each bucket is proportional to `M_b`, even though batch sizes differ.
+- Media-entry mass `μ_e = m_i / n_res(i)` (with `m_i = 0` for items held out by an inline `eval` split, §12.8).
+- Per bucket: active entries `E_b` (`μ_e > 0`), the cumulative sum of `μ` (float64), and bucket mass `M_b`.
+- Bucket choice weights `M_b / GBS(b)` over non-empty buckets (`M_b > 0`), so that the expected number of *examples* drawn from each bucket is proportional to `M_b`, even though batch sizes differ.
 
 Batch for step `s`: `rng = default_rng([seed, 3, s])`. Choose a bucket from the cumulative bucket weights. Draw `GBS(b)` media entries with replacement (`searchsorted(cumsum, rng.random(n) * total)`). For each entry, choose a caption with `rng.integers(example_count)`. Every rank computes the same global batch and takes its slice.
 
@@ -691,6 +703,16 @@ because `s` restarts.
 
 ### 12.7 Pixel-space models at training time
 Workers read source bytes through `Storage` (a plain file, or a tar byte range), call `preprocess_item` with the target shape stored in the plan, and return uint8 tensors. Masks and references are loaded the same way. Throughput depends on `num_dataloader_workers` and the speed of the storage; document recommending ≥ 8 workers per rank, and log a warning if the main loop is waiting on data for more than 10% of steps (measured in the wrapper).
+
+### 12.8 Inline eval splits
+Directories in the training `dataset.toml` can split off a held-out `eval` set and/or an `eval_train` set (a fixed subset of the remaining training items, for a seed-stabilized training loss curve) without duplicating files, caches, or plans.
+
+- **No cache or plan invalidation.** None of the `eval_*` keys enter `listing_settings`, `d_hash`, or `plan_fingerprint`. Inline eval datasets load the training directory's plan as-is (even when `caption_dropout > 0`), then force runtime `caption_dropout = 0`, `sampling = 'fixed'`, and `num_repeats = 1`.
+- **Item-level deterministic path-hash split.** Per directory, each valid item in `plan.items` is hashed by its manifest relative path with keyed blake2b-64 (`key = h128('eval_split', eval_seed, d_hash)`). Splitting at the item level ensures multi-resolution copies and caption variants never leak between train and eval, and hashing by path keeps membership stable across `--rescan`.
+  - `eval` takes the `n_eval` smallest hashes (ties broken by `item_row`), excluded from `train` across all resolutions.
+  - `eval_train` takes the `n_eval_train` largest hashes among the remaining training items, so `eval` and `eval_train` are always disjoint and changing one size does not shift the other.
+  - Rank 0 computes the split once and caches `eval.npy` / `eval_train.npy` / `split.json` under `<iteration_order_dir>/splits/<split_fp>/` (`split_fp` includes `plan_fp`, `d_hash`, split settings, and `SPLIT_VERSION`); other ranks wait at `barrier_fn()` and load it.
+- **Resolution filtering and grouping.** `eval_resolutions` filters `media_entries` by `res_idx` for `eval` and `eval_train` while keeping `train` on all resolutions. `DatasetConfig.inline_eval_specs()` groups directories with `eval` by `eval_name` and directories with `eval_train` by `eval_train_name`; directories with neither set (or set to `0`) do not participate in eval. `train.py` builds one `TrainingDataset` per group alongside any external `eval_datasets` and seeds RNG per eval dataset inside `_evaluate`.
 
 ---
 
