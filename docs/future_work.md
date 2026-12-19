@@ -107,3 +107,13 @@ either), so which test failed is unknown. It didn't recur in 4 more full runs or
 tolerance-sensitive tests (`-k "padding or alone or attends or 1024 or 512 or references or invisible"`). Most likely
 GPU nondeterminism (attention kernels) taking a near-tolerance comparison over its limit, but that's unconfirmed. If a
 `tests/models` test fails without an obvious cause, save the output and rerun it alone before suspecting the change.
+
+## train.py: every rank may hold a CUDA context on GPU 0
+
+Seen 2026-12-19 in a 4-GPU data-parallel run (full fine-tune of Anima, which ran out of memory on GPU 0 while creating
+the optimizer state). The OOM message listed, besides rank 0's process (22.33 GiB), three other processes with 386 MiB
+each on GPU 0, which looks like ranks 1-3 each holding a CUDA context there: about 1.2 GiB lost on GPU 0. Not
+confirmed which processes they were (`nvidia-smi` shows no process list inside a container), and not checked whether
+dataloader workers do the same. A likely cause is something initializing CUDA before `torch.cuda.set_device`, the same
+class of bug that `cache_dataset.py` avoids (AGENTS.md, Gotchas). To check: run outside a container and read
+`nvidia-smi`'s process list (`torch.cuda.memory_allocated` doesn't show contexts).
