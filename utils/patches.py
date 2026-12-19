@@ -23,8 +23,8 @@ except ModuleNotFoundError:
     from torch import inf
 from deepspeed.accelerator import get_accelerator
 
-from comfy.ldm.flux.layers import DoubleStreamBlock, SingleStreamBlock, apply_mod
-from comfy.ldm.flux.math import attention
+# No comfy imports at module level: importing comfy initializes CUDA on the current device (comfy.model_management),
+# and train.py imports this module before it selects each rank's GPU. Every rank would hold a CUDA context on GPU 0.
 
 
 def _move_adapter_to_device_of_base_layer(self, adapter_name: str, device: Optional[torch.device] = None) -> None:
@@ -273,6 +273,9 @@ def copy_args_to_cpu_if_needed(self, *args, **kwargs):
 
 
 def double_stream_forward(self, img: Tensor, txt: Tensor, vec: Tensor, pe: Tensor, attn_mask=None, modulation_dims_img=None, modulation_dims_txt=None, transformer_options={}):
+    from comfy.ldm.flux.layers import apply_mod
+    from comfy.ldm.flux.math import attention
+
     if self.modulation:
         img_mod1, img_mod2 = self.img_mod(vec)
         txt_mod1, txt_mod2 = self.txt_mod(vec)
@@ -342,6 +345,9 @@ def double_stream_forward(self, img: Tensor, txt: Tensor, vec: Tensor, pe: Tenso
 
 
 def single_stream_forward(self, x: Tensor, vec: Tensor, pe: Tensor, attn_mask=None, modulation_dims=None, transformer_options={}) -> Tensor:
+    from comfy.ldm.flux.layers import apply_mod
+    from comfy.ldm.flux.math import attention
+
     if self.modulation:
         mod, _ = self.modulation(vec)
     else:
@@ -412,5 +418,6 @@ def apply_patches():
     torch._inductor.runtime.triton_heuristics.CachingAutotuner.copy_args_to_cpu_if_needed = copy_args_to_cpu_if_needed
 
     # Fix training issues caused by in-place tensor modification and backward pass (+= operations).
+    from comfy.ldm.flux.layers import DoubleStreamBlock, SingleStreamBlock
     DoubleStreamBlock.forward = double_stream_forward
     SingleStreamBlock.forward = single_stream_forward

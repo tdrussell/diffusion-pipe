@@ -262,6 +262,9 @@ def _get_automagic_lrs(optimizer):
 
 
 if __name__ == '__main__':
+    # First, before anything can initialize CUDA (apply_patches() imports ComfyUI, which does): CUDA initializes on the
+    # current device, so a rank that touches CUDA before this holds a context (~400 MiB) on GPU 0 for its whole life.
+    torch.cuda.set_device(args.local_rank)
     torch._functorch.config.donated_buffer = False  # fixes a compile failure originally seen on MiniMax H3
     # With multiple GPUs / large batch sizes, the dataloader can trigger "too many open files" errors unless we do this.
     torch.multiprocessing.set_sharing_strategy('file_system')
@@ -276,8 +279,6 @@ if __name__ == '__main__':
 
     # Now initialize deepspeed
     deepspeed.init_distributed()
-
-    torch.cuda.set_device(local_rank)
 
     resume_from_checkpoint = (
         args.resume_from_checkpoint if args.resume_from_checkpoint is not None
