@@ -63,11 +63,11 @@ convention; `.tar.gz` is rejected); or a metadata file with columns `file`, `cap
 `refs` (list of paths), `mask`, `width`/`height`/`frames`/`fps` (size hints), plus any scalar columns, which are passed
 through to batches as `batch['extra'][name]`.
 
-Captions in one column per kind (e.g. `caption_short`, `caption_long`, as a captioning tool exports several kinds):
-set `caption_columns = ['caption_short', 'caption_long']` on the directory. Each item's non-null values of those
-columns, in that order, are its caption variants, like a list in `caption`. It replaces the `caption` column (list
-`'caption'` too to use both). A metadata file with `caption_*` columns but no `caption`, and neither
-`caption_columns` nor `caption_fn`, is an error rather than training on empty captions.
+Captions in one column per kind (e.g. `short` and `long`, as a captioning tool exports several kinds): set
+`caption_columns = ['short', 'long']` on the directory. Each item's non-null values of those columns, in that order,
+are its caption variants, like a list in `caption`. It replaces the `caption` column (list `'caption'` too to use
+both). A metadata file that gives no item a caption (no `caption` column, no caption files) but has other string
+columns, with neither `caption_columns` nor `caption_fn`, is an error rather than training on empty captions.
 
 `caption_fn` builds each example's caption at training time, every time the example is loaded, for captions that
 should change from one epoch to the next (random tag dropout, choosing between several caption styles, ...). It is

@@ -329,14 +329,31 @@ def test_caption_columns_errors(tmp_path):
         ensure_manifest(dcfg(tmp_path, path='ds', metadata_file=mf, caption_columns=['caption_long']), threads=2)
 
 
-def test_caption_star_columns_without_caption_columns_is_error(tmp_path):
+def test_no_caption_but_text_columns_is_error(tmp_path):
     mf = _caption_columns_ds(tmp_path, WIDE_ROWS)
-    with pytest.raises(ListingError, match=r"no caption column but has \['caption_long', 'caption_short'\]"):
+    (tmp_path / 'ds' / 'c.txt').unlink()
+    with pytest.raises(ListingError, match=r"no item has a caption, but .* \['caption_long', 'caption_short'\]"):
+        ensure_manifest(dcfg(tmp_path, path='ds', metadata_file=mf), threads=2)
+    # Column names don't matter: a gmc export of kinds short and long has columns named so.
+    mf = _caption_columns_ds(tmp_path, [{'file': 'a.jpg', 'short': 's', 'long': 'l'}])
+    with pytest.raises(ListingError, match=r"\['long', 'short'\]"):
         ensure_manifest(dcfg(tmp_path, path='ds', metadata_file=mf), threads=2)
     # A caption_fn builds the captions itself, so the columns may be its input.
     rows = by_path(ensure_manifest(dcfg(tmp_path, path='ds', metadata_file=mf, caption_fn='json:dumps'), threads=2))
-    assert rows['c.jpg'].raw_captions == ['sidecar c'] and rows['a.jpg'].extra['caption_long'] == 'a long'
-    # With a caption column, caption_* columns are ordinary extra columns.
+    assert rows['a.jpg'].raw_captions == [] and rows['a.jpg'].extra == {'short': 's', 'long': 'l'}
+    # That listing is shared with the config without caption_fn, which still checks it.
+    with pytest.raises(ListingError, match='no item has a caption'):
+        ensure_manifest(dcfg(tmp_path, path='ds', metadata_file=mf), threads=2)
+    # Some item with a caption (a sidecar here): the other columns are ordinary extra columns.
+    (tmp_path / 'ds' / 'a.txt').write_text('sidecar a')
+    rows = by_path(ensure_manifest(dcfg(tmp_path, path='ds', metadata_file=mf), rescan=True, threads=2))
+    assert rows['a.jpg'].raw_captions == ['sidecar a'] and rows['a.jpg'].extra['short'] == 's'
+    (tmp_path / 'ds' / 'a.txt').unlink()
+    # No captions and no string columns: allowed (e.g. a file of weights only, training without captions).
+    mf = _caption_columns_ds(tmp_path, [{'file': 'a.jpg', 'weight': 2.0, 'score': 1}])
+    rows = by_path(ensure_manifest(dcfg(tmp_path, path='ds', metadata_file=mf), threads=2))
+    assert rows['a.jpg'].raw_captions == []
+    # With a caption column, other string columns are ordinary extra columns.
     mf = _caption_columns_ds(tmp_path, [dict(r, caption='plain') for r in WIDE_ROWS])
     rows = by_path(ensure_manifest(dcfg(tmp_path, path='ds', metadata_file=mf), threads=2))
     assert rows['a.jpg'].raw_captions == ['plain'] and rows['a.jpg'].extra['caption_short'] == 'a short'

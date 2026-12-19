@@ -14,6 +14,7 @@ from typing import Iterator
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from .config import DirectoryConfig
 from .keys import h128, item_revision
@@ -396,8 +397,7 @@ META_KNOWN = {'file', 'caption', 'weight', 'refs', 'mask', 'width', 'height', 'f
 
 def _check_caption_columns(d: DirectoryConfig, rows: list, where: str):
     """caption_columns must name columns of the metadata file other than the reserved ones, and replaces its
-    caption column. Without it (and without caption_fn), a file whose captions are only in caption_* columns
-    is an error rather than training on empty captions."""
+    caption column."""
     if not rows:
         return
     keys = set().union(*(r.keys() for r in rows))
@@ -412,11 +412,21 @@ def _check_caption_columns(d: DirectoryConfig, rows: list, where: str):
         if has_caption and 'caption' not in d.caption_columns:
             raise ListingError(f'{where}: the metadata file has a caption column, which caption_columns replaces; '
                                f"add 'caption' to caption_columns or drop the column")
-    elif not d.caption_fn and not has_caption:
-        wide = sorted(k for k in keys if k.startswith('caption_'))
-        if wide:
-            raise ListingError(f'{where}: the metadata file has no caption column but has {wide}: list the ones to '
-                               f'train on in caption_columns (or build captions with caption_fn)')
+
+
+def _check_some_caption(d: DirectoryConfig, m: 'Manifest'):
+    """A metadata file that gives no item a caption (no caption column, no sidecars) but has other string columns
+    most likely has its captions under other names: an error rather than training on empty captions. Checked on
+    every use of the listing, cached or not, since caption_fn and sidecars don't change the listing's key."""
+    if not d.metadata_file or d.caption_columns or d.caption_fn or m.table.num_rows == 0:
+        return
+    if (pc.sum(pc.list_value_length(m.table['raw_captions'])).as_py() or 0) > 0:
+        return
+    text_cols = sorted(c[len('extra_'):] for c in m.extra_cols if pa.types.is_string(m.table.schema.field(c).type))
+    if text_cols:
+        raise ListingError(f'{d.name()}: no item has a caption, but the metadata file has string columns '
+                           f'{text_cols}: list the ones to train on in caption_columns (or build captions with '
+                           f'caption_fn)')
 
 
 def scan_directory(d: DirectoryConfig, storage=None, threads: int | None = None) -> tuple[pa.Table, dict]:
@@ -672,13 +682,16 @@ def ensure_manifest(d: DirectoryConfig, storage=None, rescan: bool = False, thre
     write_source_json(d, storage)
     old = load_manifest(d)
     if old is not None and not rescan:
+        _check_some_caption(d, old)
         return old
     table, skipped = scan_directory(d, storage, threads)
     if old is not None:
         diff = diff_manifests(old.table, table)
         log(f'{d.name()}: rescan: {len(diff["added"])} added, {len(diff["removed"])} removed, {len(diff["changed"])} changed')
         if not diff['any']:
+            _check_some_caption(d, old)
             return old
     m = write_manifest(d, table, skipped, storage)
     log(f'{d.name()}: listed {m.meta["num_items"]} items')
+    _check_some_caption(d, m)
     return m

@@ -105,7 +105,7 @@ path = '/path/to/images1'
 # control_path = '/path/to/control'      # (dir) str or list[str]: reference images matched by relative path stem (§5.4)
 # mask_path = '/path/to/masks'           # (dir) masks matched by relative path stem
 # metadata_file = 'metadata.parquet'     # (dir) relative to path, or absolute; .parquet or .jsonl (§5.3)
-# caption_columns = ['caption_short', 'caption_long']   # (dir) take captions from these metadata columns (§5.3)
+# caption_columns = ['short', 'long']    # (dir) take captions from these metadata columns (§5.3)
 ```
 
 Validation rules. All of these are errors raised at config load, with a message that names the directory.
@@ -250,7 +250,7 @@ Parquet, or JSONL with one JSON object per line.
 Files listed in the metadata file but missing on disk: warning with a count, and the item is dropped.
 
 **Captions in several columns** (`caption_columns`, per directory). A list of metadata columns, e.g.
-`['caption_short', 'caption_long']`, one per caption kind, as captioning tools export them. An item's captions are
+`['short', 'long']`, one per caption kind, as captioning tools export them. An item's captions are
 the non-null values of these columns, in the order listed: the same caption variants a list-valued `caption` gives.
 An item with none of them falls back like a null `caption` (sidecar, then `skip_empty_caption`). The listed columns
 are not passed into `extra`; unlisted columns are, as usual. It replaces the `caption` column: a metadata file with
@@ -258,8 +258,10 @@ captions in `caption` that `caption_columns` doesn't list is an error (list `'ca
 a listed column the file doesn't have (typos), and reserved columns (`file`, `weight`, ...). It is part of the
 listing settings, so changing it re-lists the directory; directories without it keep their `listing_fp` and `d_hash`.
 
-Without `caption_columns` or `caption_fn`, a metadata file with no captions in `caption` but with `caption_*`
-columns is an error, so that a multi-kind caption export can't silently train on empty captions.
+Without `caption_columns` or `caption_fn`, a metadata file that gives no item a caption (no `caption` values, no
+caption files) but has other string columns is an error, so that a multi-kind caption export can't silently train
+on empty captions. It's checked whenever the listing is used, cached or not, since `caption_fn` and new caption
+files don't change the listing. A file with no captions and no string columns (e.g. only weights) is allowed.
 
 ### 5.4 Reference images (edit datasets) and masks
 - `control_path = '/dir'` or `['/dirA', '/dirB']`. For each item, reference *k* is the file in `control_path[k]` whose stem key equals the item's stem key, with any image extension. Control folders are searched recursively too, and tar members work. A missing reference is an **error** that names the item; it is a data bug. For a variable number of references per item, use the `refs` column of a metadata file.
