@@ -345,9 +345,10 @@ if __name__ == '__main__':
     os.makedirs(run_dir, exist_ok=True)
     if not resume_from_checkpoint and is_main_process():
         shutil.copy(args.config, run_dir)
-        shutil.copy(config['dataset'], run_dir)
-        for eval_dataset in config['eval_datasets']:
-            shutil.copy(eval_dataset['config'], run_dir)
+        # The resolved paths: a relative path in the config is relative to the config's folder, not the cwd.
+        shutil.copy(tcfg.dataset, run_dir)
+        for _, eval_dataset_path in tcfg.eval_datasets:
+            shutil.copy(eval_dataset_path, run_dir)
     dist.barrier()
 
     # WandB logging

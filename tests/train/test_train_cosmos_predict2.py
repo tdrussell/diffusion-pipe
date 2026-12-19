@@ -196,6 +196,8 @@ def test_caption_fn_with_uncached_text_embeddings(tmp_path):
     dataset['caption_fn'] = str(tmp_path / 'fns.py') + ':build'
     dataset['caption_fn_args'] = {'log': str(log_path), 'suffix': 'built'}
     write_toml(config['dataset'], dataset)
+    # Relative to the training config's folder (train.py runs from the repo root).
+    config['dataset'] = 'train.toml'
     config_path = write_toml(tmp_path / 'config.toml', config)
     run_cache(config_path, tmp_path / 'cache.log')
     run_train(config_path, tmp_path / 'train.log')
