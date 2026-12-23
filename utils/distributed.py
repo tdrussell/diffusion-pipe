@@ -141,22 +141,30 @@ def broadcast_trainable_params(module: torch.nn.Module, grid: ProcessGrid, devic
                 dist.broadcast(p.data, src=src, group=grid.dp_group)
 
 
-def all_reduce_grads(parameters, grid: ProcessGrid, bucket_bytes: int = 25 * 1024 * 1024):
-    """Average trainable gradients across this stage's DP group using coalesced buckets per dtype.
+def all_reduce_grads(
+    parameters,
+    grid: ProcessGrid,
+    device: torch.device | None = None,
+    bucket_bytes: int = 25 * 1024 * 1024,
+):
+    """Average trainable gradients across this stage's DP group using coalesced buckets per (device, dtype).
 
     Uses SUM + div_(dp_size) so the same code works on both NCCL and Gloo (Gloo does not support ReduceOp.AVG).
+    When `device` is given and a gradient lives on another device (e.g. CPU under block swapping), the coalesced
+    bucket is staged onto `device` for the collective and copied back.
     """
     if grid.dp_size <= 1 or grid.dp_group is None:
         return
 
-    grads_by_dtype = defaultdict(list)
+    grads_by_key = defaultdict(list)
     for p in parameters:
         if p.requires_grad and p.grad is not None:
-            grads_by_dtype[p.grad.dtype].append(p.grad)
+            grads_by_key[(p.grad.device, p.grad.dtype)].append(p.grad)
 
     inv_dp = 1.0 / grid.dp_size
-    for dtype, grads in grads_by_dtype.items():
+    for (grad_device, _dtype), grads in grads_by_key.items():
         elem_size = grads[0].element_size()
+        comm_device = device if device is not None else grad_device
         bucket = []
         bucket_nbytes = 0
 
@@ -164,8 +172,14 @@ def all_reduce_grads(parameters, grid: ProcessGrid, bucket_bytes: int = 25 * 102
             if not bucket:
                 return
             flat = torch._utils._flatten_dense_tensors(bucket)
-            dist.all_reduce(flat, op=dist.ReduceOp.SUM, group=grid.dp_group)
-            flat.mul_(inv_dp)
+            if comm_device != grad_device:
+                tmp = flat.to(comm_device)
+                dist.all_reduce(tmp, op=dist.ReduceOp.SUM, group=grid.dp_group)
+                tmp.mul_(inv_dp)
+                flat = tmp.to(grad_device)
+            else:
+                dist.all_reduce(flat, op=dist.ReduceOp.SUM, group=grid.dp_group)
+                flat.mul_(inv_dp)
             for orig, reduced in zip(bucket, torch._utils._unflatten_dense_tensors(flat, bucket)):
                 orig.copy_(reduced)
 
@@ -183,14 +197,18 @@ def all_reduce_grads(parameters, grid: ProcessGrid, bucket_bytes: int = 25 * 102
 def clip_grad_norm_(parameters, max_norm: float, grid: ProcessGrid, device: torch.device) -> float:
     """Compute global L2 gradient norm across all pipeline stages and clip gradients in place.
 
-    Safe when a pipeline stage owns zero trainable parameters (contributes 0 to the PP all-reduce).
+    Safe when a pipeline stage owns zero trainable parameters (contributes 0 to the PP all-reduce) or when
+    gradients span multiple devices (e.g. CPU + CUDA under block swapping).
     Returns the pre-clip global L2 norm as a Python float.
     """
     grads = [p.grad for p in parameters if p.requires_grad and p.grad is not None]
-    if grads:
-        sq_norm = torch.stack([g.detach().float().pow(2).sum() for g in grads]).sum().to(device)
-    else:
-        sq_norm = torch.zeros((), dtype=torch.float32, device=device)
+    by_device = defaultdict(list)
+    for g in grads:
+        by_device[g.device].append(g)
+
+    sq_norm = torch.zeros((), dtype=torch.float32, device=device)
+    for dev_grads in by_device.values():
+        sq_norm.add_(torch.stack([g.detach().float().pow(2).sum() for g in dev_grads]).sum().to(device))
 
     if grid.is_pipe_parallel and grid.pp_group is not None:
         dist.all_reduce(sq_norm, op=dist.ReduceOp.SUM, group=grid.pp_group)
@@ -198,10 +216,6 @@ def clip_grad_norm_(parameters, max_norm: float, grid: ProcessGrid, device: torc
     total_norm = sq_norm.sqrt()
     if max_norm > 0 and grads:
         clip_coef = torch.clamp(max_norm / (total_norm + 1e-6), max=1.0)
-        # Group by device so CPU-offloaded grads (if any) clip cleanly too.
-        by_device = defaultdict(list)
-        for g in grads:
-            by_device[g.device].append(g)
         for dev, dev_grads in by_device.items():
             coef = clip_coef.to(dev)
             torch._foreach_mul_(dev_grads, coef)

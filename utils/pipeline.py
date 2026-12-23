@@ -433,7 +433,7 @@ def _run_p2p(ops: list[dist.P2POp]):
 
 
 def _send_activations(tensors: tuple[torch.Tensor, ...], dst: int, device: torch.device):
-    contig = tuple(t.contiguous() for t in tensors)
+    contig = tuple(t.to(device).contiguous() for t in tensors)
     hdr, ovf = _encode_tensor_header(contig, device)
     _run_p2p([dist.P2POp(dist.isend, hdr, dst, tag=_TAG_ACT_HDR)])
     if ovf is not None:
@@ -494,7 +494,7 @@ def _recv_grads(src: int, device: torch.device):
 
 def _exchange_send_act_recv_grad(act_tensors: tuple[torch.Tensor, ...], peer: int, device: torch.device):
     """Fused pairwise exchange with next_rank: send activations while receiving gradients."""
-    contig = tuple(t.contiguous() for t in act_tensors)
+    contig = tuple(t.to(device).contiguous() for t in act_tensors)
     s_hdr, s_ovf = _encode_tensor_header(contig, device)
     r_hdr = torch.empty(_HEADER_SIZE, dtype=torch.int64, device=device)
     _run_p2p([
@@ -756,7 +756,7 @@ class TrainEngine:
             loss_val = self._train_pipeline_1f1b(micro_batches, num_micro_batches)
 
         params = list(self.stage_module.parameters())
-        all_reduce_grads(params, self.grid)
+        all_reduce_grads(params, self.grid, device=self.device)
 
         if self.gradient_clipping > 0:
             self._last_grad_norm = clip_grad_norm_(params, self.gradient_clipping, self.grid, self.device)

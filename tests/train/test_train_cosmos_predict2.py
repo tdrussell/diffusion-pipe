@@ -105,8 +105,12 @@ def check_saved_model(save_dir, adapter):
     assert dtypes == {torch.bfloat16}, f'save_dtype is bfloat16 but saved {dtypes}'
 
 
-def train_and_resume(tmp_path, variant, adapter, num_gpus=1, pipeline_stages=1, gradient_accumulation_steps=2):
+def train_and_resume(
+    tmp_path, variant, adapter, num_gpus=1, pipeline_stages=1, gradient_accumulation_steps=2, extra_config=None,
+):
     config = make_config(tmp_path, variant, adapter, pipeline_stages, gradient_accumulation_steps)
+    if extra_config:
+        config.update(extra_config)
     config_path = write_toml(tmp_path / 'config.toml', config)
     run_cache(config_path, tmp_path / 'cache.log', num_gpus=num_gpus)
     run_train(config_path, tmp_path / 'train_1.log', num_gpus=num_gpus)
@@ -180,6 +184,8 @@ def test_single_gpu_torchrun(tmp_path):
 
 
 two_gpus = pytest.mark.skipif(torch.cuda.device_count() < 2, reason='needs 2 GPUs')
+three_gpus = pytest.mark.skipif(torch.cuda.device_count() < 3, reason='needs 3 GPUs')
+four_gpus = pytest.mark.skipif(torch.cuda.device_count() < 4, reason='needs 4 GPUs')
 
 
 @pytest.mark.slow
@@ -193,6 +199,26 @@ def test_train_and_resume_data_parallel(tmp_path):
 @two_gpus
 def test_train_and_resume_pipeline_parallel(tmp_path):
     train_and_resume(tmp_path, 'anima', 'lora', num_gpus=2, pipeline_stages=2, gradient_accumulation_steps=2)
+
+
+@pytest.mark.slow
+@three_gpus
+def test_train_and_resume_three_stage_pp_selective_compile(tmp_path):
+    # Exercises middle stage, gas < num_stages, selective checkpointing, and per-layer torch.compile over NCCL.
+    train_and_resume(
+        tmp_path, 'anima', 'lora', num_gpus=3, pipeline_stages=3, gradient_accumulation_steps=2,
+        extra_config={'activation_checkpointing': 'selective', 'compile': True},
+    )
+
+
+@pytest.mark.slow
+@four_gpus
+def test_train_and_resume_hybrid_dp_pp_full_compile(tmp_path):
+    # 4 GPUs = DP=2 x PP=2 with full fine-tune (cross-stage save_full_model) and torch.compile.
+    train_and_resume(
+        tmp_path, 'anima', 'full', num_gpus=4, pipeline_stages=2, gradient_accumulation_steps=1,
+        extra_config={'compile': True},
+    )
 
 
 CAPTION_FN = '''
