@@ -2,6 +2,7 @@ from functools import partial, wraps
 
 import torch
 from torch import nn
+from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
 
 from deepspeed import comm as dist
 from deepspeed.pipe import PipelineModule
@@ -10,15 +11,68 @@ from deepspeed.runtime.pipe import LayerSpec
 from utils.unsloth_utils import unsloth_checkpoint
 
 
+_SELECTIVE_SAVE_ATTN_OPS = {
+    torch.ops.aten._scaled_dot_product_flash_attention.default,
+    torch.ops.aten._scaled_dot_product_efficient_attention.default,
+    torch.ops.higher_order.flex_attention,
+}
+
+
+def _selective_checkpoint_policy(ctx, op, *args, **kwargs):
+    """Save expensive matmuls and attention; recompute elementwise ops, norms, and small projections (e.g. LoRA)."""
+    if op in _SELECTIVE_SAVE_ATTN_OPS:
+        return CheckpointPolicy.MUST_SAVE
+    if op == torch.ops.aten.mm.default:
+        if len(args) >= 2 and args[0].shape[1] >= 128 and args[1].shape[1] >= 128:
+            return CheckpointPolicy.MUST_SAVE
+    elif op == torch.ops.aten.addmm.default:
+        if len(args) >= 3 and args[1].shape[1] >= 128 and args[2].shape[1] >= 128:
+            return CheckpointPolicy.MUST_SAVE
+    return CheckpointPolicy.PREFER_RECOMPUTE
+
+
+def _selective_checkpoint_context_fn():
+    return create_selective_checkpoint_contexts(_selective_checkpoint_policy)
+
+
+class SelectiveCheckpointLayer(nn.Module):
+    """Wrap a pipeline layer so selective activation checkpointing runs inside torch.compile."""
+
+    def __init__(self, layer):
+        super().__init__()
+        self.layer = layer
+
+    def _call_layer(self, *inputs):
+        return self.layer(inputs[0] if len(inputs) == 1 else inputs)
+
+    def forward(self, inputs):
+        if not torch.is_grad_enabled():
+            return self.layer(inputs)
+        if not isinstance(inputs, tuple):
+            inputs = (inputs,)
+        return torch.utils.checkpoint.checkpoint(
+            self._call_layer,
+            *inputs,
+            use_reentrant=False,
+            context_fn=_selective_checkpoint_context_fn,
+        )
+
+
 def get_activation_checkpoint_func(config):
-    """The activation checkpoint function for config['activation_checkpointing'] (true or 'unsloth'), as passed to the
-    PipelineModule. The config must have its defaults filled in (utils.config)."""
+    """The activation checkpoint function for config['activation_checkpointing'] (true, 'selective', or 'unsloth'),
+    as passed to the PipelineModule. The config must have its defaults filled in (utils.config)."""
     activation_checkpointing = config['activation_checkpointing']
     if activation_checkpointing == True:
         # TODO: block swapping doesn't work with Deepspeed non-reentrant checkpoint, but PyTorch native one is fine. Some
         # weights end up on CPU where they shouldn't. Why? Are we giving anything up by not using the Deepspeed implementation?
         #checkpoint_func = deepspeed.checkpointing.non_reentrant_checkpoint
         return partial(torch.utils.checkpoint.checkpoint, use_reentrant=config['reentrant_activation_checkpointing'])
+    elif activation_checkpointing == 'selective':
+        return partial(
+            torch.utils.checkpoint.checkpoint,
+            use_reentrant=False,
+            context_fn=_selective_checkpoint_context_fn,
+        )
     elif activation_checkpointing == 'unsloth':
         return unsloth_checkpoint
     else:

@@ -32,7 +32,12 @@ from models.registry import get_model_class
 import utils.saver
 from utils.isolate_rng import isolate_rng
 from utils.patches import apply_patches
-from utils.pipeline import ManualPipelineModule, get_activation_checkpoint_func, scale_gradient
+from utils.pipeline import (
+    ManualPipelineModule,
+    SelectiveCheckpointLayer,
+    get_activation_checkpoint_func,
+    scale_gradient,
+)
 
 wandb_enable = False
 
@@ -398,7 +403,16 @@ if __name__ == '__main__':
 
     layers = model.to_layers()
     additional_pipeline_module_kwargs = {}
-    if config['activation_checkpointing']:
+    if config['activation_checkpointing'] == 'selective':
+        assert not config.get('blocks_to_swap', 0), "activation_checkpointing='selective' is not compatible with blocks_to_swap"
+        assert not config['reentrant_activation_checkpointing'], "activation_checkpointing='selective' requires reentrant_activation_checkpointing=false"
+        checkpointable = set(model.checkpointable_layers)
+        # Wrap layers before compile() so selective checkpointing runs inside the compiled graph and can see inner ops.
+        layers = [
+            SelectiveCheckpointLayer(layer) if type(layer).__name__ in checkpointable else layer
+            for layer in layers
+        ]
+    elif config['activation_checkpointing']:
         checkpoint_func = get_activation_checkpoint_func(config)
         additional_pipeline_module_kwargs.update({
             'activation_checkpoint_interval': 1,
