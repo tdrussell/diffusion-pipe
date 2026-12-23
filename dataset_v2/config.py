@@ -29,7 +29,7 @@ DIR_KEYS = {
     'eval_size', 'eval_fraction', 'eval_train_size', 'eval_train_fraction',
     'eval_name', 'eval_train_name', 'eval_resolutions', 'eval_seed',
 }
-DIR_ONLY_KEYS = {'path'}
+DIR_ONLY_KEYS = {'path', 'group'}
 TOP_ONLY_KEYS = {'sampling', 'seed', 'cache_root', 'directory'}
 
 LEGACY_KEYS = {
@@ -87,6 +87,7 @@ class DirectoryConfig:
     eval_train_name: str = 'eval_train'
     eval_resolutions: tuple = ()    # subset of resolutions for eval; empty = all resolutions
     eval_seed: int = 0
+    group: str | None = None        # a global batch never mixes groups; None = the default group
 
     @property
     def num_resolutions(self) -> int:
@@ -247,7 +248,7 @@ def parse_dataset_config(cfg: dict, base_dir: str | None = None, source: str | N
     """Parse a dataset.toml dict. Relative paths are resolved against base_dir (default: cwd)."""
     base_dir = base_dir or os.getcwd()
     cfg = dict(cfg)
-    _check_unknown(cfg, DIR_KEYS | TOP_ONLY_KEYS, 'dataset config (top level)')
+    _check_unknown(cfg, DIR_KEYS | DIR_ONLY_KEYS | TOP_ONLY_KEYS, 'dataset config (top level)')
     for k in DIR_ONLY_KEYS:
         if k in cfg:
             raise ConfigError(f'dataset config: {k!r} must be set inside a [[directory]] table')
@@ -431,6 +432,10 @@ def parse_dataset_config(cfg: dict, base_dir: str | None = None, source: str | N
                 raise ConfigError(f'{where}: eval_resolutions {extra_res} must be a subset of resolutions '
                                   f'{list(resolutions)}')
 
+        group = d.get('group')
+        if group is not None and (not isinstance(group, str) or not group.strip()):
+            raise ConfigError(f'{where}: group must be a non-empty string')
+
         directories.append(DirectoryConfig(
             path=path, control_paths=control_paths, mask_path=mask_path, metadata_file=metadata_file,
             mode=mode, resolutions=resolutions, ars=ars, frame_buckets=frame_buckets, size_buckets=size_buckets,
@@ -442,7 +447,7 @@ def parse_dataset_config(cfg: dict, base_dir: str | None = None, source: str | N
             caption_fn=caption_fn, caption_fn_args=dict(caption_fn_args), caption_columns=caption_columns,
             eval_size=eval_size, eval_fraction=eval_fraction, eval_train_size=eval_train_size,
             eval_train_fraction=eval_train_fraction, eval_name=eval_name, eval_train_name=eval_train_name,
-            eval_resolutions=eval_resolutions, eval_seed=eval_seed,
+            eval_resolutions=eval_resolutions, eval_seed=eval_seed, group=group,
         ))
 
     modes = {d.mode for d in directories}

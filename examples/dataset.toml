@@ -158,6 +158,13 @@ num_repeats = 1
 # frame_buckets = [1]
 
 
+# Training batches never mix directories of different groups. Use it to keep examples apart that would need a lot of
+# padding in one batch, e.g. edit model examples with 1, 2 and 3 reference images. Directories without a group form the
+# default group. A group has no effect on how often its examples are used, but with 'fixed' sampling each group's
+# aspect ratio buckets are rounded down to whole batches on their own, so more examples can be dropped. Changing it needs
+# no re-caching.
+# group = 'refs1'
+
 # You can list multiple directories.
 
 # [[directory]]

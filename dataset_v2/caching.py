@@ -20,7 +20,7 @@ import torch
 import torch.distributed as tdist
 
 from . import records
-from .buckets import target_rules
+from .buckets import group_suffix, target_rules
 from .config import BatchConfig, DatasetConfig, DirectoryConfig
 from .keys import hilo_to_key, keys_to_hilo
 from .legacy import check_no_legacy_cache, delete_legacy_cache, legacy_cache_models
@@ -762,14 +762,16 @@ def print_summary(datasets, spec, batch_config: BatchConfig | None):
             rep = d.num_repeats if ds.sampling == 'fixed' else 1.0
             for j in range(len(w)):
                 b = ('free', int(area[j]), int(f[j])) if kind[j] == 1 else (int(w[j]), int(h[j]), int(f[j]))
+                b += group_suffix(d.group)
                 bucket_media[b] += 1
                 bucket_examples[b] += ec[j] * rep
         if not bucket_media:
             continue
-        lines = ['bucket                      media   examples' + ('   dropped@bs' if batch_config else '')]
+        width = max(26, *(len(str(b)) for b in bucket_media))
+        lines = [f'{"bucket":{width}s}   media   examples' + ('   dropped@bs' if batch_config else '')]
         for b in sorted(bucket_media, key=str):
             ex = int(bucket_examples[b])
-            line = f'{str(b):26s} {bucket_media[b]:7d} {ex:10d}'
+            line = f'{str(b):{width}s} {bucket_media[b]:7d} {ex:10d}'
             if batch_config:
                 side = math.sqrt(b[1]) if b[0] == 'free' else math.sqrt(b[0] * b[1])
                 gbs = batch_config.gbs(side, b[2])

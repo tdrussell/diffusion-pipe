@@ -61,9 +61,11 @@ path = '/data/images'
 # control_path = ['/data/ctrlA', '/data/ctrlB']   # reference images, matched by relative path stem
 # mask_path = '/data/masks'                       # masks matched by stem; R channel: 255 = train, 0 = ignore
 # metadata_file = 'metadata.parquet'              # or .jsonl; see below
+# group = 'refs1'                                 # batches never mix groups; see below
 ```
 
-Every key except `sampling`, `seed`, `cache_root` and AR on/off can be overridden in a `[[directory]]` table.
+Every key except `sampling`, `seed`, `cache_root` and AR on/off can be overridden in a `[[directory]]` table. `path` and
+`group` can only be set there.
 Unknown keys are errors (the message maps legacy keys to new ones).
 
 Source layouts: folders searched recursively with `.txt` caption sidecars; uncompressed `.tar` shards (WebDataset
@@ -92,6 +94,29 @@ emptied by `caption_dropout` skip it. The function must not import model code (t
 worker). Only models that encode captions at training time can use it: Cosmos-Predict2 and Anima with
 `cache_text_embeddings = false` in `[model]`. With cached text embeddings, training stops with an error. Changing
 `caption_fn` or its arguments needs no re-caching.
+
+## Groups
+
+Directories are pooled: a batch can mix examples from any of them that have the same shape. To keep some apart, give
+them a `group` name. A global batch (all micro-batches of a step, on all GPUs) then comes entirely from one group;
+directories without `group` form the default group. This is for examples that would need a lot of padding in one batch,
+e.g. with different numbers of reference images:
+
+```toml
+[[directory]]
+path = '/data/edit'
+metadata_file = 'one-reference.parquet'
+group = 'refs1'
+
+[[directory]]
+path = '/data/edit'
+metadata_file = 'three-references.parquet'
+group = 'refs3'
+```
+
+Groups don't change how often an example is used: with `random` sampling that depends only on the weights. With `fixed`
+sampling, each group's buckets are rounded down to whole global batches separately, so more examples can be dropped,
+which matters most for small eval sets. Changing a group needs no re-caching.
 
 ## Inline eval splits
 

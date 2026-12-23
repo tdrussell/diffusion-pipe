@@ -11,6 +11,7 @@ import torch
 
 from . import caption_fn as caption_fns
 from . import records
+from .buckets import group_suffix
 from .config import BatchConfig, ConfigError, DatasetConfig, with_eval_overrides
 from .media import preprocess_item
 from .plan import load_plan
@@ -184,19 +185,24 @@ class TrainingDataset(torch.utils.data.Dataset):
         self.n_examples = sum(int(m.sum()) if m is not None else x.n_examples
                               for x, m in zip(self.dirs, example_masks))
 
-        # Global bucket table.
-        codes = [_bucket_codes(x.m_kind, x.m_w, x.m_h, x.m_f, x.m_area) for x in self.dirs]
-        uniq = np.unique(np.concatenate([np.unique(c) for c in codes])) if codes else np.zeros(0, np.uint64)
-        self.bucket_keys = [_decode_code(c) for c in uniq]
-        self.media_bucket = (np.concatenate([np.searchsorted(uniq, c) for c in codes]).astype(np.int32)
-                             if codes else np.zeros(0, np.int32))
+        # Global bucket table. A bucket is a shape within one group. Sorted with the default group first and by code, as
+        # random sampling depends on the order of the bucket ids.
+        suffixes = [group_suffix(x.d.group) for x in self.dirs]
+        shapes = [np.unique(_bucket_codes(x.m_kind, x.m_w, x.m_h, x.m_f, x.m_area), return_inverse=True)
+                  for x in self.dirs]
+        table = sorted({(sfx, int(c)) for sfx, (codes, _) in zip(suffixes, shapes) for c in codes})
+        bucket_ids = {b: i for i, b in enumerate(table)}
+        self.bucket_keys = [_decode_code(c) + sfx for sfx, c in table]
+        self.media_bucket = np.concatenate([np.zeros(0, np.int32)] + [
+            np.array([bucket_ids[sfx, int(c)] for c in codes], np.int32)[inverse]
+            for sfx, (codes, inverse) in zip(suffixes, shapes)])
         self.bucket_per_rank = np.array([batch_cfg.per_rank(bucket_side(k), k[2]) for k in self.bucket_keys], np.int64)
         self.bucket_gbs = self.bucket_per_rank * dp_world
 
         views = [DirView(x.d.d_hash(), x.plan.plan_fp,
                          1.0 if split in ('eval', 'eval_train') else x.d.num_repeats,
                          x.d.sampling_weight, int(self.ex_off[k]), x.n_examples, int(self.media_off[k]), x.n_media,
-                         example_masks[k], split_keys[k])
+                         example_masks[k], split_keys[k], x.d.group)
                  for k, x in enumerate(self.dirs)]
         self.order_fp = None
         if self.mode == 'fixed':

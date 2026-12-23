@@ -31,6 +31,7 @@ class DirView:
     n_media: int
     example_mask: np.ndarray | None = None    # bool[n_examples] when split/filtered; None = all examples
     split_key: object = None                  # included in order_fingerprint when not None
+    group: str | None = None                  # likewise
 
 
 def split_fingerprint(plan_fp: str, d_hash: int, split_settings: tuple) -> str:
@@ -143,6 +144,8 @@ def order_fingerprint(dirs: list, bucket_gbs: dict, seed: int) -> str:
         else (d.plan_fp, float(d.num_repeats), d.split_key)
         for d in dirs
     ]
+    # The bucket keys name the groups, but not which directory is in which group.
+    dir_entries = [e if d.group is None else (*e, 'group', d.group) for e, d in zip(dir_entries, dirs)]
     return h128('order', sorted(dir_entries, key=repr),
                 sorted([(list(k), int(v)) for k, v in bucket_gbs.items()], key=repr), int(seed), ORDER_VERSION).hex()
 

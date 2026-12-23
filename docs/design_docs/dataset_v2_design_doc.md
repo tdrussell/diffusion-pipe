@@ -37,12 +37,13 @@ The new dataset system has three jobs:
 
 | Term | Meaning |
 |---|---|
-| **Directory** | One `[[directory]]` entry in `dataset.toml`. It is the unit of configuration and of on-disk cache placement. Directories otherwise have **no** functional effect: buckets from different directories are pooled. |
+| **Directory** | One `[[directory]]` entry in `dataset.toml`. It is the unit of configuration and of on-disk cache placement. Directories otherwise have **no** functional effect: buckets from different directories are pooled, unless they are in different groups. |
 | **Item** | One source media file (an image or a video, possibly a member of a tar file), together with its captions, mask, reference images, weight and extra metadata. One row of the manifest. |
 | **Manifest** | Per-directory table of items, produced by listing. Model-independent. |
 | **Media entry** | One (item, resolution) pair. Corresponds to one cached latent record (or, for pixel-space models, one "probe" record). |
 | **Example** | One (media entry, caption) pair. The thing that appears in a training batch. |
-| **Bucket** | Group of media entries that can share a batch. With aspect-ratio (AR) bucketing it is an exact shape `(w, h, frames)`. Without AR bucketing it is `(resolution, frames)`. |
+| **Bucket** | Group of media entries that can share a batch. With aspect-ratio (AR) bucketing it is an exact shape `(w, h, frames)`. Without AR bucketing it is `(resolution, frames)`. Directories in different groups never share a bucket. |
+| **Group** | Optional name on a directory (`group`). A global batch comes entirely from one group. Directories without one form the default group. |
 | **Record** | One serialized blob in the cache: a latent record or a text-embedding (TE) record. |
 | **Key** | 128-bit hash identifying a record by its inputs (content addressing). |
 | **Store** | Per-directory, per-model, per-kind collection of records: packs plus an index. |
@@ -116,6 +117,7 @@ path = '/path/to/images1'
 # mask_path = '/path/to/masks'           # (dir) masks matched by relative path stem
 # metadata_file = 'metadata.parquet'     # (dir) relative to path, or absolute; .parquet or .jsonl (§5.3)
 # caption_columns = ['short', 'long']    # (dir) take captions from these metadata columns (§5.3)
+# group = 'refs1'                        # only in [[directory]]: batches never mix groups (§12.1). Default: no name
 ```
 
 Validation rules. All of these are errors raised at config load, with a message that names the directory.
@@ -641,7 +643,7 @@ No hashing happens at training startup.
 `TrainingDataset(dataset_cfg, spec, batch_cfg, dp_rank, dp_world, barrier_fn, is_eval=False, split=None)`:
 - Loads each directory's plan, and gives each directory an id `d` and offsets that turn its local rows into global ones. Directories are put in a canonical order (sorted by `d_hash`, §12.2) before assigning ids, so the order of `[[directory]]` entries never changes global ids or cached iteration orders. Arrays are not concatenated; a small offset table maps global row → (directory, local row) with `searchsorted`.
 - When `dataset_cfg` defines inline eval splits (§12.8), `split` is `'train'` (default when `is_eval=False`), `'eval'`, or `'eval_train'`. Splitting filters only the sampler's active items/examples — the underlying plan tables and global offsets are unchanged.
-- Builds the **global bucket table**: unique `(kind, w, h, frames)` for exact buckets and `(kind, area, frames)` for free ones, gathered across all directories. Each media row gets a global bucket id (an in-memory int32 array of length = total media rows; at most 40M × 4 B = 160 MB).
+- Builds the **global bucket table**: unique `(kind, w, h, frames)` for exact buckets and `(kind, area, frames)` for free ones, gathered across all directories. The group of a directory, if it has one, is part of the bucket: its name is appended to the key, and keys of the default group are plain shapes. So everything below treats groups as separate buckets, and configs without groups get the same batches as before groups existed. Each media row gets a global bucket id (an in-memory int32 array of length = total media rows; at most 40M × 4 B = 160 MB).
 - `batch_cfg`: `micro_bs(bucket) -> int` (nearest-resolution lookup, and the image override when frames == 1), `grad_accum`, `dp_world`. `GBS(b) = micro_bs(b) * grad_accum * dp_world`.
 
 ### 12.2 Fixed iteration order (default)
@@ -649,7 +651,7 @@ No hashing happens at training startup.
 1. For each directory *d*, take its examples (global ids). Repeats: `k = floor(num_repeats)` full copies, plus a seeded random subset of size `round(frac * n_d)` (`rng = default_rng([seed, d_hash, 1])`, with `d_hash` derived from the resolved path so that reordering `[[directory]]` entries doesn't change anything).
 2. Group by global bucket. For each bucket *b*: concatenate, shuffle with `default_rng([seed, bucket_hash])`, truncate to a multiple of `GBS(b)` (log dropped counts, and warn if a bucket drops entirely), and split into batches. With repeats, two copies of the same example can land in one global batch; this is intended, so don't add constrained shuffling.
 3. Store `order.npy` (int64 example ids, laid out bucket by bucket) and `batches.npy` (`[n_batches, 2]`: start, size), plus `order.json` (fingerprint, counts, per-bucket table).
-   Location: `~/.cache/diffusion-pipe/iteration_orders/<order_fp>/`, overridable with `iteration_order_dir` in the training config. `order_fp = h128(sorted plan_fps, num_repeats per dir[, split key when split], GBS per bucket, seed, code version)`.
+   Location: `~/.cache/diffusion-pipe/iteration_orders/<order_fp>/`, overridable with `iteration_order_dir` in the training config. `order_fp = h128(sorted plan_fps, num_repeats per dir[, split key when split][, group when set], GBS per bucket, seed, code version)`. The group has to be there per directory: the bucket keys don't say which directory is in which group.
    Rank 0 builds it if missing; the other ranks wait at `barrier_fn()` and then memory-map it.
 
 **Order per epoch**: `perm_e = default_rng([seed, 2, e]).permutation(n_batches)`. This is computed on demand and costs milliseconds even with millions of batches; each worker caches the last two.

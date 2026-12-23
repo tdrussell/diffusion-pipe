@@ -128,6 +128,12 @@ def target_rules(d: DirectoryConfig, rounding: Rounding) -> list[TargetRule]:
     return [TargetRule(d.mode, w * h, d.ars, fbs, (), d.video_clip_mode, rounding) for w, h in d.resolutions]
 
 
+def group_suffix(group: str | None) -> tuple:
+    """What a directory's group adds to its bucket keys: (w, h, frames) or ('free', area, frames), then the group name.
+    Nothing for the default group, so that its iteration orders don't depend on whether groups exist."""
+    return () if group is None else (group,)
+
+
 def enumerate_buckets(d: DirectoryConfig, rounding: Rounding) -> list[tuple]:
     """All exact buckets a directory can produce (for logging). Free mode: (('free', area, frames), ...)."""
     out = set()
