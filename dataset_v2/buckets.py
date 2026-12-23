@@ -134,6 +134,10 @@ def group_suffix(group: str | None) -> tuple:
     return () if group is None else (group,)
 
 
+def bucket_group(key: tuple) -> str | None:
+    return key[3] if len(key) > 3 else None
+
+
 def enumerate_buckets(d: DirectoryConfig, rounding: Rounding) -> list[tuple]:
     """All exact buckets a directory can produce (for logging). Free mode: (('free', area, frames), ...)."""
     out = set()

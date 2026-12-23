@@ -237,6 +237,7 @@ class FixedSampler:
         self.batches = batches
         self.seed = seed
         self.n_batches = len(batches)
+        self.mean_gbs = len(order) / len(batches) if len(batches) else 0.0
         self._perms = {}
 
     def perm(self, epoch: int) -> np.ndarray:
@@ -286,7 +287,8 @@ class RandomSampler:
         self.active_buckets = np.flatnonzero(w > 0)
         self.bucket_cum = np.cumsum(w[self.active_buckets])
         p = w / w.sum()
-        self.mean_gbs = float((p * self.gbs).sum())
+        sizes = np.unique(self.gbs[self.active_buckets])
+        self.mean_gbs = float(sizes[0] if len(sizes) == 1 else (p * self.gbs).sum())   # no rounding error for one size
         self.nominal_len = int(math.ceil(n_images / self.mean_gbs)) if n_images else 0
 
     def global_batch(self, s: int) -> np.ndarray:

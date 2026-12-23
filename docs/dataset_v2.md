@@ -118,6 +118,18 @@ Groups don't change how often an example is used: with `random` sampling that de
 sampling, each group's buckets are rounded down to whole global batches separately, so more examples can be dropped,
 which matters most for small eval sets. Changing a group needs no re-caching.
 
+Groups can have their own batch sizes, in the training config:
+
+```toml
+micro_batch_size_per_gpu = 8
+group_micro_batch_size_per_gpu = {refs1 = 4, refs3 = [[512, 2], [1024, 1]]}
+```
+
+They replace `micro_batch_size_per_gpu` and `image_micro_batch_size_per_gpu` for those groups. How often each example
+is used stays the same, so a group with smaller batches gets more steps. As the loss is averaged over each batch, an
+example in a batch of 1 has 8 times the weight in its step of one in a batch of 8. Per-resolution batch sizes have the
+same effect. Keep the sizes as close as memory allows.
+
 ## Inline eval splits
 
 Instead of splitting files on disk into separate eval datasets, you can hold out an `eval` set and/or sample an
@@ -151,7 +163,8 @@ its dataset.
 ## Training-side settings (training config)
 
 `micro_batch_size_per_gpu` (int or `[[resolution, bs], ...]`), `image_micro_batch_size_per_gpu`,
-`gradient_accumulation_steps`, `caching_batch_size`, `video_caching_batch_size`, `text_encoder_caching_batch_size`,
+`group_micro_batch_size_per_gpu` (see Groups), `gradient_accumulation_steps`, `caching_batch_size`,
+`video_caching_batch_size`, `text_encoder_caching_batch_size`,
 `caching_num_workers`, `scan_threads`, `num_dataloader_workers`, `iteration_order_dir`
 (default `~/.cache/diffusion-pipe/iteration_orders`).
 

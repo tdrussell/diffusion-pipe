@@ -20,7 +20,7 @@ import torch
 import torch.distributed as tdist
 
 from . import records
-from .buckets import group_suffix, target_rules
+from .buckets import bucket_group, group_suffix, target_rules
 from .config import BatchConfig, DatasetConfig, DirectoryConfig
 from .keys import hilo_to_key, keys_to_hilo
 from .legacy import check_no_legacy_cache, delete_legacy_cache, legacy_cache_models
@@ -774,7 +774,7 @@ def print_summary(datasets, spec, batch_config: BatchConfig | None):
             line = f'{str(b):{width}s} {bucket_media[b]:7d} {ex:10d}'
             if batch_config:
                 side = math.sqrt(b[1]) if b[0] == 'free' else math.sqrt(b[0] * b[1])
-                gbs = batch_config.gbs(side, b[2])
+                gbs = batch_config.gbs(side, b[2], bucket_group(b))
                 line += f' {ex % gbs:12d}'
             lines.append(line)
         log(f'dataset {ds.source or ""} buckets:\n  ' + '\n  '.join(lines))

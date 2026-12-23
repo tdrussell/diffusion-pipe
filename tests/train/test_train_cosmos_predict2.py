@@ -266,3 +266,37 @@ def test_inline_eval_splits_e2e(tmp_path):
     check_finite_series(scalars, 'train/loss', range(1, FIRST_RUN_STEPS + 1))
     check_finite_series(scalars, 'eval_a/loss', [0, 2])
     check_finite_series(scalars, 'eval_a_train/loss', [0, 2])
+
+
+def test_group_batch_sizes_and_example_counts(tmp_path):
+    # Two groups with global batches of 2 and 4 examples: an epoch is 2 batches of each, 12 examples in 4 steps.
+    dir_a, _ = make_image_dir(tmp_path / 'dir_a', [(64, 64)] * 4, [f'img a {i}' for i in range(4)])
+    dir_b, _ = make_image_dir(tmp_path / 'dir_b', [(64, 64)] * 8, [f'img b {i}' for i in range(8)])
+    config = make_config(tmp_path, 'anima', 'lora')
+    write_toml(config['dataset'], {
+        'resolutions': [64], 'min_ar': 0.5, 'max_ar': 2.0, 'num_ar_buckets': 3,
+        'directory': [{'path': str(dir_a)}, {'path': str(dir_b), 'group': 'b'}],
+    })
+    for key in ('save_every_n_steps', 'eval_every_n_steps'):
+        del config[key]
+    config |= {'group_micro_batch_size_per_gpu': {'b': 2}, 'x_axis_examples': True, 'max_steps': 4,
+               'save_every_n_examples': 6, 'eval_every_n_examples': 6}
+    config['optimizer'] |= {'betas': [0.9, 0.99], 'beta2_half_life': 300}
+    config_path = write_toml(tmp_path / 'config.toml', config)
+    run_cache(config_path, tmp_path / 'cache.log')
+    log = run_train(config_path, tmp_path / 'train_1.log')
+    # Settings in examples use the average of 3 examples per step.
+    assert 'Global batch size = 3\n' in log
+    assert 'Computed save_every_n_steps = 2' in log and 'Computed eval_every_n_steps = 2' in log
+    assert f'Computed beta2 = {0.5 ** (3 / 300)}' in log
+    config['max_steps'] = 8
+    write_toml(config_path, config)
+    run_train(config_path, tmp_path / 'train_2.log', resume=True)
+
+    run_dir = only_run_dir(config['output_dir'])
+    assert sorted(p.name for p in run_dir.glob('step*')) == ['step2', 'step4', 'step6', 'step8']
+    # The x axis counts the examples actually seen, also across the resume.
+    seen = [x for x, _ in sorted(read_scalars(run_dir)['train/loss'])]
+    assert len(seen) == 8 and seen[3] == 12 and seen[7] == 24, seen
+    per_step = [b - a for a, b in zip([0] + seen, seen)]
+    assert sorted(per_step[:4]) == sorted(per_step[4:]) == [2, 2, 4, 4], per_step

@@ -11,7 +11,7 @@ import torch
 
 from . import caption_fn as caption_fns
 from . import records
-from .buckets import group_suffix
+from .buckets import bucket_group, group_suffix
 from .config import BatchConfig, ConfigError, DatasetConfig, with_eval_overrides
 from .media import preprocess_item
 from .plan import load_plan
@@ -196,7 +196,7 @@ class TrainingDataset(torch.utils.data.Dataset):
         self.media_bucket = np.concatenate([np.zeros(0, np.int32)] + [
             np.array([bucket_ids[sfx, int(c)] for c in codes], np.int32)[inverse]
             for sfx, (codes, inverse) in zip(suffixes, shapes)])
-        self.bucket_per_rank = np.array([batch_cfg.per_rank(bucket_side(k), k[2]) for k in self.bucket_keys], np.int64)
+        self.bucket_per_rank = np.array([batch_cfg.per_rank(bucket_side(k), k[2], bucket_group(k)) for k in self.bucket_keys], np.int64)
         self.bucket_gbs = self.bucket_per_rank * dp_world
 
         views = [DirView(x.d.d_hash(), x.plan.plan_fp,
@@ -250,6 +250,12 @@ class TrainingDataset(torch.utils.data.Dataset):
 
     def global_batch(self, s: int) -> np.ndarray:
         return self.sampler.global_batch(s)
+
+    @property
+    def mean_global_batch_size(self) -> float:
+        """Examples per batch: the average over an epoch (fixed), or the expected value (random). The same on every rank,
+        and exact if all batches have one size."""
+        return self.sampler.mean_gbs
 
     def rank_slice(self, s: int) -> tuple[np.ndarray, int]:
         g = self.global_batch(s)
@@ -435,6 +441,7 @@ class DataLoaderWrapper:
         self.loader = torch.utils.data.DataLoader(dataset, **kw)
         self._it = None
         self.batches_consumed = 0
+        self.last_global_batch_size = 0     # examples in the last batch loaded, over all data-parallel ranks
         self._pending = []
         self._wait = 0.0
         self._busy = 0.0
@@ -476,6 +483,7 @@ class DataLoaderWrapper:
             self._wait += t1 - t0
             self._n_waited += 1
             self._check_wait()
+            self.last_global_batch_size = sum(len(mb['caption']) for mb in micro_batches) * self.dataset.dp_world
             if self.prepare_fn is not None:
                 micro_batches = [self.prepare_fn(mb) for mb in micro_batches]
             self._pending = list(micro_batches)

@@ -19,7 +19,9 @@ from tqdm import tqdm
 import numpy as np
 
 from utils import common
-from dataset_v2.config import BatchConfig, ConfigError, load_dataset_config, parse_training_config, with_eval_overrides
+from dataset_v2.config import (
+    BatchConfig, ConfigError, load_dataset_config, parse_training_config, warn_unknown_groups, with_eval_overrides,
+)
 from dataset_v2.plan import load_plan
 from dataset_v2.spec import without_callables
 from dataset_v2.training_dataset import TrainingDataset
@@ -227,6 +229,7 @@ def load_dataset_configs(config, config_path):
     for name in inline_eval_specs:
         if name in eval_cfgs:
             raise ConfigError(f'inline eval split {name!r} collides with an entry in eval_datasets')
+    warn_unknown_groups(tcfg, (train_cfg, *eval_cfgs.values()))
     return tcfg, train_cfg, eval_cfgs, inline_eval_specs
 
 
@@ -430,8 +433,6 @@ if __name__ == '__main__':
     # parallelism has always relied on "Torch-style" backward(), so I think this is an oversight by Deepspeed devs and it's safe
     # to force this to True to get it to work.
     model_engine._support_torch_style_backward = True
-    global_batch_size = model_engine.train_micro_batch_size_per_gpu() * model_engine.gradient_accumulation_steps() * model_engine.grid.get_data_parallel_world_size()
-    print(f'Global batch size = {global_batch_size}')
 
     if args.test_sample:
         import torchvision
@@ -441,11 +442,18 @@ if __name__ == '__main__':
         torchvision.utils.save_image(img, 'example.png')
         quit()
 
+    train_dataloader, eval_dataloaders = build_dataloaders(
+        tcfg, train_dataset_cfg, eval_dataset_cfgs, dataset_spec, model, model_engine, inline_eval_specs)
+
+    # An average: batch sizes can differ by resolution, between images and videos, and by group.
+    global_batch_size = train_dataloader.dataset.mean_global_batch_size
+    print(f'Global batch size = {global_batch_size:g}')
+
     if save_every_n_examples := config.pop('save_every_n_examples', None):
-        config['save_every_n_steps'] = save_every_n_examples // global_batch_size
+        config['save_every_n_steps'] = max(1, int(save_every_n_examples / global_batch_size))
         print(f"Computed save_every_n_steps = {config['save_every_n_steps']}")
     if eval_every_n_examples := config.pop('eval_every_n_examples', None):
-        config['eval_every_n_steps'] = eval_every_n_examples // global_batch_size
+        config['eval_every_n_steps'] = max(1, int(eval_every_n_examples / global_batch_size))
         print(f"Computed eval_every_n_steps = {config['eval_every_n_steps']}")
 
     def get_optimizer(model_parameters):
@@ -623,9 +631,6 @@ if __name__ == '__main__':
          grid = model_engine.grid
          model_engine.first_last_stage_group = dist.new_group(ranks=[grid.pp_group[0], grid.pp_group[-1]])
 
-    train_dataloader, eval_dataloaders = build_dataloaders(
-        tcfg, train_dataset_cfg, eval_dataset_cfgs, dataset_spec, model, model_engine, inline_eval_specs)
-
     # Might be useful because we set things in fp16 / bf16 without explicitly enabling Deepspeed fp16 mode.
     # Unsure if really needed.
     communication_data_type = config['lora']['dtype'] if 'lora' in config else config['model']['dtype']
@@ -649,7 +654,9 @@ if __name__ == '__main__':
     model_engine.lr_scheduler = lr_scheduler
 
     step = 1
-    examples = global_batch_size
+    # Examples seen, including the current step's. Counted from the batches this rank loads, so it stays behind on middle
+    # pipeline stages, which load none. Only use it where the main process does the work (logging) or in checkpoints.
+    examples = 0
     # make sure to do this before calling model_engine.set_dataloader(), as that method creates an iterator
     # which starts creating dataloader internal state
     if resume_from_checkpoint:
@@ -667,9 +674,9 @@ if __name__ == '__main__':
         train_dataloader.load_checkpoint_state(client_state['custom_loader'], reset_dataloader=args.reset_dataloader)
         step = client_state['step'] + 1
         if 'examples' in client_state:
-            examples = client_state['examples'] + global_batch_size
+            examples = client_state['examples']
         else:
-            examples = step * global_batch_size
+            examples = round(client_state['step'] * global_batch_size)
         del client_state
         if is_main_process():
             print(f'Resuming training from checkpoint. Resuming at epoch: {train_dataloader.epoch}, step: {step}')
@@ -695,6 +702,7 @@ if __name__ == '__main__':
         model_engine.reset_activation_shape()
         iterator = get_data_iterator_for_step(train_dataloader, model_engine)
         loss = model_engine.train_batch(iterator).item()
+        examples += train_dataloader.last_global_batch_size
         epoch_loss += loss
         num_steps += 1
         train_dataloader.sync_epoch()
@@ -741,7 +749,6 @@ if __name__ == '__main__':
             final_model_name = f'step{step}'
             break
         step += 1
-        examples += global_batch_size
 
     # Save final training state checkpoint and model, unless we just saved them.
     if not checkpointed:

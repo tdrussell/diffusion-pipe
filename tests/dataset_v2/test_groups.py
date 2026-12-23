@@ -7,7 +7,7 @@ import pytest
 from dataset_v2.caching import print_summary
 from dataset_v2.config import BatchConfig, ConfigError
 from dataset_v2.sampling import RandomSampler
-from dataset_v2.training_dataset import TrainingDataset
+from dataset_v2.training_dataset import DataLoaderWrapper, TrainingDataset
 from fake_specs import make_spec
 from helpers import cache, ds_config, make_synthetic
 
@@ -31,8 +31,9 @@ def make_cfg(synth, groups, top=None, base=TOP):
     return ds_config(synth[0], {**base, **(top or {})}, dirs)
 
 
-def make_ds(synth, tmp_path, groups, top=None, base=TOP, bs=4, ga=1, dp_world=1, **kw):
-    return TrainingDataset(make_cfg(synth, groups, top, base), synth[1], BatchConfig(bs, None, ga, dp_world),
+def make_ds(synth, tmp_path, groups, top=None, base=TOP, bs=4, ga=1, dp_world=1, group_bs=None,
+            **kw):
+    return TrainingDataset(make_cfg(synth, groups, top, base), synth[1], BatchConfig(bs, None, ga, dp_world, group_bs or {}),
                            dp_world=dp_world, iteration_order_dir=str(tmp_path / 'orders'), **kw)
 
 
@@ -99,13 +100,40 @@ def test_inline_eval_split_keeps_groups(synth, tmp_path):
 
 def test_cache_summary_lists_groups_separately(synth, tmp_path, capsys):
     cfg = make_cfg(synth, [None, 'refs', 'refs'])
-    print_summary([cfg], synth[1], BatchConfig(4))
+    print_summary([cfg], synth[1], BatchConfig(4, group_micro_batch_size_per_gpu={'refs': 7}))
     out = capsys.readouterr().out
-    t = make_ds(synth, tmp_path, [None, 'refs', 'refs'])
+    t = make_ds(synth, tmp_path, [None, 'refs', 'refs'], group_bs={'refs': 7})
     rows = {b: line.split() for b in t.bucket_keys for line in out.splitlines() if line.strip().startswith(f'{b} ')}
     assert set(rows) == set(t.bucket_keys)
     dropped = {tuple(b['bucket']): b['dropped'] for b in t.order_meta['buckets']}
     assert {b: int(r[-1]) for b, r in rows.items()} == dropped
+
+
+@pytest.mark.parametrize('sampling', ['fixed', 'random'])
+def test_group_batch_sizes(synth, tmp_path, sampling):
+    t = make_ds(synth, tmp_path, [None, 'refs', 'refs'], {'sampling': sampling}, bs=2, ga=2, dp_world=2,
+                group_bs={'refs': [[32, 3], [48, 1]]})
+    gbs = {(False, 32): 8, (False, 48): 8, (True, 32): 12, (True, 48): 4}
+    n = 3000 if sampling == 'random' else len(t)
+    sizes = []
+    for s in range(n):
+        g = t.global_batch(s)
+        k = t.bucket_of_example(int(g[0]))
+        side = min((32, 48), key=lambda r: abs(r - (k[0] * k[1]) ** 0.5))
+        assert len(g) == gbs[k[3:] == ('refs',), side]
+        sizes.append(len(g))
+    assert set(sizes) == {4, 8, 12}
+    assert t.mean_global_batch_size == pytest.approx(np.mean(sizes), rel=0.05 if sampling == 'random' else 1e-9)
+    w = DataLoaderWrapper(t, num_workers=0)
+    for s in range(5):
+        for _ in range(t.grad_accum):
+            next(w)
+            assert w.last_global_batch_size == sizes[s]
+
+
+def test_mean_batch_size_is_exact_for_one_size(synth, tmp_path):
+    for sampling in ('fixed', 'random'):
+        assert make_ds(synth, tmp_path, ['a', 'b', 'c'], {'sampling': sampling}, bs=3).mean_global_batch_size == 3
 
 
 def test_config(synth):

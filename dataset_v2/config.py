@@ -506,15 +506,25 @@ def _parse_bs(v, name):
     raise ConfigError(f'{name} must be an int or a list of [resolution, batch_size]')
 
 
+def _parse_group_bs(v, name) -> dict:
+    if v is None:
+        return {}
+    if not isinstance(v, dict):
+        raise ConfigError(f'{name} must be a table of group = batch size')
+    return {g: _parse_bs(bs, f'{name}.{g}') for g, bs in v.items()}
+
+
 @dataclass(frozen=True)
 class TrainingDataConfig:
     dataset: str
     eval_datasets: tuple = ()                     # ((name, path), ...)
     micro_batch_size_per_gpu: object = 1
     image_micro_batch_size_per_gpu: object = None
+    group_micro_batch_size_per_gpu: dict = field(default_factory=dict, hash=False)
     gradient_accumulation_steps: int = 1
     eval_micro_batch_size_per_gpu: object = 1
     eval_image_micro_batch_size_per_gpu: object = None
+    eval_group_micro_batch_size_per_gpu: dict = field(default_factory=dict, hash=False)
     eval_gradient_accumulation_steps: int = 1
     caching_batch_size: int = 8
     video_caching_batch_size: int = 1
@@ -544,23 +554,28 @@ def parse_training_config(cfg: dict, base_dir: str | None = None) -> TrainingDat
     cbs = int(cfg.get('caching_batch_size', 8))
     mbs = _parse_bs(cfg.get('micro_batch_size_per_gpu', 1), 'micro_batch_size_per_gpu')
     image_mbs = _parse_bs(cfg.get('image_micro_batch_size_per_gpu'), 'image_micro_batch_size_per_gpu')
+    group_mbs = _parse_group_bs(cfg.get('group_micro_batch_size_per_gpu'), 'group_micro_batch_size_per_gpu')
     # Eval batch sizes default to the training ones. An explicit eval_micro_batch_size_per_gpu also applies to images
-    # unless eval_image_micro_batch_size_per_gpu is set.
+    # and groups unless eval_image_micro_batch_size_per_gpu / eval_group_micro_batch_size_per_gpu is set.
     if 'eval_micro_batch_size_per_gpu' in cfg:
         eval_mbs = _parse_bs(cfg['eval_micro_batch_size_per_gpu'], 'eval_micro_batch_size_per_gpu')
-        eval_image_mbs = None
+        eval_image_mbs, eval_group_mbs = None, {}
     else:
-        eval_mbs, eval_image_mbs = mbs, image_mbs
+        eval_mbs, eval_image_mbs, eval_group_mbs = mbs, image_mbs, group_mbs
     if 'eval_image_micro_batch_size_per_gpu' in cfg:
         eval_image_mbs = _parse_bs(cfg['eval_image_micro_batch_size_per_gpu'], 'eval_image_micro_batch_size_per_gpu')
+    if 'eval_group_micro_batch_size_per_gpu' in cfg:
+        eval_group_mbs = _parse_group_bs(cfg['eval_group_micro_batch_size_per_gpu'], 'eval_group_micro_batch_size_per_gpu')
     return TrainingDataConfig(
         dataset=p(cfg['dataset']),
         eval_datasets=tuple(evals),
         micro_batch_size_per_gpu=mbs,
         image_micro_batch_size_per_gpu=image_mbs,
+        group_micro_batch_size_per_gpu=group_mbs,
         gradient_accumulation_steps=int(cfg.get('gradient_accumulation_steps', 1)),
         eval_micro_batch_size_per_gpu=eval_mbs,
         eval_image_micro_batch_size_per_gpu=eval_image_mbs,
+        eval_group_micro_batch_size_per_gpu=eval_group_mbs,
         eval_gradient_accumulation_steps=int(cfg.get('eval_gradient_accumulation_steps', 1)),
         caching_batch_size=cbs,
         video_caching_batch_size=int(cfg.get('video_caching_batch_size', 1)),
@@ -578,6 +593,14 @@ def load_training_config(path: str) -> tuple[dict, TrainingDataConfig]:
     return cfg, parse_training_config(cfg, base_dir=os.path.dirname(os.path.realpath(path)))
 
 
+def warn_unknown_groups(t: TrainingDataConfig, datasets):
+    """Warn about batch sizes for groups that no directory of `datasets` (all training and eval ones) is in."""
+    groups = {d.group for ds in datasets for d in ds.directories}
+    unknown = sorted((t.group_micro_batch_size_per_gpu.keys() | t.eval_group_micro_batch_size_per_gpu.keys()) - groups)
+    if unknown:
+        warnings.warn(f'training config: batch sizes are set for groups {unknown}, but no [[directory]] has such a group')
+
+
 def lookup_bs(spec, side: float) -> int:
     if isinstance(spec, int):
         return spec
@@ -591,23 +614,27 @@ class BatchConfig:
     image_micro_batch_size_per_gpu: object = None
     grad_accum: int = 1
     dp_world: int = 1
+    group_micro_batch_size_per_gpu: dict = field(default_factory=dict, hash=False)   # overrides the others
 
     @classmethod
     def from_training_config(cls, t: TrainingDataConfig, dp_world: int):
-        return cls(t.micro_batch_size_per_gpu, t.image_micro_batch_size_per_gpu, t.gradient_accumulation_steps, dp_world)
+        return cls(t.micro_batch_size_per_gpu, t.image_micro_batch_size_per_gpu, t.gradient_accumulation_steps, dp_world,
+                   t.group_micro_batch_size_per_gpu)
 
     @classmethod
     def for_eval(cls, t: TrainingDataConfig, dp_world: int):
         return cls(t.eval_micro_batch_size_per_gpu, t.eval_image_micro_batch_size_per_gpu,
-                   t.eval_gradient_accumulation_steps, dp_world)
+                   t.eval_gradient_accumulation_steps, dp_world, t.eval_group_micro_batch_size_per_gpu)
 
-    def micro_bs(self, side: float, frames: int) -> int:
+    def micro_bs(self, side: float, frames: int, group: str | None = None) -> int:
+        if group in self.group_micro_batch_size_per_gpu:
+            return lookup_bs(self.group_micro_batch_size_per_gpu[group], side)
         if frames == 1 and self.image_micro_batch_size_per_gpu is not None:
             return lookup_bs(self.image_micro_batch_size_per_gpu, side)
         return lookup_bs(self.micro_batch_size_per_gpu, side)
 
-    def per_rank(self, side: float, frames: int) -> int:
-        return self.micro_bs(side, frames) * self.grad_accum
+    def per_rank(self, side: float, frames: int, group: str | None = None) -> int:
+        return self.micro_bs(side, frames, group) * self.grad_accum
 
-    def gbs(self, side: float, frames: int) -> int:
-        return self.per_rank(side, frames) * self.dp_world
+    def gbs(self, side: float, frames: int, group: str | None = None) -> int:
+        return self.per_rank(side, frames, group) * self.dp_world

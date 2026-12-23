@@ -143,6 +143,7 @@ eval_datasets = [{name = 'x', config = '/path/to/eval.toml'}]
 
 micro_batch_size_per_gpu = 1             # int, or [[resolution, bs], ...] (nearest resolution by sqrt(w*h))
 image_micro_batch_size_per_gpu = 4       # optional; used for buckets with frames == 1
+group_micro_batch_size_per_gpu = {refs3 = 1}   # optional; group = int or per-resolution list; overrides both above
 gradient_accumulation_steps = 1
 
 caching_batch_size = 8                   # VAE batch size for images
@@ -644,7 +645,7 @@ No hashing happens at training startup.
 - Loads each directory's plan, and gives each directory an id `d` and offsets that turn its local rows into global ones. Directories are put in a canonical order (sorted by `d_hash`, §12.2) before assigning ids, so the order of `[[directory]]` entries never changes global ids or cached iteration orders. Arrays are not concatenated; a small offset table maps global row → (directory, local row) with `searchsorted`.
 - When `dataset_cfg` defines inline eval splits (§12.8), `split` is `'train'` (default when `is_eval=False`), `'eval'`, or `'eval_train'`. Splitting filters only the sampler's active items/examples — the underlying plan tables and global offsets are unchanged.
 - Builds the **global bucket table**: unique `(kind, w, h, frames)` for exact buckets and `(kind, area, frames)` for free ones, gathered across all directories. The group of a directory, if it has one, is part of the bucket: its name is appended to the key, and keys of the default group are plain shapes. So everything below treats groups as separate buckets, and configs without groups get the same batches as before groups existed. Each media row gets a global bucket id (an in-memory int32 array of length = total media rows; at most 40M × 4 B = 160 MB).
-- `batch_cfg`: `micro_bs(bucket) -> int` (nearest-resolution lookup, and the image override when frames == 1), `grad_accum`, `dp_world`. `GBS(b) = micro_bs(b) * grad_accum * dp_world`.
+- `batch_cfg`: `micro_bs(bucket) -> int` (nearest-resolution lookup, with the group's own sizes if set, else the image override when frames == 1), `grad_accum`, `dp_world`. `GBS(b) = micro_bs(b) * grad_accum * dp_world`.
 
 ### 12.2 Fixed iteration order (default)
 **Composition** is computed once and cached:
@@ -700,6 +701,7 @@ because `s` restarts.
 - `num_workers = num_dataloader_workers`, persistent workers, prefetch 2. Model-specific `prepare_inputs` stays in the trainer, not in the workers.
 - Optional hook `prepare_fn(micro_batch)`, called in the main process on each micro-batch of a batch as soon as the batch is loaded; the trainer plugs in `prepare_inputs` and the pipeline-parallel target broadcast here. The number of micro-batches comes from the dataset's `BatchConfig.grad_accum`.
 - `state_dict() = {'mode', 'batches_consumed', 'order_fp', 'n_batches'}`, counting only batches *returned to the trainer* (not prefetched ones).
+- `last_global_batch_size`: examples in the last loaded batch, over all data-parallel ranks. The trainer counts examples seen with it, since batch sizes can differ. Settings in examples (`save_every_n_examples`, `eval_every_n_examples`, `beta2_half_life`) use `TrainingDataset.mean_global_batch_size` instead: they need a fixed number that is the same on every rank.
 - `load_state_dict`: in fixed mode, if `order_fp` matches, resume at `s = batches_consumed`. If it differs (dataset or batch size changed), keep the epoch and scale the position within it proportionally (`i_new = round(i_old / n_old * n_new)`), with a warning. In random mode, state is only `batches_consumed`, so the RNG continues from that step.
 - `epoch` is derived from *s*, so there is nothing to synchronize except across pipeline stages that don't load data (keep `sync_epoch`).
 

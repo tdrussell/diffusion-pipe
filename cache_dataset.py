@@ -12,7 +12,7 @@ import torch
 
 from dataset_v2.caching import CacheOptions, CachingError, run_caching, run_gc
 from dataset_v2.legacy import LegacyCacheError
-from dataset_v2.config import BatchConfig, ConfigError, load_dataset_config, load_training_config, with_eval_overrides
+from dataset_v2.config import BatchConfig, ConfigError, load_dataset_config, load_training_config, warn_unknown_groups, with_eval_overrides
 from models.registry import check_model_type, get_model_class
 from utils import common
 from utils.config import normalize_config
@@ -73,6 +73,7 @@ def main(argv=None, spec_factory=spec_from_training_config):
             raise ConfigError(f'inline eval split {name!r} collides with an entry in eval_datasets')
         seen_eval_names.add(name)
         datasets.append(with_eval_overrides(ds))
+    warn_unknown_groups(tcfg, datasets)
     if spec_factory is spec_from_training_config:
         check_model_type(config.get('model', {}).get('type'))     # here, rather than once per caching process
     if args.gc:

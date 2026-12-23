@@ -3,7 +3,7 @@ import warnings
 import pytest
 
 from dataset_v2.config import (BatchConfig, ConfigError, parse_dataset_config, parse_training_config,
-                               cache_dir_for, with_eval_overrides)
+                               cache_dir_for, warn_unknown_groups, with_eval_overrides)
 
 
 @pytest.fixture
@@ -156,6 +156,36 @@ def test_eval_batch_config_defaults():
     ev = BatchConfig.for_eval(parse_training_config({**base, 'eval_image_micro_batch_size_per_gpu': [[512, 5]]}),
                               dp_world=1)
     assert (ev.micro_bs(512, 33), ev.micro_bs(512, 1)) == (2, 5)
+
+
+def test_group_batch_sizes(dirs):
+    base = {'dataset': '/x.toml', 'micro_batch_size_per_gpu': 8, 'image_micro_batch_size_per_gpu': 6,
+            'group_micro_batch_size_per_gpu': {'r1': 4, 'r3': [[512, 2], [1024, 1]]}, 'gradient_accumulation_steps': 2}
+    t = parse_training_config(base)
+    bc = BatchConfig.from_training_config(t, dp_world=3)
+    assert (bc.micro_bs(512, 33), bc.micro_bs(512, 1), bc.micro_bs(512, 1, 'other')) == (8, 6, 6)
+    assert (bc.micro_bs(512, 33, 'r1'), bc.micro_bs(512, 1, 'r1')) == (4, 4)
+    assert (bc.micro_bs(500, 1, 'r3'), bc.micro_bs(1000, 1, 'r3')) == (2, 1)
+    assert (bc.per_rank(512, 1, 'r1'), bc.gbs(512, 1, 'r1')) == (8, 24)
+
+    def eval_sizes(**kw):
+        ev = BatchConfig.for_eval(parse_training_config({**base, **kw}), dp_world=1)
+        return ev.micro_bs(512, 1), ev.micro_bs(512, 1, 'r1')
+    # Like the image batch size: the training sizes, unless an eval size is set.
+    assert eval_sizes() == (6, 4)
+    assert eval_sizes(eval_micro_batch_size_per_gpu=3) == (3, 3)
+    assert eval_sizes(eval_micro_batch_size_per_gpu=3, eval_group_micro_batch_size_per_gpu={'r1': 2}) == (3, 2)
+    assert eval_sizes(eval_group_micro_batch_size_per_gpu={'r1': 2}) == (6, 2)
+
+    for bad in (4, {'r1': 0}, {'r1': 'x'}):
+        with pytest.raises(ConfigError, match='group_micro_batch_size_per_gpu'):
+            parse_training_config({**base, 'group_micro_batch_size_per_gpu': bad})
+    ds = [parse({'resolutions': [512], 'directory': [{'path': 'a', 'group': g}]}, dirs) for g in ('r1', 'r3')]
+    with pytest.warns(UserWarning, match=r"\['r3'\]"):
+        warn_unknown_groups(t, ds[:1])
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        warn_unknown_groups(t, ds)
 
 
 @pytest.mark.parametrize('key', ['uncond_fraction', 'map_num_proc', 'video_clip_mode'])
