@@ -107,3 +107,9 @@ either), so which test failed is unknown. It didn't recur in 4 more full runs or
 tolerance-sensitive tests (`-k "padding or alone or attends or 1024 or 512 or references or invisible"`). Most likely
 GPU nondeterminism (attention kernels) taking a near-tolerance comparison over its limit, but that's unconfirmed. If a
 `tests/models` test fails without an obvious cause, save the output and rerun it alone before suspecting the change.
+
+## ERNIE-Image: the text padding test fails
+
+Found 2026-12-23. `tests/models/test_ernie_image.py::TestErnieImage::test_text_padding_is_invisible_to_diffusion_model`
+fails every time on an RTX 4090, also at `abd3077`: 6 of 1536 values differ, by up to 0.032 (0.02 allowed). Not
+investigated: it may be only the tolerance (`padding_atol`), or padding that slightly affects the prediction.
