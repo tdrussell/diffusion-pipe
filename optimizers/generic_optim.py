@@ -10,11 +10,10 @@ from .projectors.uniform_projector import UniformProjector  # get random subset
 from .projectors.topk_norm_projector import TopKNormProjector  # topk indices
 
 import torch
+import torch.distributed as dist
 from torch.optim import Optimizer
 
 from transformers.utils.versions import require_version
-from deepspeed import comm as dist
-from deepspeed.accelerator import get_accelerator
 
 
 NS_STEPS = 5
@@ -404,7 +403,7 @@ class GenericOptim(Optimizer):
             lr_decrease_factor=1.0, # how much more to decrease the LR vs increase
             sinkhorn=False,
             skip_invalid_grads=False,
-            mpu=None,
+            pp_group=None,
     ):
         self.momentum_type = momentum_type
         assert self.momentum_type in ["ema", "sm", "none"]
@@ -414,7 +413,7 @@ class GenericOptim(Optimizer):
         self.compile = compile
         self.cpu_offload = cpu_offload
         self.kahan_buffer_offload = kahan_buffer_offload
-        self.mpu = mpu
+        self.pp_group = pp_group
 
         if polar_express:
             self.orthogonalize = polar_express_fn
@@ -596,9 +595,10 @@ class GenericOptim(Optimizer):
         if len(skipped_parameter_names) > 0:
             print(f'WARNING: {len(skipped_parameter_names)} parameter updates were skipped due to Inf or NaN.')
 
-        total_norm_cuda = get_accelerator().FloatTensor([float(total_norm)])
-        if self.mpu is not None:
-            dist.all_reduce(total_norm_cuda, op=dist.ReduceOp.SUM, group=self.mpu.get_model_parallel_group())
+        norm_device = torch.device('cuda', torch.cuda.current_device()) if torch.cuda.is_available() else torch.device('cpu')
+        total_norm_cuda = torch.tensor([float(total_norm)], dtype=torch.float32, device=norm_device)
+        if self.pp_group is not None:
+            dist.all_reduce(total_norm_cuda, op=dist.ReduceOp.SUM, group=self.pp_group)
         self._grad_norm = total_norm_cuda[0].item()**(0.5)
 
         return loss

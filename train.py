@@ -1,22 +1,17 @@
 import argparse
-import os
-import wandb
-from datetime import datetime, timezone
-import shutil
-import glob
-import time
-import random
-import inspect
 from collections import defaultdict
+from datetime import datetime, timezone
+import glob
+import os
+import random
+import shutil
+import time
 
-import deepspeed
-from deepspeed import comm as dist
-from deepspeed.runtime.pipe import module as ds_pipe_module
+import numpy as np
 import torch
-from torch import nn
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
-import numpy as np
+import wandb
 
 from utils import common
 from dataset_v2.config import (
@@ -25,19 +20,20 @@ from dataset_v2.config import (
 from dataset_v2.plan import load_plan
 from dataset_v2.spec import without_callables
 from dataset_v2.training_dataset import TrainingDataset
-from utils.dataloader import TrainerDataLoader
-from utils.common import is_main_process, get_rank, empty_cuda_cache
-from utils.config import load_config
 from models.registry import get_model_class
-import utils.saver
+from utils.common import barrier, broadcast_object, empty_cuda_cache, get_rank, is_main_process
+from utils.config import load_config
+from utils.dataloader import TrainerDataLoader
+from utils.distributed import ProcessGrid, get_local_rank, init_distributed
 from utils.isolate_rng import isolate_rng
 from utils.patches import apply_patches
 from utils.pipeline import (
-    ManualPipelineModule,
-    SelectiveCheckpointLayer,
+    StageModule,
+    TrainEngine,
     get_activation_checkpoint_func,
     scale_gradient,
 )
+import utils.saver
 
 wandb_enable = False
 
@@ -45,8 +41,6 @@ TIMESTEP_QUANTILES_FOR_EVAL = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--config', help='Path to TOML configuration file.')
-parser.add_argument('--local_rank', type=int, default=-1,
-                    help='local rank passed from distributed launcher')
 parser.add_argument('--resume_from_checkpoint', nargs='?', const=True, default=None,
                     help='resume training from checkpoint. If no value is provided, resume from the most recent checkpoint. If a folder name is provided, resume from that specific folder.')
 parser.add_argument('--reset_dataloader', action='store_true', help='Start dataloader from scratch when resuming from checkpoint, i.e. only load the optimizer states.')
@@ -56,9 +50,7 @@ parser.add_argument('--reset_optimizer_params', action='store_true')
 parser.add_argument('--regenerate_cache', action='store_true', help=argparse.SUPPRESS)
 parser.add_argument('--cache_only', action='store_true', help=argparse.SUPPRESS)
 parser.add_argument('--trust_cache', action='store_true', help=argparse.SUPPRESS)
-parser.add_argument('--master_port', type=int, default=29500, help='Master port for distributed training')
 parser.add_argument('--test_sample', action='store_true', help='Generate and write an image to example.png and then quit.')
-parser = deepspeed.add_config_arguments(parser)
 args = parser.parse_args()
 
 
@@ -80,20 +72,6 @@ class DummyOptimizer(torch.optim.Optimizer):
         pass
 
 
-# Monkeypatch this so it counts all layer parameters, not just trainable parameters.
-# This helps it divide the layers between GPUs more evenly when training a LoRA.
-def _count_all_layer_params(self):
-    param_counts = [0] * len(self._layer_specs)
-    for idx, layer in enumerate(self._layer_specs):
-        if isinstance(layer, ds_pipe_module.LayerSpec):
-            l = layer.build()
-            param_counts[idx] = sum(p.numel() for p in l.parameters())
-        elif isinstance(layer, nn.Module):
-            param_counts[idx] = sum(p.numel() for p in layer.parameters())
-    return param_counts
-ds_pipe_module.PipelineModule._count_layer_params = _count_all_layer_params
-
-
 def get_most_recent_run_dir(output_dir):
     return list(sorted(glob.glob(os.path.join(output_dir, '*'))))[-1]
 
@@ -112,26 +90,23 @@ def print_model_info(model):
             print()
 
 
-# Need to preload all micro batches since pulling from the dataloader does IPC between the
-# first and last stage. Can't do that during the train or inference pipeline schedule execution
-# because it conflicts with the send / recv steps.
-def get_data_iterator_for_step(dataloader, engine, num_micro_batches=None):
-    num_micro_batches = num_micro_batches or engine.micro_batches
+# Preload all micro-batches before the pipeline step runs, since pulling from the dataloader broadcasts
+# targets from stage 0 to the last stage and must not interleave with 1F1B P2P exchanges.
+def preload_micro_batches(dataloader, engine, num_micro_batches=None):
+    num_micro_batches = num_micro_batches or engine.gradient_accumulation_steps
     if not (engine.is_first_stage() or engine.is_last_stage()):
         return None
     dataloader_iter = iter(dataloader)
-    items = [next(dataloader_iter) for _ in range(num_micro_batches)]
-    return iter(items)
+    return [next(dataloader_iter) for _ in range(num_micro_batches)]
 
 
-def evaluate_single(model_engine, eval_dataloader, eval_gradient_accumulation_steps, quantile, pbar=None):
+def evaluate_single(engine, eval_dataloader, eval_gradient_accumulation_steps, quantile, pbar=None):
     eval_dataloader.set_eval_quantile(quantile)
-    total_loss = 0
+    total_loss = 0.0
     count = 0
     while True:
-        model_engine.reset_activation_shape()
-        iterator = get_data_iterator_for_step(eval_dataloader, model_engine, num_micro_batches=eval_gradient_accumulation_steps)
-        loss = model_engine.eval_batch(iterator, num_micro_batches=eval_gradient_accumulation_steps).item()
+        micro_batches = preload_micro_batches(eval_dataloader, engine, num_micro_batches=eval_gradient_accumulation_steps)
+        loss = engine.eval_batch(micro_batches, num_micro_batches=eval_gradient_accumulation_steps)
         eval_dataloader.sync_epoch()
         if pbar:
             pbar.update(1)
@@ -144,7 +119,7 @@ def evaluate_single(model_engine, eval_dataloader, eval_gradient_accumulation_st
     return total_loss / count
 
 
-def _evaluate(model_engine, eval_dataloaders, tb_writer, step, eval_gradient_accumulation_steps):
+def _evaluate(engine, eval_dataloaders, tb_writer, step, eval_gradient_accumulation_steps):
     pbar_total = 0
     for eval_dataloader in eval_dataloaders.values():
         pbar_total += len(eval_dataloader) * len(TIMESTEP_QUANTILES_FOR_EVAL) // eval_gradient_accumulation_steps
@@ -162,7 +137,7 @@ def _evaluate(model_engine, eval_dataloaders, tb_writer, step, eval_gradient_acc
         np.random.seed(seed)
         losses = []
         for quantile in TIMESTEP_QUANTILES_FOR_EVAL:
-            loss = evaluate_single(model_engine, eval_dataloader, eval_gradient_accumulation_steps, quantile, pbar=pbar)
+            loss = evaluate_single(engine, eval_dataloader, eval_gradient_accumulation_steps, quantile, pbar=pbar)
             losses.append(loss)
             if is_main_process():
                 tb_writer.add_scalar(f'{name}/loss_quantile_{quantile:.2f}', loss, step)
@@ -182,28 +157,15 @@ def _evaluate(model_engine, eval_dataloaders, tb_writer, step, eval_gradient_acc
         pbar.close()
 
 
-def evaluate(model, model_engine, eval_dataloaders, tb_writer, step, eval_gradient_accumulation_steps, disable_block_swap):
+def evaluate(model, engine, eval_dataloaders, tb_writer, step, eval_gradient_accumulation_steps, disable_block_swap):
     if len(eval_dataloaders) == 0:
         return
     empty_cuda_cache()
     model.prepare_block_swap_inference(disable_block_swap=disable_block_swap)
     with torch.no_grad(), isolate_rng():
-        _evaluate(model_engine, eval_dataloaders, tb_writer, step, eval_gradient_accumulation_steps)
+        _evaluate(engine, eval_dataloaders, tb_writer, step, eval_gradient_accumulation_steps)
     empty_cuda_cache()
     model.prepare_block_swap_training()
-
-
-def distributed_init(args):
-    """Initialize distributed training environment."""
-    world_size = int(os.getenv('WORLD_SIZE', '1'))
-    rank = int(os.getenv('RANK', '0'))
-    local_rank = args.local_rank
-
-    # Set environment variables for distributed training
-    os.environ['MASTER_ADDR'] = os.getenv('MASTER_ADDR', 'localhost')
-    os.environ['MASTER_PORT'] = str(args.master_port)
-
-    return world_size, rank, local_rank
 
 
 def check_removed_caching_options(args, config):
@@ -238,24 +200,24 @@ def load_dataset_configs(config, config_path):
     return tcfg, train_cfg, eval_cfgs, inline_eval_specs
 
 
-def build_dataloaders(tcfg, train_cfg, eval_cfgs, spec, model, model_engine, inline_eval_specs=None):
-    dp_rank = model_engine.grid.get_data_parallel_rank()
-    dp_world = model_engine.grid.get_data_parallel_world_size()
+def build_dataloaders(tcfg, train_cfg, eval_cfgs, spec, model, grid, gradient_accumulation_steps, inline_eval_specs=None):
+    dp_rank = grid.dp_rank
+    dp_world = grid.dp_size
     # Workers never need the model's callables, and must not import the model module (CUDA, ComfyUI).
     spec = without_callables(spec)
 
     def make(ds_cfg, batch_cfg, is_eval, split=None):
-        return TrainingDataset(ds_cfg, spec, batch_cfg, dp_rank=dp_rank, dp_world=dp_world, barrier_fn=dist.barrier,
+        return TrainingDataset(ds_cfg, spec, batch_cfg, dp_rank=dp_rank, dp_world=dp_world, barrier_fn=barrier,
                                is_eval=is_eval, iteration_order_dir=tcfg.iteration_order_dir, split=split)
 
     train_batch_cfg = BatchConfig.from_training_config(tcfg, dp_world)
-    assert train_batch_cfg.grad_accum == model_engine.gradient_accumulation_steps()
+    assert train_batch_cfg.grad_accum == gradient_accumulation_steps
     train_ds = make(train_cfg, train_batch_cfg, False, split='train' if train_cfg.has_eval_splits else None)
-    train_dataloader = TrainerDataLoader(train_ds, model, model_engine, num_workers=tcfg.num_dataloader_workers)
+    train_dataloader = TrainerDataLoader(train_ds, model, grid, num_workers=tcfg.num_dataloader_workers)
     eval_batch_cfg = BatchConfig.for_eval(tcfg, dp_world)
     # No workers for eval: reset() after each of the timestep quantiles would restart them.
     eval_dataloaders = {
-        name: TrainerDataLoader(make(ds_cfg, eval_batch_cfg, True), model, model_engine, num_workers=0)
+        name: TrainerDataLoader(make(ds_cfg, eval_batch_cfg, True), model, grid, num_workers=0)
         for name, ds_cfg in eval_cfgs.items()
     }
     for name, (ds_cfg, role) in (inline_eval_specs or {}).items():
@@ -263,7 +225,7 @@ def build_dataloaders(tcfg, train_cfg, eval_cfgs, spec, model, model_engine, inl
         if is_main_process():
             print(f'[dataset_v2] inline eval split {name!r} ({role}): {ds.n_examples} examples, '
                   f'{len(ds)} eval batches across {len(ds.dirs)} dir(s)')
-        eval_dataloaders[name] = TrainerDataLoader(ds, model, model_engine, num_workers=0)
+        eval_dataloaders[name] = TrainerDataLoader(ds, model, grid, num_workers=0)
     return train_dataloader, eval_dataloaders
 
 
@@ -285,24 +247,34 @@ def _get_automagic_lrs(optimizer):
     return lrs, lrs.mean()
 
 
+def _current_lr(optimizer):
+    if not optimizer.param_groups:
+        return 0.0
+    lr = optimizer.param_groups[0].get('lr', 0.0)
+    return lr.item() if torch.is_tensor(lr) else float(lr)
+
+
 if __name__ == '__main__':
     # First, before anything can initialize CUDA (apply_patches() imports ComfyUI, which does): CUDA initializes on the
     # current device, so a rank that touches CUDA before this holds a context (~400 MiB) on GPU 0 for its whole life.
-    torch.cuda.set_device(args.local_rank)
+    local_rank = get_local_rank()
+    torch.cuda.set_device(local_rank)
+    device = torch.device('cuda', local_rank)
+
     torch._functorch.config.donated_buffer = False  # fixes a compile failure originally seen on MiniMax H3
     # With multiple GPUs / large batch sizes, the dataloader can trigger "too many open files" errors unless we do this.
     torch.multiprocessing.set_sharing_strategy('file_system')
-    deepspeed.utils.set_log_level_from_string('info')
     apply_patches()
 
     config = load_config(args.config)
     common.AUTOCAST_DTYPE = config['model']['dtype']
 
-    # Initialize distributed environment before deepspeed
-    world_size, rank, local_rank = distributed_init(args)
+    if config.get('optimizer', {}).get('gradient_release', False):
+        raise ValueError('optimizer.gradient_release has been removed; please remove it from your config.')
 
-    # Now initialize deepspeed
-    deepspeed.init_distributed()
+    world_size, rank, local_rank = init_distributed()
+    num_stages = config.get('pipeline_stages', 1)
+    grid = ProcessGrid(num_stages=num_stages, world_size=world_size, rank=rank)
 
     resume_from_checkpoint = (
         args.resume_from_checkpoint if args.resume_from_checkpoint is not None
@@ -310,7 +282,6 @@ if __name__ == '__main__':
     )
 
     model_type = config['model']['type']
-
     model = get_model_class(model_type)(config)
 
     # The dataset is cached beforehand by cache_dataset.py.
@@ -323,19 +294,9 @@ if __name__ == '__main__':
             for d in ds_cfg.directories:
                 load_plan(d, dataset_spec)
 
-    # An int, or ((resolution, batch size), ...); DeepSpeed gets the first. The dataloader sizes the actual batches.
-    default_micro_batch_size_per_gpu = tcfg.micro_batch_size_per_gpu
-    if not isinstance(default_micro_batch_size_per_gpu, int):
-        default_micro_batch_size_per_gpu = default_micro_batch_size_per_gpu[0][1]
-
-    gradient_release = config['optimizer'].get('gradient_release', False)
-    ds_config = {
-        'train_micro_batch_size_per_gpu': default_micro_batch_size_per_gpu,
-        'gradient_accumulation_steps': config.get('gradient_accumulation_steps', 1),
-        # Can't do gradient clipping with gradient release, since there are no grads at the end of the step anymore.
-        'gradient_clipping': 0. if gradient_release else config.get('gradient_clipping', 1.0),
-        'steps_per_print': config.get('steps_per_print', 1),
-    }
+    gradient_accumulation_steps = config.get('gradient_accumulation_steps', 1)
+    gradient_clipping = config.get('gradient_clipping', 1.0)
+    steps_per_print = config.get('steps_per_print', 1)
 
     if config['model'].get('cache_text_embeddings', True) and not args.test_sample:
         # Only ComfyUI-based models, and only if we are caching text embeddings (which most models require).
@@ -355,17 +316,16 @@ if __name__ == '__main__':
         is_adapter = False
 
     # Determine run_dir on rank 0 and broadcast it
-    run_dir_container = [None]
     if is_main_process():
         if resume_from_checkpoint is True:
-            run_dir_container[0] = get_most_recent_run_dir(config['output_dir'])
+            run_dir = get_most_recent_run_dir(config['output_dir'])
         elif isinstance(resume_from_checkpoint, str):
-            run_dir_container[0] = os.path.join(config['output_dir'], resume_from_checkpoint)
+            run_dir = os.path.join(config['output_dir'], resume_from_checkpoint)
         else:
-            run_dir_container[0] = os.path.join(config['output_dir'], datetime.now(timezone.utc).strftime('%Y%m%d_%H-%M-%S'))
-
-    torch.distributed.broadcast_object_list(run_dir_container, src=0, group=dist.get_world_group())
-    run_dir = run_dir_container[0]
+            run_dir = os.path.join(config['output_dir'], datetime.now(timezone.utc).strftime('%Y%m%d_%H-%M-%S'))
+    else:
+        run_dir = None
+    run_dir = broadcast_object(run_dir, src=0)
 
     os.makedirs(run_dir, exist_ok=True)
     if not resume_from_checkpoint and is_main_process():
@@ -374,7 +334,7 @@ if __name__ == '__main__':
         shutil.copy(tcfg.dataset, run_dir)
         for _, eval_dataset_path in tcfg.eval_datasets:
             shutil.copy(eval_dataset_path, run_dir)
-    dist.barrier()
+    barrier()
 
     # WandB logging
     wandb_enable = config.get('monitoring', {}).get('enable_wandb', False)
@@ -392,61 +352,42 @@ if __name__ == '__main__':
         )
 
     # Block swapping
-    if blocks_to_swap := config.get('blocks_to_swap', 0):
-        assert config['pipeline_stages'] == 1, 'Block swapping only works with pipeline_stages=1'
+    blocks_to_swap = config.get('blocks_to_swap', 0)
+    if blocks_to_swap:
+        assert num_stages == 1, 'Block swapping only works with pipeline_stages=1'
         assert 'adapter' in config, 'Block swapping only works when training LoRA'
-        # Don't automatically move to GPU, we'll do that ourselves.
-        def to(self, *args, **kwargs):
-            pass
-        deepspeed.pipe.PipelineModule.to = to
         model.enable_block_swap(blocks_to_swap)
 
     layers = model.to_layers()
-    additional_pipeline_module_kwargs = {}
-    if config['activation_checkpointing'] == 'selective':
-        assert not config.get('blocks_to_swap', 0), "activation_checkpointing='selective' is not compatible with blocks_to_swap"
+    activation_checkpointing = config['activation_checkpointing']
+    if activation_checkpointing == 'selective':
+        assert not blocks_to_swap, "activation_checkpointing='selective' is not compatible with blocks_to_swap"
         assert not config['reentrant_activation_checkpointing'], "activation_checkpointing='selective' requires reentrant_activation_checkpointing=false"
-        checkpointable = set(model.checkpointable_layers)
-        # Wrap layers before compile() so selective checkpointing runs inside the compiled graph and can see inner ops.
-        layers = [
-            SelectiveCheckpointLayer(layer) if type(layer).__name__ in checkpointable else layer
-            for layer in layers
-        ]
-    elif config['activation_checkpointing']:
+        checkpoint_func = None
+    elif activation_checkpointing:
         checkpoint_func = get_activation_checkpoint_func(config)
-        additional_pipeline_module_kwargs.update({
-            'activation_checkpoint_interval': 1,
-            'checkpointable_layers': model.checkpointable_layers,
-            'activation_checkpoint_func': checkpoint_func,
-        })
+    else:
+        checkpoint_func = None
 
-    num_stages = config.get('pipeline_stages', 1)
-    partition_method=config.get('partition_method', 'parameters')
-    partition_split = config.get('partition_split',[len(layers) / num_stages])
-    pipeline_model = ManualPipelineModule(
+    partition_method = config.get('partition_method', 'parameters')
+    partition_split = config.get('partition_split', None)
+    stage_module = StageModule(
         layers=layers,
-        num_stages=num_stages,
+        grid=grid,
         partition_method=partition_method,
         manual_partition_split=partition_split,
-        loss_fn=scale_gradient(model.get_loss_fn()),
-        dynamic_shape=True,
-        **additional_pipeline_module_kwargs
+        activation_checkpointing=activation_checkpointing,
+        checkpointable_layers=model.checkpointable_layers,
+        checkpoint_func=checkpoint_func,
     )
-    model.pipeline_model = pipeline_model
-    parameters_to_train = [p for p in pipeline_model.parameters() if p.requires_grad]
+    if not blocks_to_swap:
+        stage_module.to(device)
+    model.pipeline_model = stage_module
 
     if config['compile']:
-        pipeline_model.compile(dynamic=True)
+        stage_module.compile(dynamic=True)
 
-    model_engine, optimizer, _, _ = deepspeed.initialize(
-        args=args,
-        model=pipeline_model,
-        config=ds_config,
-    )
-    # Newer Deepspeed versions fail when pipeline_stages>1 because of a check on this field which defaults to False. But, pipeline
-    # parallelism has always relied on "Torch-style" backward(), so I think this is an oversight by Deepspeed devs and it's safe
-    # to force this to True to get it to work.
-    model_engine._support_torch_style_backward = True
+    parameters_to_train = [p for p in stage_module.parameters() if p.requires_grad]
 
     if args.test_sample:
         import torchvision
@@ -457,18 +398,23 @@ if __name__ == '__main__':
         quit()
 
     train_dataloader, eval_dataloaders = build_dataloaders(
-        tcfg, train_dataset_cfg, eval_dataset_cfgs, dataset_spec, model, model_engine, inline_eval_specs)
+        tcfg, train_dataset_cfg, eval_dataset_cfgs, dataset_spec, model, grid,
+        gradient_accumulation_steps, inline_eval_specs,
+    )
 
     # An average: batch sizes can differ by resolution, between images and videos, and by group.
     global_batch_size = train_dataloader.dataset.mean_global_batch_size
-    print(f'Global batch size = {global_batch_size:g}')
+    if is_main_process():
+        print(f'Global batch size = {global_batch_size:g}')
 
     if save_every_n_examples := config.pop('save_every_n_examples', None):
         config['save_every_n_steps'] = max(1, int(save_every_n_examples / global_batch_size))
-        print(f"Computed save_every_n_steps = {config['save_every_n_steps']}")
+        if is_main_process():
+            print(f"Computed save_every_n_steps = {config['save_every_n_steps']}")
     if eval_every_n_examples := config.pop('eval_every_n_examples', None):
         config['eval_every_n_steps'] = max(1, int(eval_every_n_examples / global_batch_size))
-        print(f"Computed eval_every_n_steps = {config['eval_every_n_steps']}")
+        if is_main_process():
+            print(f"Computed eval_every_n_steps = {config['eval_every_n_steps']}")
 
     def get_optimizer(model_parameters):
         if len(model_parameters) == 0:
@@ -482,16 +428,14 @@ if __name__ == '__main__':
             betas = optim_config['betas']
             assert len(betas) == 2
             betas[1] = 0.5 ** (global_batch_size / beta2_half_life)
-            print(f'Computed beta2 = {betas[1]}')
+            if is_main_process():
+                print(f'Computed beta2 = {betas[1]}')
             optim_config['betas'] = betas
 
-        args = []
-        kwargs = {k: v for k, v in optim_config.items() if k not in ['type', 'gradient_release']}
+        opt_args = []
+        kwargs = {k: v for k, v in optim_config.items() if k != 'type'}
 
         if optim_type_lower == 'adamw':
-            # TODO: fix this. I'm getting "fatal error: cuda_runtime.h: No such file or directory"
-            # when Deepspeed tries to build the fused Adam extension.
-            # klass = deepspeed.ops.adam.FusedAdam
             klass = torch.optim.AdamW
         elif optim_type_lower == 'adamw8bit':
             import bitsandbytes
@@ -510,7 +454,7 @@ if __name__ == '__main__':
         elif optim_type_lower == 'offload':
             from torchao.prototype.low_bit_optim import CPUOffloadOptimizer
             klass = CPUOffloadOptimizer
-            args.append(torch.optim.AdamW)
+            opt_args.append(torch.optim.AdamW)
             kwargs['fused'] = True
         elif optim_type_lower == 'automagic':
             from optimizers import automagic
@@ -522,67 +466,9 @@ if __name__ == '__main__':
             import pytorch_optimizer
             klass = getattr(pytorch_optimizer, optim_type)
 
-        if optim_config.get('gradient_release', False):
-            # Prevent deepspeed from logging every single param group lr
-            def _report_progress(self, step):
-                lr = self.get_lr()
-                mom = self.get_mom()
-                deepspeed.utils.logging.log_dist(f"step={step}, skipped={self.skipped_steps}, lr={lr[0]}, mom={mom[0]}", ranks=[0])
-            deepspeed.runtime.engine.DeepSpeedEngine._report_progress = _report_progress
-
-            # Deepspeed executes all the code to reduce grads across data parallel ranks even if the DP world size is 1.
-            # As part of this, any grads that are None are set to zeros. We're doing gradient release to save memory,
-            # so we have to avoid this.
-            def _exec_reduce_grads(self):
-                assert self.mpu.get_data_parallel_world_size() == 1, 'When using gradient release, data parallel world size must be 1. Make sure pipeline_stages = num_gpus.'
-                return
-            deepspeed.runtime.pipe.engine.PipelineEngine._INSTRUCTION_MAP[deepspeed.runtime.pipe.schedule.ReduceGrads] = _exec_reduce_grads
-
-            # When pipelining multiple forward and backward passes, normally updating the parameter in-place causes an error when calling
-            # backward() on future micro-batches. But we can modify .data directly so the autograd engine doesn't detect in-place modifications.
-            # TODO: this is unbelievably hacky and not mathematically sound, I'm just seeing if it works at all.
-            def add_(self, *args, **kwargs):
-                self.data.add_(*args, **kwargs)
-            for p in model_parameters:
-                p.add_ = add_.__get__(p)
-
-            if 'foreach' in inspect.signature(klass).parameters:
-                kwargs['foreach'] = False
-
-            # We're doing an optimizer step for each micro-batch. Scale momentum and EMA betas so that the contribution
-            # decays at the same rate it would if we were doing one step per batch like normal.
-            # Reference: https://alexeytochin.github.io/posts/batch_size_vs_momentum/batch_size_vs_momentum.html
-            gas = ds_config['gradient_accumulation_steps']
-            if 'betas' in kwargs:
-                for i in range(len(kwargs['betas'])):
-                    kwargs['betas'][i] = kwargs['betas'][i] ** (1/gas)
-            if 'momentum' in kwargs:
-                kwargs['momentum'] = kwargs['momentum'] ** (1/gas)
-
-            optimizer_dict = {}
-            for pg in model.get_param_groups(model_parameters):
-                param_kwargs = kwargs.copy()
-                if isinstance(pg, dict):
-                    # param group
-                    for p in pg['params']:
-                        param_kwargs['lr'] = pg['lr']
-                        optimizer_dict[p] = klass([p], **param_kwargs)
-                else:
-                    # param
-                    optimizer_dict[pg] = klass([pg], **param_kwargs)
-
-            def optimizer_hook(p):
-                optimizer_dict[p].step()
-                optimizer_dict[p].zero_grad()
-
-            for p in model_parameters:
-                p.register_post_accumulate_grad_hook(optimizer_hook)
-
-            from optimizers import gradient_release
-            return gradient_release.GradientReleaseOptimizerWrapper(list(optimizer_dict.values()))
-        elif optim_type_lower == 'genericoptim':
+        if optim_type_lower == 'genericoptim':
             kwargs['compile'] = config['compile']
-            kwargs['mpu'] = pipeline_model.mpu()
+            kwargs['pp_group'] = grid.pp_group
             new_param_groups = []
             param_groups = model.get_param_groups(model_parameters)
             for pg in param_groups:
@@ -635,22 +521,11 @@ if __name__ == '__main__':
                 new_param_groups.append(pg_no_wd)
         param_groups = new_param_groups
 
-        return klass(param_groups, *args, **kwargs)
+        return klass(param_groups, *opt_args, **kwargs)
 
-    model_engine._configure_optimizer(get_optimizer, parameters_to_train)
-    optimizer = model_engine.optimizer
+    optimizer = get_optimizer(parameters_to_train)
 
-    model.model_engine = model_engine
-    if model_engine.is_pipe_parallel:
-         grid = model_engine.grid
-         model_engine.first_last_stage_group = dist.new_group(ranks=[grid.pp_group[0], grid.pp_group[-1]])
-
-    # Might be useful because we set things in fp16 / bf16 without explicitly enabling Deepspeed fp16 mode.
-    # Unsure if really needed.
-    communication_data_type = config['lora']['dtype'] if 'lora' in config else config['model']['dtype']
-    model_engine.communication_data_type = communication_data_type
-
-    steps_per_epoch = len(train_dataloader) // model_engine.gradient_accumulation_steps()
+    steps_per_epoch = len(train_dataloader) // gradient_accumulation_steps
 
     scheduler_type = config.get('lr_scheduler', 'constant')
     if scheduler_type == 'constant':
@@ -665,25 +540,34 @@ if __name__ == '__main__':
         warmup_steps = config['warmup_steps']
         warmup_scheduler = torch.optim.lr_scheduler.LinearLR(optimizer, start_factor=1/warmup_steps, total_iters=warmup_steps)
         lr_scheduler = torch.optim.lr_scheduler.SequentialLR(optimizer, schedulers=[warmup_scheduler, lr_scheduler], milestones=[warmup_steps])
-    model_engine.lr_scheduler = lr_scheduler
+
+    engine = TrainEngine(
+        stage_module=stage_module,
+        grid=grid,
+        loss_fn=scale_gradient(model.get_loss_fn()),
+        gradient_accumulation_steps=gradient_accumulation_steps,
+        gradient_clipping=gradient_clipping,
+        device=device,
+        optimizer=optimizer,
+        lr_scheduler=lr_scheduler,
+        activation_checkpointing=activation_checkpointing,
+    )
+    engine.sync_initial_params()
 
     step = 1
     # Examples seen, including the current step's. Counted from the batches this rank loads, so it stays behind on middle
     # pipeline stages, which load none. Only use it where the main process does the work (logging) or in checkpoints.
     examples = 0
-    # make sure to do this before calling model_engine.set_dataloader(), as that method creates an iterator
-    # which starts creating dataloader internal state
     if resume_from_checkpoint:
         param_groups = optimizer.param_groups.copy()
-        load_path, client_state = model_engine.load_checkpoint(
+        load_path, client_state = engine.load_checkpoint(
             run_dir,
-            load_module_strict=False,
             load_lr_scheduler_states='force_constant_lr' not in config and not args.reset_optimizer and not args.reset_optimizer_params,
             load_optimizer_states=not args.reset_optimizer,
         )
         if args.reset_optimizer_params:
             optimizer.param_groups = param_groups
-        dist.barrier()  # just so the print below doesn't get swamped
+        barrier()  # just so the print below doesn't get swamped
         assert load_path is not None
         train_dataloader.load_checkpoint_state(client_state['custom_loader'], reset_dataloader=args.reset_dataloader)
         step = client_state['step'] + 1
@@ -696,62 +580,66 @@ if __name__ == '__main__':
             print(f'Resuming training from checkpoint. Resuming at epoch: {train_dataloader.epoch}, step: {step}')
 
     if 'force_constant_lr' in config:
-        model_engine.lr_scheduler = torch.optim.lr_scheduler.ConstantLR(optimizer, factor=1.0)
+        engine.lr_scheduler = torch.optim.lr_scheduler.ConstantLR(optimizer, factor=1.0)
         for pg in optimizer.param_groups:
             pg['lr'] = config['force_constant_lr']
 
     epoch = train_dataloader.epoch
     tb_writer = SummaryWriter(log_dir=run_dir) if is_main_process() else None
-    saver = utils.saver.Saver(args, config, is_adapter, run_dir, model, train_dataloader, model_engine, pipeline_model)
+    saver = utils.saver.Saver(args, config, is_adapter, run_dir, model, train_dataloader, engine, stage_module)
 
     disable_block_swap_for_eval = config.get('disable_block_swap_for_eval', False)
     if config['eval_before_first_step'] and not resume_from_checkpoint:
-        evaluate(model, model_engine, eval_dataloaders, tb_writer, 0, config['eval_gradient_accumulation_steps'], disable_block_swap_for_eval)
+        evaluate(model, engine, eval_dataloaders, tb_writer, 0, config['eval_gradient_accumulation_steps'], disable_block_swap_for_eval)
 
     # TODO: this is state we need to save and resume when resuming from checkpoint. It only affects logging.
-    epoch_loss = 0
+    epoch_loss = 0.0
     num_steps = 0
     empty_cuda_cache()
     while True:
-        model_engine.reset_activation_shape()
-        iterator = get_data_iterator_for_step(train_dataloader, model_engine)
-        loss = model_engine.train_batch(iterator).item()
+        step_start = time.time()
+        micro_batches = preload_micro_batches(train_dataloader, engine)
+        loss = engine.train_batch(micro_batches)
+        step_time = time.time() - step_start
         examples += train_dataloader.last_global_batch_size
         epoch_loss += loss
         num_steps += 1
         train_dataloader.sync_epoch()
 
+        if is_main_process() and steps_per_print and step % steps_per_print == 0:
+            print(f'step={step}, loss={loss:.4f}, lr={_current_lr(optimizer):.3e}, step_time={step_time:.2f}s', flush=True)
+
         new_epoch, checkpointed, saved = saver.process_epoch(epoch, step, examples)
-        finished_epoch = True if new_epoch != epoch else False
+        finished_epoch = new_epoch != epoch
 
         x_axis = examples if config['x_axis_examples'] else step
 
         if is_main_process() and step % config['logging_steps'] == 0:
-            tb_writer.add_scalar(f'train/loss', loss, x_axis)
+            tb_writer.add_scalar('train/loss', loss, x_axis)
             if hasattr(optimizer, '_grad_norm'):
-                tb_writer.add_scalar(f'train/grad_norm', optimizer._grad_norm, x_axis)
+                tb_writer.add_scalar('train/grad_norm', optimizer._grad_norm, x_axis)
             if wandb_enable:
                 wandb.log({'train/loss': loss, 'step': x_axis})
                 if hasattr(optimizer, '_grad_norm'):
                     wandb.log({'train/grad_norm': optimizer._grad_norm, 'step': x_axis})
             if optimizer.__class__.__name__ == 'Prodigy':
                 prodigy_d = get_prodigy_d(optimizer)
-                tb_writer.add_scalar(f'train/prodigy_d', prodigy_d, x_axis)
+                tb_writer.add_scalar('train/prodigy_d', prodigy_d, x_axis)
             if optimizer.__class__.__name__ in ('Automagic', 'GenericOptim'):
                 lrs, avg_lr = _get_automagic_lrs(optimizer)
                 if avg_lr > 0:
-                    tb_writer.add_histogram(f'train/automagic_lrs', lrs, x_axis)
-                    tb_writer.add_scalar(f'train/automagic_avg_lr', avg_lr, x_axis)
+                    tb_writer.add_histogram('train/automagic_lrs', lrs, x_axis)
+                    tb_writer.add_scalar('train/automagic_avg_lr', avg_lr, x_axis)
 
         if (config['eval_every_n_steps'] and step % config['eval_every_n_steps'] == 0) or (finished_epoch and config['eval_every_n_epochs'] and epoch % config['eval_every_n_epochs'] == 0):
-            evaluate(model, model_engine, eval_dataloaders, tb_writer, x_axis, config['eval_gradient_accumulation_steps'], disable_block_swap_for_eval)
+            evaluate(model, engine, eval_dataloaders, tb_writer, x_axis, config['eval_gradient_accumulation_steps'], disable_block_swap_for_eval)
 
         if finished_epoch:
             if is_main_process():
-                tb_writer.add_scalar(f'train/epoch_loss', epoch_loss/num_steps, epoch)
+                tb_writer.add_scalar('train/epoch_loss', epoch_loss/num_steps, epoch)
                 if wandb_enable:
                     wandb.log({'train/epoch_loss': epoch_loss/num_steps, 'epoch': epoch})
-            epoch_loss = 0
+            epoch_loss = 0.0
             num_steps = 0
             if new_epoch is None:
                 final_model_name = f'epoch{epoch}'

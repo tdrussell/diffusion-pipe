@@ -1,5 +1,5 @@
 """utils.dataloader.TrainerDataLoader: the trainer side of the v2 loader (prepare_inputs per micro-batch, tuples of
-tensors for DeepSpeed, checkpoint state). CPU only, with a fake model and no pipeline parallelism."""
+tensors for the pipeline engine, checkpoint state). CPU only, with a fake model and no pipeline parallelism."""
 from types import SimpleNamespace
 
 import pytest

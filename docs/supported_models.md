@@ -121,10 +121,9 @@ lr = 5e-6
 betas = [0.9, 0.99]
 weight_decay = 0.01
 eps = 1e-8
-gradient_release = true
 ```
 
-This uses a custom AdamW8bit optimizer with Kahan summation (required for proper bf16 training), and it enables an experimental gradient release for more VRAM saving. If you are training only at 512 resolution, you can remove the gradient release part. If you have a >24GB GPU, or multiple GPUs and use pipeline parallelism, you can perhaps just use the normal adamw_optimi optimizer type.
+This uses a custom AdamW8bit optimizer with Kahan summation (required for proper bf16 training). If you have a >24GB GPU, or multiple GPUs and use pipeline parallelism, you can perhaps just use the normal adamw_optimi optimizer type.
 
 Lumina 2 LoRAs are saved in ComfyUI format.
 
@@ -277,7 +276,7 @@ Qwen-Image LoRAs are saved in ComfyUI format.
 
 ### Training LoRAs on a single 24GB GPU
 - You will need block swapping. See the [example 24GB VRAM config](../examples/qwen_image_24gb_vram.toml) which has everything set correctly.
-- Use the expandable segments CUDA feature: ```PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True NCCL_P2P_DISABLE="1" NCCL_IB_DISABLE="1" deepspeed --num_gpus=1 train.py --deepspeed --config /home/anon/code/diffusion-pipe-configs/tmp.toml```
+- Use the expandable segments CUDA feature: ```PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python train.py --config /home/you/path/to/config.toml```
 - Use a dataset resolution of 640. This is one of the resolutions the model was trained with and might work a bit better than 512.
 - If you use higher LoRA rank or higher resolution, you might need to increase blocks_to_swap.
 

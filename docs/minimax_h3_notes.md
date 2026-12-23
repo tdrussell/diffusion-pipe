@@ -14,7 +14,7 @@ The dataset caching phase should use ComfyUI dynamic VRAM, meaning the text enco
 The dataset is cached in its own step before training, so the training process never loads the VAE or text encoder:
 ```
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python cache_dataset.py --config your_config.toml
-PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True deepspeed --num_gpus=1 train.py --deepspeed --config your_config.toml
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python train.py --config your_config.toml
 ```
 
 You can train LoRAs directly on top of quantized weights, like int8 convrot, and you probably should since the model is large.

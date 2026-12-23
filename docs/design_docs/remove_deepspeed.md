@@ -1,6 +1,6 @@
 # Removing DeepSpeed: Design Document
 
-Status: Draft · 2026-12-23<br>
+Status: Implemented · 2026-12-23<br>
 Branch: `dev`
 
 This document specifies how to remove the `deepspeed` dependency from `diffusion-pipe` and replace it with a pure-PyTorch distributed runtime (`torchrun` + `torch.distributed`). It covers the audit of current DeepSpeed usage, alternatives considered, the replacement architecture, file-by-file changes, and the verification plan.

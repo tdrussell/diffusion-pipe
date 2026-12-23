@@ -30,18 +30,10 @@ def _train_py_setup():
     if not torch.cuda.is_available():
         yield
         return
+    torch.cuda.set_device(int(os.environ.get('LOCAL_RANK', '0')))
     from utils.patches import apply_patches
     apply_patches()
-
-    # Single-process distributed group, as if launched with `deepspeed --num_gpus=1`. Model code calls
-    # is_main_process() etc., which need it.
-    import deepspeed
-    for key, value in [('RANK', '0'), ('LOCAL_RANK', '0'), ('WORLD_SIZE', '1'), ('MASTER_ADDR', 'localhost'), ('MASTER_PORT', str(_free_port()))]:
-        os.environ.setdefault(key, value)
-    deepspeed.init_distributed()
-    torch.cuda.set_device(int(os.environ['LOCAL_RANK']))
     yield
-    torch.distributed.destroy_process_group()
 
 
 @contextlib.contextmanager

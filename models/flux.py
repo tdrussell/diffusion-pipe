@@ -1,3 +1,4 @@
+import logging
 import math
 import os.path
 from functools import partial
@@ -9,13 +10,14 @@ import transformers
 from torch import nn
 import torch.nn.functional as F
 from einops import rearrange
-from deepspeed.utils.logging import logger
 from safetensors import safe_open
 from safetensors.torch import save_file
 
 from models.base import BasePipeline, make_contiguous, randomize_parameters
 from utils.common import AUTOCAST_DTYPE, is_main_process, load_state_dict
 from utils.offloading import ModelOffloader
+
+logger = logging.getLogger(__name__)
 
 NUM_DOUBLE_BLOCKS = 19
 NUM_SINGLE_BLOCKS = 38

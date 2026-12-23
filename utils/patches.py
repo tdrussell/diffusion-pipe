@@ -1,6 +1,4 @@
 from typing import Optional
-from functools import reduce
-from operator import mul
 from utils.submodules import add_submodule_path
 add_submodule_path('ComfyUI')
 
@@ -9,19 +7,6 @@ from torch import nn, Tensor
 import torch._inductor.runtime.triton_heuristics
 import peft
 from peft.tuners._buffer_dict import BufferDict
-import deepspeed
-from deepspeed.runtime.pipe.engine import PipelineEngine
-from deepspeed.runtime.pipe.schedule import (
-    SendGrad, RecvActivation, SendActivation, RecvGrad, LoadMicroBatch, ForwardPass, BackwardPass,
-    ReduceTiedGrads, ReduceGrads, OptimizerStep,
-)
-from deepspeed import comm as dist
-from deepspeed.utils import groups
-try:
-    from torch._six import inf
-except ModuleNotFoundError:
-    from torch import inf
-from deepspeed.accelerator import get_accelerator
 
 # No comfy imports at module level: importing comfy initializes CUDA on the current device (comfy.model_management),
 # and train.py imports this module before it selects each rank's GPU. Every rank would hold a CUDA context on GPU 0.
@@ -63,165 +48,6 @@ def _move_adapter_to_device_of_base_layer(self, adapter_name: str, device: Optio
             adapter_layer[adapter_name] = adapter_layer[adapter_name].to(device, dtype=dtype)
         else:
             adapter_layer[adapter_name] = adapter_layer[adapter_name].to(device)
-
-
-def train_schedule_steps(self):
-    prev_micro_batch_id = -1
-    total_steps = 2 * (self.micro_batches + self.stages - 1)
-    for step_id in range(total_steps):
-        # Map the step of the pipeline to the micro-batch id and also whether it is a
-        # forward or backward pass step.
-        micro_batch_id, is_forward = self._step_to_micro_batch(step_id)
-
-        if self._valid_micro_batch(prev_micro_batch_id):
-            prev_buffer = self._buffer_idx(prev_micro_batch_id)
-        if self._valid_micro_batch(micro_batch_id):
-            curr_buffer = self._buffer_idx(micro_batch_id)
-
-        cmds = []
-
-        # First/last stage loads
-        if self.stage_id == 0 or self.stage_id == self.stages - 1:
-            if is_forward and self._valid_micro_batch(micro_batch_id):
-                cmds.append(LoadMicroBatch(curr_buffer))
-
-        # Exchange activations
-        if is_forward:
-            if self._valid_micro_batch(prev_micro_batch_id) and self._valid_stage(self.prev_stage):
-                cmds.append(SendGrad(prev_buffer))
-            if self._valid_micro_batch(micro_batch_id) and self._valid_stage(self.prev_stage):
-                cmds.append(RecvActivation(curr_buffer))
-        else:
-            if self._valid_micro_batch(micro_batch_id) and self._valid_stage(self.next_stage):
-                cmds.append(RecvGrad(curr_buffer))
-            if self._valid_micro_batch(prev_micro_batch_id) and self._valid_stage(self.next_stage):
-                cmds.append(SendActivation(prev_buffer))
-
-        # Computation
-        if self._valid_micro_batch(micro_batch_id):
-            if is_forward:
-                cmds.append(ForwardPass(curr_buffer))
-            else:
-                cmds.append(BackwardPass(curr_buffer))
-
-        # Model step at the end of the batch
-        if step_id == total_steps - 1:
-            cmds.append(ReduceTiedGrads())
-            cmds.append(ReduceGrads())
-            cmds.append(OptimizerStep())
-
-        # Prepare state for next time
-        prev_micro_batch_id = micro_batch_id
-        yield cmds
-
-
-def _allocate_or_extend_buffers(self, idx, shape, dtype):
-    # Upstream DeepSpeed reuses pooled recv buffers by numel only and ignores the requested dtype.
-    # The pool is shared between activation recvs (which for some models include int64 tensors, e.g.
-    # flux2's txt_len/img_len/hw) and grad recvs (float only). With pipeline_stages > 2, a middle
-    # stage performs both kinds of recvs: the grad recv reallocates the int64 slots as large float
-    # buffers, and every following activation recv (dynamic_shape re-queries the pool each micro-batch)
-    # gets a float view for the int64 tensors. The corrupted dtypes propagate downstream via the send
-    # meta, the is_floating_point() filter in _exec_recv_grads/_exec_send_grads then disagrees about
-    # how many grad tensors to transfer, and the order-matched p2p send/recvs deadlock permanently.
-    # Fix: also reallocate when the dtype differs.
-    numel = reduce(mul, shape) if len(shape) > 0 else 1
-    if (len(self._grad_layer_buf) <= idx or self._grad_layer_buf[idx].numel() < numel
-            or self._grad_layer_buf[idx].dtype != dtype):
-        new_buf = self._allocate_buffer(shape, dtype=dtype, num_buffers=1)[0]
-        if len(self._grad_layer_buf) <= idx:
-            self._grad_layer_buf.append(new_buf)
-        else:
-            self._grad_layer_buf[idx] = new_buf
-        return self._grad_layer_buf[idx]
-    else:
-        return self._grad_layer_buf[idx].flatten()[:numel].view(shape)
-
-
-def broadcast_model(self):
-    for n, p in self.module.named_parameters():
-        if torch.is_tensor(p) and p.requires_grad:
-            orig_device = p.device
-            move_to_gpu = (orig_device != self.device)
-            if move_to_gpu:
-                p.data = p.data.to(self.device)
-            dist.broadcast(p.data, groups._get_broadcast_src_rank(), group=self.seq_data_parallel_group)
-            if move_to_gpu:
-                p.data = p.data.to(orig_device)
-
-
-def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None):
-    """Clips gradient norm of an iterable of parameters.
-
-    This has been adapted from Nvidia megatron. We add norm averaging
-    to consider MoE params when calculating norm as they will result
-    in different norms across different ranks.
-
-    This is adapted from torch.nn.utils.clip_grad.clip_grad_norm_ and
-    added functionality to handle model parallel parameters. Note that
-    the gradients are modified in place.
-
-    Arguments:
-        parameters (Iterable[Tensor] or Tensor): an iterable of Tensors or a
-            single Tensor that will have gradients normalized
-        max_norm (float or int): max norm of the gradients
-        norm_type (float or int): type of the used p-norm. Can be ``'inf'`` for
-            infinity norm.
-
-    Returns:
-        Total norm of the parameters (viewed as a single vector).
-    """
-    if isinstance(parameters, torch.Tensor):
-        parameters = [parameters]
-    parameters = list(filter(lambda p: p.grad is not None, parameters))
-    norm_type = float(norm_type)
-    all_norms = []
-    if norm_type == inf:
-        for p in parameters:
-            all_norms.append(p.grad.data.abs().max().float())
-        total_norm = torch.stack(all_norms).max()
-        total_norm = total_norm.to(get_accelerator().current_device_name())
-        # Take max across all GPUs.
-        if mpu is not None:
-            dist.all_reduce(total_norm, op=dist.ReduceOp.MAX, group=mpu.get_model_parallel_group())
-    else:
-        total_norm = 0
-        for p in parameters:
-            if mpu is not None:
-                if (mpu.get_model_parallel_rank() == 0) or deepspeed.runtime.utils.is_model_parallel_parameter(p):
-                    param_norm = p.grad.data.detach().float().norm(norm_type)
-                    all_norms.append(param_norm)
-            else:
-                param_norm = p.grad.data.detach().float().norm(norm_type)
-                all_norms.append(param_norm)
-        if len(all_norms) > 0:
-            total_norm = torch.stack(all_norms).square().sum().float()
-        else:
-            total_norm = get_accelerator().FloatTensor([0.0])
-        total_norm = total_norm.to(get_accelerator().current_device_name())
-        # Sum across all model parallel GPUs.
-        if mpu is not None:
-            dist.all_reduce(total_norm, op=dist.ReduceOp.SUM, group=mpu.get_model_parallel_group())
-        total_norm = total_norm.pow(1. / norm_type)
-
-    # Need to average total_norm across different GPUs due to the presence of moe params
-    pg = groups._get_data_parallel_group()
-    scaled_norm = total_norm * 1.0 / float(dist.get_world_size(group=pg))
-    scaled_norm_tensor = scaled_norm
-
-    dist.all_reduce(scaled_norm_tensor, group=pg)
-    total_norm = scaled_norm_tensor
-    # Change this from the original Deepspeed code.
-    if len(parameters) > 0:
-        total_norm = total_norm.to(parameters[0].device)
-
-    max_norm = torch.tensor([float(max_norm)], device=total_norm.device)
-    clip_coef = max_norm / (total_norm + 1e-6)
-    tmp_tensor = torch.tensor([1.0], device=clip_coef.device)
-    clip_coef = torch.min(tmp_tensor, clip_coef)
-    for p in parameters:
-        p.grad.data.mul_(clip_coef)
-    return total_norm
 
 
 def copy_args_to_cpu_if_needed(self, *args, **kwargs):
@@ -393,26 +219,6 @@ def apply_patches():
     # Prevent PEFT from downcasting LoRA weights to fp8 only for this script to upcast them again.
     # TODO: probably should send a PR to PEFT. Default behavior looks like a mistake to me.
     peft.tuners.tuners_utils.BaseTunerLayer._move_adapter_to_device_of_base_layer = _move_adapter_to_device_of_base_layer
-
-    # LoadMicroBatch before sending / receiving activations so we can avoid a deadlock and broadcast the target
-    # from the first stage to the last stage. InferenceSchedule already has the commands in the right order
-    # and doesn't need this.
-    deepspeed.runtime.pipe.schedule.TrainSchedule.steps = train_schedule_steps
-
-    # This does two things:
-    # 1. For block swapping, some parameters will be on CPU when the DeepSpeedEngine is constructed. So we patch this to
-    #    first move those parameters to GPU, then back again when broadcasting the model weights from rank 0.
-    # 2. We skip broadcasting for parameters that don't require grad. These weights are static and always the same because
-    #    they were loaded from disk, so we can safely skip broadcasting and it's faster.
-    deepspeed.runtime.engine.DeepSpeedEngine._broadcast_model = broadcast_model
-
-    # Don't fail if there are no trainable parameters on a stage.
-    deepspeed.runtime.engine.DeepSpeedEngine.clip_fp32_gradients = lambda self: clip_grad_norm_(parameters=self.module.parameters(), max_norm=self.gradient_clipping(), mpu=self.mpu)
-
-    # Fix pipeline_stages > 2 hanging before the first step (#511): the pooled recv buffers must be
-    # reallocated when the requested dtype differs, otherwise int64 tensors in the inter-stage tuple
-    # get corrupted to float on middle stages and the grad send/recv counts diverge -> NCCL deadlock.
-    PipelineEngine._allocate_or_extend_buffers = _allocate_or_extend_buffers
 
     # Remove pin_memory=True which is causing failures in some cases when using torch compile.
     torch._inductor.runtime.triton_heuristics.CachingAutotuner.copy_args_to_cpu_if_needed = copy_args_to_cpu_if_needed

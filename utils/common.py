@@ -6,7 +6,7 @@ from pathlib import Path
 import os
 
 import torch
-import deepspeed.comm.comm as dist
+import torch.distributed as dist
 from safetensors import safe_open
 
 
@@ -21,29 +21,52 @@ DTYPE_MAP = {
 AUTOCAST_DTYPE = None
 
 
+def is_distributed():
+    return dist.is_available() and dist.is_initialized()
+
+
 def get_rank():
-    return dist.get_rank()
+    return dist.get_rank() if is_distributed() else 0
+
+
+def get_world_size():
+    return dist.get_world_size() if is_distributed() else 1
 
 
 def is_main_process():
     return get_rank() == 0
 
 
+def barrier():
+    if is_distributed():
+        dist.barrier()
+
+
+def broadcast_object(obj, src=0):
+    if not is_distributed():
+        return obj
+    container = [obj]
+    dist.broadcast_object_list(container, src=src)
+    return container[0]
+
+
 @contextmanager
 def zero_first():
     if not is_main_process():
-        dist.barrier()
+        barrier()
     yield
     if is_main_process():
-        dist.barrier()
+        barrier()
 
 
 @contextmanager
 def one_at_a_time():
-    for i in range(int(os.environ['LOCAL_SIZE'])):
-        if i == int(os.environ['LOCAL_RANK']):
+    local_world_size = int(os.environ.get('LOCAL_WORLD_SIZE', os.environ.get('LOCAL_SIZE', '1')))
+    local_rank = int(os.environ.get('LOCAL_RANK', '0'))
+    for i in range(local_world_size):
+        if i == local_rank:
             yield
-        dist.barrier()
+        barrier()
 
 
 @contextmanager

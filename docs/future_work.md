@@ -27,22 +27,18 @@ steps after the resume. Logging only; training is unaffected. They could go into
 
 ## Audit utils/patches.py: which patches are still needed
 
-`apply_patches()` (called at the start of `train.py`) patches PEFT, DeepSpeed, torch inductor and
-Chroma's training code. For each, check whether the library versions we use now still need it, and drop or upstream
-what doesn't. Known so far:
-- DeepSpeed `PipelineEngine._allocate_or_extend_buffers` (recv buffers ignoring dtype): still needed. Without it,
-  pipeline parallelism with 3+ stages hangs before the first step (checked on Z-Image, 2026-12-12).
-- Others to check: PEFT `_move_adapter_to_device_of_base_layer` (its comment suggests a PEFT PR),
-  DeepSpeed `TrainSchedule.steps`, `DeepSpeedEngine._broadcast_model` and
-  `clip_fp32_gradients`, inductor `copy_args_to_cpu_if_needed`, and the Chroma
-  `DoubleStreamBlock` / `SingleStreamBlock` forwards (older copies of ComfyUI's, without in-place additions; they
-  replace ComfyUI's for every model on its flux layers, HunyuanVideo and 1.5 included: for HunyuanVideo the output is
-  the same, checked 2026-12-12).
+`apply_patches()` (called at the start of `train.py`) patches PEFT, torch inductor, and Chroma's training code
+(the DeepSpeed patches were removed when DeepSpeed was dropped). For each remaining patch, check whether the library
+versions we use now still need it, and drop or upstream what doesn't:
+- PEFT `_move_adapter_to_device_of_base_layer` (its comment suggests a PEFT PR),
+- inductor `copy_args_to_cpu_if_needed`,
+- the Chroma `DoubleStreamBlock` / `SingleStreamBlock` forwards (older copies of ComfyUI's, without in-place
+  additions; they replace ComfyUI's for every model on its flux layers, HunyuanVideo and 1.5 included: for
+  HunyuanVideo the output is the same, checked 2026-12-12).
 
 ## Audit monkeypatching across the codebase
 
 Beyond `utils/patches.py`, library code is replaced at import or at run time in several places, e.g.:
-- `train.py`: DeepSpeed `PipelineModule._count_layer_params`, `PipelineModule.to`, `DeepSpeedEngine._report_progress`.
 - `models/base.py`: ComfyUI's `ClipTokenWeightEncoder.encode_token_weights`, comfy-kitchen's RoPE kernels
   (`_differentiable_comfy_kitchen_rope`).
 - Model files: ComfyUI internals in `ltx2.py`, `minimax_h3.py`, `moss_image.py`, `qwen_image21.py`, `qwen_image.py`
@@ -52,15 +48,13 @@ AGENTS.md), and are hard to find. For each: is it still needed, can it be avoide
 own, a parameter the library already has, an upstream fix), and if it stays, is it in one findable place with a
 comment saying why, and does a test fail when it stops working.
 
-## Replace DeepSpeed with native PyTorch; FSDP as an alternative to pipeline parallelism
+## FSDP2 as an optional alternative to pipeline parallelism
 
-Drop DeepSpeed entirely: pipeline parallelism with `torch.distributed.pipelining`, and FSDP (FSDP2, `fully_shard`) as
-an option instead of pipeline parallelism. DeepSpeed is used for the pipeline engine and schedules, data parallelism,
-checkpointing, and the launcher (`deepspeed train.py`); much of the patching above exists to work around its pipeline
-engine (e.g. the recv-buffer dtype bug, the training schedule order, broadcasting, the `buffer.grad is not None` rule
-that forces every model's `to_layers()` to pass only float tensors that get a gradient). Affects `train.py`,
-`utils/pipeline.py`, `utils/saver.py` (checkpoint format: resuming DeepSpeed checkpoints), `utils/dataloader.py`,
-the launch command and docs, and `tests/train/`. Every model's `to_layers()` contract may change.
+DeepSpeed has been removed (`docs/design_docs/remove_deepspeed.md`), leaving pure-PyTorch DP + dynamic-shape 1F1B PP.
+Adding FSDP2 (`torch.distributed.fsdp.fully_shard`) as an opt-in mode for `pipeline_stages = 1` remains as a
+follow-up for large full fine-tuning runs on homogeneous multi-GPU nodes (zero pipeline bubble, sharded optimizer
+states and weights). Needs care around custom optimizers (`GenericOptim`, `AdamW8bitKahan`, `bitsandbytes`) and
+`DTensor` parameters.
 
 ## ComfyPipeline: keep_in_high_precision matches only a parameter's immediate module
 

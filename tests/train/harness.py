@@ -1,8 +1,8 @@
-"""Model-agnostic helpers for end-to-end tests that run train.py under the deepspeed launcher.
+"""Model-agnostic helpers for end-to-end tests that run train.py as a user would (python / torchrun).
 
 The tests run in a subprocess exactly as a user would cache the dataset and launch training, so they cover
-config handling, dataset caching, the dataloader, DeepSpeed, eval, saving, and checkpoint resume. Models are built
-from the test-only `[model.random_init]` config key, so no weight files are needed.
+config handling, dataset caching, the dataloader, the training engine, eval, saving, and checkpoint resume. Models
+are built from the test-only `[model.random_init]` config key, so no weight files are needed.
 """
 
 import glob
@@ -72,25 +72,29 @@ def _fail(what, returncode, log, log_path):
     raise AssertionError(f'{what} failed (exit {returncode}). Full log: {log_path}\n...\n{tail}')
 
 
-def launch_train(config_path, log_path, num_gpus=1, resume=False, timeout=900, extra_args=()):
-    """Launch `deepspeed train.py` from the repo root and wait. Returns (exit code or 'timeout', log text)."""
-    deepspeed_bin = Path(sys.executable).parent / 'deepspeed'
-    port = str(free_port())
-    cmd = [
-        str(deepspeed_bin), f'--num_gpus={num_gpus}', f'--master_port={port}',
-        'train.py', '--deepspeed', '--config', str(config_path),
-        # train.py sets MASTER_PORT itself from its own flag (default 29500), overriding the launcher's.
-        f'--master_port={port}',
-    ]
+def launch_train(config_path, log_path, num_gpus=1, resume=False, timeout=900, extra_args=(), use_torchrun=None):
+    """Launch `train.py` from the repo root and wait. Uses plain `python` for 1 GPU (unless use_torchrun=True) and
+    `torchrun` for multi-GPU. Returns (exit code or 'timeout', log text)."""
+    if use_torchrun is None:
+        use_torchrun = num_gpus > 1
+    if use_torchrun:
+        torchrun_bin = Path(sys.executable).parent / 'torchrun'
+        port = str(free_port())
+        cmd = [
+            str(torchrun_bin), f'--nproc_per_node={num_gpus}', f'--master_port={port}',
+            'train.py', '--config', str(config_path),
+        ]
+    else:
+        cmd = [sys.executable, 'train.py', '--config', str(config_path)]
     if resume:
         cmd.append('--resume_from_checkpoint')
     cmd.extend(extra_args)
     return _run_logged(cmd, log_path, timeout)
 
 
-def run_train(config_path, log_path, num_gpus=1, resume=False, timeout=900):
+def run_train(config_path, log_path, num_gpus=1, resume=False, timeout=900, use_torchrun=None):
     """launch_train, and fail the test with the log tail unless training completes. Returns the full log text."""
-    returncode, log = launch_train(config_path, log_path, num_gpus=num_gpus, resume=resume, timeout=timeout)
+    returncode, log = launch_train(config_path, log_path, num_gpus=num_gpus, resume=resume, timeout=timeout, use_torchrun=use_torchrun)
     if returncode != 0 or 'TRAINING COMPLETE!' not in log:
         _fail('train.py', returncode, log, log_path)
     return log

@@ -89,7 +89,7 @@ activation_checkpointing = true
 # when using pipeline parallelism (pipeline_stages>1). Otherwise recommended to not use it.
 #reentrant_activation_checkpointing = true
 
-# Controls how Deepspeed decides how to divide layers across GPUs. Probably don't change this.
+# Controls how layers are divided across pipeline GPUs ('parameters', 'uniform', or 'manual'). Probably don't change this.
 partition_method = 'parameters'
 # Alternatively you can use 'manual' in combination with partition_split, which specifies the split points for dividing
 # layers between GPUs. For example, with two GPUs, partition_split=[10] puts layers 0-9 on GPU 0, and the rest on GPU 1.
@@ -119,7 +119,7 @@ caching_batch_size = 1
 # Use torch.compile on the model. Can speed up training throughput by a decent amount. Not tested on all models.
 #compile = true
 
-# How often deepspeed logs to console.
+# How often training progress is logged to console.
 steps_per_print = 1
 # By default, the loss graphs in Tensorboard / WandB have step as the x-axis. You can change it to number of examples seen instead.
 #x_axis_examples = true

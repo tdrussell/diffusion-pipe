@@ -41,7 +41,7 @@ Models supported: SDXL, Flux, HunyuanVideo (t2v), Lumina Image 2.0, Wan2.1 (t2v 
   - Support Ernie-Image.
 
 ## Windows support
-It will be difficult or impossible to make training work on native Windows. This is because Deepspeed only has [partial Windows support](https://github.com/microsoft/DeepSpeed/blob/master/blogs/windows/08-2024/README.md). Deepspeed is a hard requirement because the entire training script is built around Deepspeed pipeline parallelism. However, it will work on Windows Subsystem for Linux, specifically WSL 2. If you must use Windows I recommend trying WSL 2.
+Training is developed and tested on Linux. DeepSpeed is no longer required (single-GPU training runs with plain `python train.py`), so native Windows may work for single-GPU runs, though it is untested; WSL 2 remains the recommended path on Windows, especially for multi-GPU training.
 
 ## Installing
 Clone the repository:
@@ -72,12 +72,6 @@ Install PyTorch first. It is not listed in the requirements file, because certai
 uv pip install torch torchvision torchaudio
 ```
 To get a specific CUDA build, use the matching index, e.g. `uv pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128`. See https://pytorch.org/get-started/locally/.
-
-Install nvcc (the CUDA compiler). Deepspeed needs it to compile CUDA code. Try to match the CUDA version of PyTorch (check with `python -c "import torch; print(torch.version.cuda)"`). Any of these work:
-- Your Linux distro's CUDA toolkit package, or NVIDIA's installer: https://developer.nvidia.com/cuda-downloads
-- conda, if you already use it: https://anaconda.org/nvidia/cuda-nvcc
-
-If nvcc isn't on your `PATH`, set `CUDA_HOME` to the toolkit directory (e.g. `export CUDA_HOME=/usr/local/cuda`).
 
 Install the rest of the dependencies:
 ```
@@ -114,18 +108,22 @@ Cache the dataset first (see [Pre-caching](#pre-caching)):
 python cache_dataset.py --config examples/main_example.toml
 ```
 
-Then launch training like this:
+Then launch training. For a single GPU:
 ```
-NCCL_P2P_DISABLE="1" NCCL_IB_DISABLE="1" deepspeed --num_gpus=1 train.py --deepspeed --config examples/main_example.toml
+python train.py --config examples/main_example.toml
 ```
-RTX 4000 series needs those 2 environment variables set. Other GPUs may not need them. You can try without them, Deepspeed will complain if it's wrong.
+For multiple GPUs, launch with `torchrun`:
+```
+NCCL_P2P_DISABLE="1" NCCL_IB_DISABLE="1" torchrun --nproc_per_node=2 train.py --config examples/main_example.toml
+```
+RTX 4000 series needs those 2 NCCL environment variables set for multi-GPU runs. Other GPUs may not need them.
 
 If you enabled checkpointing, you can resume training from the latest checkpoint by simply re-running the exact same command but with the `--resume_from_checkpoint` flag. You can also specify a specific checkpoint folder name after the flag to resume from that particular checkpoint (e.g. `--resume_from_checkpoint "20250212_07-06-40"`). This option is particularly useful if you have run multiple training sessions with different datasets and want to resume from a specific training folder.
 
 Please note that resuming from checkpoint uses the **config file on the command line**, not the config file saved into the output directory. You are responsible for making sure that the config file you pass in matches what was previously used.
 
 ## Output files
-A new directory will be created in ```output_dir``` for each training run. This contains the checkpoints, saved models, and Tensorboard metrics. Saved models/LoRAs will be in directories named like epoch1, epoch2, etc. Deepspeed checkpoints are in directories named like global_step1234. These checkpoints contain all training state, including weights, optimizer, and dataloader state, but can't be used directly for inference. The saved model directory will have the safetensors weights, PEFT adapter config JSON, as well as the diffusion-pipe config file for easier tracking of training run settings.
+A new directory will be created in ```output_dir``` for each training run. This contains the checkpoints, saved models, and Tensorboard metrics. Saved models/LoRAs will be in directories named like epoch1, epoch2, etc. Training checkpoints are in directories named like global_step1234. These checkpoints contain all training state, including weights, optimizer, and dataloader state, but can't be used directly for inference. The saved model directory will have the safetensors weights, PEFT adapter config JSON, as well as the diffusion-pipe config file for easier tracking of training run settings.
 
 ## Reducing VRAM requirements
 The [wan_14b_min_vram.toml](./examples/wan_14b_min_vram.toml) example file has all of these settings enabled.
@@ -140,13 +138,13 @@ The [wan_14b_min_vram.toml](./examples/wan_14b_min_vram.toml) example file has a
   ```
 - Use block swapping if the model supports it: ```blocks_to_swap = 32```
 - Try the expandable_segments feature in the CUDA memory allocator:
-  - ```PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True NCCL_P2P_DISABLE="1" NCCL_IB_DISABLE="1" deepspeed --num_gpus=1 train.py --deepspeed --config /home/you/path/to/config.toml```
+  - ```PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python train.py --config /home/you/path/to/config.toml```
   - I've seen this help a lot when training on video with multiple aspect ratio buckets.
   - On my system, sometimes this causes random CUDA failures. If training gets through a few steps though, it will train indefinitely without failures. Very weird.
 - Use unsloth activation checkpointing: ```activation_checkpointing = 'unsloth'```
 
 ## Parallelism
-This code uses hybrid data- and pipeline-parallelism. Set the ```--num_gpus``` flag appropriately for your setup. Set ```pipeline_stages``` in the config file to control the degree of pipeline parallelism. Then the data parallelism degree will automatically be set to use all GPUs (number of GPUs must be divisible by pipeline_stages). For example, with 4 GPUs and pipeline_stages=2, you will run two instances of the model, each divided across two GPUs.
+This code uses hybrid data- and pipeline-parallelism over PyTorch distributed (`torchrun`). Set ```--nproc_per_node``` appropriately for your setup. Set ```pipeline_stages``` in the config file to control the degree of pipeline parallelism. Then the data parallelism degree will automatically be set to use all GPUs (number of GPUs must be divisible by pipeline_stages). For example, with 4 GPUs and pipeline_stages=2, you will run two instances of the model, each divided across two GPUs.
 
 ## Pre-caching
 Latents and text embeddings are cached to disk before training, with a separate command that takes the training config:

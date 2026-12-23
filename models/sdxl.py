@@ -1,3 +1,4 @@
+import logging
 import re
 from pathlib import Path
 
@@ -5,13 +6,14 @@ import diffusers
 import torch
 from torch import nn
 import torch.nn.functional as F
-from deepspeed.utils.logging import logger
 import peft
 import safetensors
 from safetensors.torch import save_file
 
 from models.base import BasePipeline, make_contiguous
 from utils.common import AUTOCAST_DTYPE, is_main_process
+
+logger = logging.getLogger(__name__)
 
 
 

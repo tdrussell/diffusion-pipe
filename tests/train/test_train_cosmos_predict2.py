@@ -1,8 +1,8 @@
 """End to end: train.py trains tiny random Cosmos-Predict2 / Anima models, evaluates, saves, and resumes.
 
-Each test launches `deepspeed train.py` twice: a fresh run to step 3, then --resume_from_checkpoint to step 5.
-Nothing here checks numerical correctness; it checks that the whole training flow runs and that its outputs
-(TensorBoard scalars, saved models, checkpoints, resume position) are what the config asks for.
+Each test launches `train.py` (plain python for 1 GPU, torchrun for multi-GPU) twice: a fresh run to step 3, then
+--resume_from_checkpoint to step 5. Nothing here checks numerical correctness; it checks that the whole training flow
+runs and that its outputs (TensorBoard scalars, saved models, checkpoints, resume position) are what the config asks for.
 
 The dataset has 4 training images in 2 aspect-ratio buckets of 2, and a global batch of 2, so an epoch is 2 steps:
 run 1 crosses an epoch boundary and stops mid-epoch, and run 2 resumes mid-epoch and crosses another. The dataset is
@@ -157,6 +157,26 @@ def test_caching_flags_point_to_cache_dataset(tmp_path):
     returncode, log = launch_train(config_path, tmp_path / 'train.log', extra_args=['--regenerate_cache'])
     assert returncode != 0, 'train.py accepted --regenerate_cache'
     assert '--regenerate_cache: train.py no longer caches the dataset' in log and 'cache_dataset.py --config' in log, log[-3000:]
+
+
+def test_removed_gradient_release_errors(tmp_path):
+    config = make_config(tmp_path, 'anima', 'lora')
+    config['optimizer']['gradient_release'] = True
+    config_path = write_toml(tmp_path / 'config.toml', config)
+    returncode, log = launch_train(config_path, tmp_path / 'train.log')
+    assert returncode != 0, 'train.py accepted removed gradient_release option'
+    assert 'gradient_release has been removed' in log, log[-3000:]
+
+
+def test_single_gpu_torchrun(tmp_path):
+    # Verify torchrun --nproc_per_node=1 works in addition to plain python train.py.
+    config = make_config(tmp_path, 'anima', 'lora')
+    config['max_steps'] = 2
+    config_path = write_toml(tmp_path / 'config.toml', config)
+    run_cache(config_path, tmp_path / 'cache.log', num_gpus=1)
+    run_train(config_path, tmp_path / 'train.log', num_gpus=1, use_torchrun=True)
+    run_dir = only_run_dir(config['output_dir'])
+    check_finite_series(read_scalars(run_dir), 'train/loss', [1, 2])
 
 
 two_gpus = pytest.mark.skipif(torch.cuda.device_count() < 2, reason='needs 2 GPUs')

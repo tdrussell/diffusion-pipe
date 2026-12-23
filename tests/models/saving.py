@@ -13,10 +13,11 @@ import safetensors.torch
 import torch
 from torch import nn
 
+from utils.distributed import ProcessGrid
 from utils.saver import Saver
 
 # Data-parallel rank 0, pipeline stage 0: the rank that writes the files.
-_ENGINE = SimpleNamespace(grid=SimpleNamespace(get_data_parallel_rank=lambda: 0, get_pipe_parallel_rank=lambda: 0))
+_ENGINE = SimpleNamespace(grid=ProcessGrid(num_stages=1, world_size=1, rank=0))
 
 
 def _layer_modules(model):
@@ -29,7 +30,7 @@ def _save(model, tmp_path, is_adapter, save_dtype):
     config_path.write_text('# training config\n')
     pipeline_model = _layer_modules(model)
     saver = Saver(SimpleNamespace(config=str(config_path)), {'save_dtype': save_dtype}, is_adapter, tmp_path / 'saved',
-                  model, train_dataloader=None, model_engine=_ENGINE, pipeline_model=pipeline_model)
+                  model, train_dataloader=None, engine=_ENGINE, stage_module=pipeline_model)
     saver.save_model('test')
     save_dir = tmp_path / 'saved' / 'test'
     assert not (save_dir / 'tmp').exists()
