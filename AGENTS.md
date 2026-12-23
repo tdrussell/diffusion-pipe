@@ -69,7 +69,7 @@ Notes for AI agents working in diffusion-pipe: a DeepSpeed pipeline-parallel tra
 - **ComfyUI submodule bumps frequently break models** (see the many "fix X for newest ComfyUI" commits). After bumping, review the models that reach into `comfy.*` internals, and run `tests/models/`.
 - **Cache-affecting changes**: if you change what a model caches (latent scaling, text embedding format, preprocessing), bump the model's `cache_version`: it is part of the cache fingerprints, so `cache_dataset.py` recomputes what changed and `train.py` refuses the stale cache until then. `dataset_v2`'s own media preprocessing (`dataset_v2/media.py`: decoding, resizing, cropping) has no version in the cache keys (`plan.latent_key`), so a change there that alters pixels invalidates nothing by itself: bump every model's `cache_version`, or add a version to the latent key. Users have to re-cache, so tell the user it needs a README "Recent changes" entry (see below).
 - **Config conventions**: `alpha` in the adapter config is rejected on purpose (alpha is forced to equal rank). One of `save_every_n_epochs`/`save_every_n_steps`/`save_every_n_examples` is required. The commented example files are the config documentation; new options should be documented in `examples/main_example.toml` or `examples/dataset.toml`.
-- **The user writes the README "Recent changes" section.** Don't add entries yourself; say in your summary when a change needs one.
+- **The user writes the README "Recent changes" section.** Don't add entries yourself.
 
 ## Adding a new model
 
