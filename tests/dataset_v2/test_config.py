@@ -168,6 +168,13 @@ def test_group_batch_sizes(dirs):
     assert (bc.micro_bs(500, 1, 'r3'), bc.micro_bs(1000, 1, 'r3')) == (2, 1)
     assert (bc.per_rank(512, 1, 'r1'), bc.gbs(512, 1, 'r1')) == (8, 24)
 
+    # Gradient scale: relative to the default group at the same resolution and frame count, so 1 without a group size.
+    assert bc.grad_scale(512, 33, None) == bc.grad_scale(512, 33, 'other') == 1
+    assert (bc.grad_scale(512, 33, 'r1'), bc.grad_scale(512, 1, 'r1')) == (4 / 8, 4 / 6)
+    by_res = BatchConfig([[512, 8], [1024, 4]], group_micro_batch_size_per_gpu={'r3': [[512, 2], [1024, 1]]})
+    assert by_res.grad_scale(512, 1, 'r3') == by_res.grad_scale(1024, 1, 'r3') == 0.25
+    assert by_res.grad_scale(1024, 1, None) == 1
+
     def eval_sizes(**kw):
         ev = BatchConfig.for_eval(parse_training_config({**base, **kw}), dp_world=1)
         return ev.micro_bs(512, 1), ev.micro_bs(512, 1, 'r1')

@@ -14,7 +14,7 @@ import torch
 MAGIC = b'DPR1'
 ALIGN = 64
 
-RESERVED_KEYS = frozenset({'mask', 'pixels', 'caption', 'is_video', 'extra', 'bucket', 'audio_pixels', 'ref_pixels'})
+RESERVED_KEYS = frozenset({'mask', 'pixels', 'caption', 'is_video', 'extra', 'bucket', 'grad_scale', 'audio_pixels', 'ref_pixels'})
 
 _DTYPES = {
     'float32': torch.float32, 'float16': torch.float16, 'bfloat16': torch.bfloat16, 'float64': torch.float64,

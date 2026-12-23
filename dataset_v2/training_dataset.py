@@ -196,7 +196,9 @@ class TrainingDataset(torch.utils.data.Dataset):
         self.media_bucket = np.concatenate([np.zeros(0, np.int32)] + [
             np.array([bucket_ids[sfx, int(c)] for c in codes], np.int32)[inverse]
             for sfx, (codes, inverse) in zip(suffixes, shapes)])
-        self.bucket_per_rank = np.array([batch_cfg.per_rank(bucket_side(k), k[2], bucket_group(k)) for k in self.bucket_keys], np.int64)
+        shapes_and_groups = [(bucket_side(k), k[2], bucket_group(k)) for k in self.bucket_keys]
+        self.bucket_per_rank = np.array([batch_cfg.per_rank(*b) for b in shapes_and_groups], np.int64)
+        self.bucket_grad_scale = [batch_cfg.grad_scale(*b) for b in shapes_and_groups]
         self.bucket_gbs = self.bucket_per_rank * dp_world
 
         views = [DirView(x.d.d_hash(), x.plan.plan_fp,
@@ -266,18 +268,22 @@ class TrainingDataset(torch.utils.data.Dataset):
         k = int(np.searchsorted(self.ex_off, g, 'right') - 1)
         return self.dirs[k], int(g - self.ex_off[k])
 
-    def bucket_of_example(self, g: int):
+    def bucket_id_of_example(self, g: int) -> int:
         x, e = self.locate(g)
-        return self.bucket_keys[self.media_bucket[self.media_off[x.k] + int(x.e_media[e])]]
+        return int(self.media_bucket[self.media_off[x.k] + int(x.e_media[e])])
+
+    def bucket_of_example(self, g: int):
+        return self.bucket_keys[self.bucket_id_of_example(g)]
 
     def __getitem__(self, s: int) -> list:
         ids, slot0 = self.rank_slice(s)
         exs = [self.load_example(int(g), s, slot0 + j) for j, g in enumerate(ids)]
-        bucket = self.bucket_of_example(int(ids[0]))
+        b = self.bucket_id_of_example(int(ids[0]))
+        batch_info = {'bucket': self.bucket_keys[b], 'grad_scale': self.bucket_grad_scale[b]}
         # Each micro-batch is collated from its own examples, so its tensors stack when its items share a shape, even
         # if the step as a whole mixes shapes (free-AR mode; with micro-batch size 1, always).
         m = len(exs) // self.grad_accum
-        return [{**collate(exs[i:i + m]), 'bucket': bucket} for i in range(0, len(exs), m)]
+        return [{**collate(exs[i:i + m]), **batch_info} for i in range(0, len(exs), m)]
 
     # -------------------------------------------------- loading
     def _read(self, path, offset, length) -> dict:

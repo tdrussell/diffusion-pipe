@@ -302,7 +302,7 @@ class ImageModelTests:
         masked = []
         for _ in range(2):
             micro_batch = next(loader)
-            (latents, *_), (*_, mask) = micro_batch   # the mask is the label's last element
+            (latents, *_), (*_, mask, _) = micro_batch   # the label ends with the mask and the gradient scale
             # The first model input; some models pack latents into patches, so only the batch size is known.
             assert latents.shape[0] == 1 and torch.isfinite(latents).all()
             # The step is collated before it is split into micro-batches, so the image without a mask gets all ones.

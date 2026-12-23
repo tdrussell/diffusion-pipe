@@ -3,6 +3,8 @@
 dataset_v2 stays model- and DeepSpeed-agnostic; this module connects its `DataLoaderWrapper` to the model's
 `prepare_inputs` and to the pipeline engine.
 """
+import torch
+
 from dataset_v2.training_dataset import DataLoaderWrapper
 from utils.pipeline import broadcast_target, split_pipeline_batch
 
@@ -17,7 +19,8 @@ class TrainerDataLoader(DataLoaderWrapper):
     Each item the wrapper loads is a whole step for this data-parallel rank, already collated per micro-batch by the
     dataset (gradient accumulation steps come from its `BatchConfig`). Each micro-batch is batched on its own, which
     free-AR mode needs: one step mixes shapes even when the micro-batch size is 1. Then, per micro-batch:
-    `prepare_inputs`, the pipeline-parallel target broadcast, and the conversion to tuples of tensors.
+    `prepare_inputs`, the pipeline-parallel target broadcast, and the conversion to tuples of tensors. The label tuple is
+    what `prepare_inputs` returned plus the batch's gradient scale, which `utils.pipeline.scale_gradient` takes off again.
     """
 
     def __init__(self, dataset, model, model_engine, num_workers=0):
@@ -47,7 +50,8 @@ class TrainerDataLoader(DataLoaderWrapper):
         features, label = self.model.prepare_inputs(micro_batch, timestep_quantile=self.eval_quantile)
         *targets, mask = label
         label = (*(broadcast_target(self.model_engine, t) for t in targets), mask)
-        return split_pipeline_batch((features, label), 1)[0]
+        features, label = split_pipeline_batch((features, label), 1)[0]
+        return features, (*label, torch.tensor([micro_batch['grad_scale']]))   # see utils.pipeline.scale_gradient
 
     def load_checkpoint_state(self, state: dict, reset_dataloader: bool = False):
         """Restore the position saved in a checkpoint's `custom_loader` client state.

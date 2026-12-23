@@ -235,7 +235,7 @@ def test_dataset_path(tmp_path, variant, cache_text_embeddings):
     masked = []
     for _ in range(2):
         micro_batch = next(loader)
-        (latents, *_), (_, mask) = micro_batch
+        (latents, *_), (_, mask, _) = micro_batch
         assert latents.shape[:3] == (1, LATENT_CHANNELS, 1) and torch.isfinite(latents).all()
         # The step is collated before it is split into micro-batches, so the image without a mask gets all ones.
         masked.append(bool((mask < 1).any()))

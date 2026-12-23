@@ -191,7 +191,7 @@ class TestFlux(ImageModelTests):
 
         loader = cache_and_load(model, tmp_path, top, directory, micro_batch_size=2, gradient_accumulation_steps=1)
         micro_batch = next(loader)
-        (x, *_, img_seq_len, _), (target, _) = micro_batch
+        (x, *_, img_seq_len, _), (target, *_) = micro_batch
         assert x.shape[1] == 2 * img_seq_len[0] == 2 * target.shape[1]   # the target's tokens, then the reference's
         loss = run_micro_batch(model, micro_batch)
         assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'

@@ -638,3 +638,10 @@ class BatchConfig:
 
     def gbs(self, side: float, frames: int, group: str | None = None) -> int:
         return self.per_rank(side, frames, group) * self.dp_world
+
+    def grad_scale(self, side: float, frames: int, group: str | None) -> float:
+        """Gradient scale for a batch of this group. The loss is a mean over the batch, so an example's effect on the
+        weights is proportional to 1 / batch size. A group's own batch size is there to fit memory (e.g. reference images
+        make sequences longer), not to give its examples more or less weight. So this gives them the weight they'd have
+        with the batch size of the default group at the same resolution. Differences between resolutions stay."""
+        return self.micro_bs(side, frames, group) / self.micro_bs(side, frames)

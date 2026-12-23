@@ -32,7 +32,7 @@ from models.registry import get_model_class
 import utils.saver
 from utils.isolate_rng import isolate_rng
 from utils.patches import apply_patches
-from utils.pipeline import ManualPipelineModule, get_activation_checkpoint_func
+from utils.pipeline import ManualPipelineModule, get_activation_checkpoint_func, scale_gradient
 
 wandb_enable = False
 
@@ -414,7 +414,7 @@ if __name__ == '__main__':
         num_stages=num_stages,
         partition_method=partition_method,
         manual_partition_split=partition_split,
-        loss_fn=model.get_loss_fn(),
+        loss_fn=scale_gradient(model.get_loss_fn()),
         dynamic_shape=True,
         **additional_pipeline_module_kwargs
     )

@@ -407,7 +407,7 @@ Round-trip tests must cover bf16/fp16/fp32/int64/bool, 0-dim tensors, empty tens
 
 Unbatching model outputs: tensor values are split on dim 0; list values are indexed. Values that aren't length B are an error naming the key.
 
-Reserved keys that model outputs must not use: `mask`, `pixels`, `caption`, `is_video`, `extra`, `bucket`, `audio_pixels`, `ref_pixels`. Tuples in model outputs are stored as pickled leaves. Latent and TE output keys must not collide with each other either. Both are checked on the first batch of each pass, with an error naming the colliding key.
+Reserved keys that model outputs must not use: `mask`, `pixels`, `caption`, `is_video`, `extra`, `bucket`, `grad_scale`, `audio_pixels`, `ref_pixels`. Tuples in model outputs are stored as pickled leaves. Latent and TE output keys must not collide with each other either. Both are checked on the first batch of each pass, with an error naming the colliding key.
 
 ### 7.4 Packs, index segments, commits (`store.py`)
 - Each writer (one per rank per run) has `writer_id = <uuid4 hex[:12]>`. It appends records to `packs/<writer_id>-<seq>.pack` and rolls over to a new pack at `pack_size_bytes` (default 2 GiB).
@@ -646,6 +646,7 @@ No hashing happens at training startup.
 - When `dataset_cfg` defines inline eval splits (§12.8), `split` is `'train'` (default when `is_eval=False`), `'eval'`, or `'eval_train'`. Splitting filters only the sampler's active items/examples — the underlying plan tables and global offsets are unchanged.
 - Builds the **global bucket table**: unique `(kind, w, h, frames)` for exact buckets and `(kind, area, frames)` for free ones, gathered across all directories. The group of a directory, if it has one, is part of the bucket: its name is appended to the key, and keys of the default group are plain shapes. So everything below treats groups as separate buckets, and configs without groups get the same batches as before groups existed. Each media row gets a global bucket id (an in-memory int32 array of length = total media rows; at most 40M × 4 B = 160 MB).
 - `batch_cfg`: `micro_bs(bucket) -> int` (nearest-resolution lookup, with the group's own sizes if set, else the image override when frames == 1), `grad_accum`, `dp_world`. `GBS(b) = micro_bs(b) * grad_accum * dp_world`.
+- `grad_scale(b) = micro_bs(b) / micro_bs(same shape, default group)`: undoes the effect of a group's own batch size on the weight of its examples, since the loss is a mean over the batch. Differences between resolutions are left alone on purpose: a high-resolution example has more pixels to learn from. A step has one bucket, so one scale; it travels in the micro-batch (`grad_scale`), then at the end of the label tuple, and `utils.pipeline.scale_gradient` applies it to the gradient but not to the loss value.
 
 ### 12.2 Fixed iteration order (default)
 **Composition** is computed once and cached:

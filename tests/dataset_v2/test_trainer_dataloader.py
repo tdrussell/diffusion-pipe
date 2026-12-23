@@ -10,6 +10,7 @@ from dataset_v2.training_dataset import TrainingDataset
 from fake_specs import make_spec
 from helpers import cache, ds_config, make_synthetic
 from utils.dataloader import LegacyLoaderStateError, TrainerDataLoader
+from utils.pipeline import scale_gradient
 
 AR_TOP = {'resolutions': [32], 'min_ar': 0.5, 'max_ar': 2.0, 'num_ar_buckets': 3}
 FREE_TOP = {'resolutions': [64]}   # no AR keys: free-AR mode, one bucket mixes aspect ratios
@@ -51,10 +52,11 @@ def make_loader(data, tmp_path, mode='ar', bs=2, ga=2):
 def test_micro_batches_are_tuples_of_tensors(data, tmp_path):
     loader, model = make_loader(data, tmp_path)
     loader.set_eval_quantile(0.3)
-    (latents, t), (target, mask) = next(loader)
+    (latents, t), (target, mask, grad_scale) = next(loader)
     assert latents.shape[0] == 2 and torch.equal(target, latents * 2)
     assert torch.all(t == 0.3)
     assert mask.numel() == 0   # no mask: None becomes an empty tensor
+    assert grad_scale.tolist() == [1]
     assert model.quantiles == [0.3, 0.3]   # one prepare_inputs call per micro-batch
 
 
@@ -67,6 +69,36 @@ def test_free_ar_steps_are_collated_per_micro_batch(data, tmp_path):
     for _ in range(len(loader)):
         (latents, _), _ = next(loader)
         assert latents.shape[0] == 1
+
+
+def test_group_grad_scale(data, tmp_path):
+    # Groups with their own batch size get gradients scaled to the batch size of the default group.
+    spec, cfgs = data
+    root = cfgs['ar'].directories[0].path
+    for group, scale in ((None, 1), ('other', 1), ('refs', 0.25)):
+        directory = {'path': root, **({'group': group} if group else {})}
+        cfg = ds_config(root, AR_TOP, [directory])
+        ds = TrainingDataset(cfg, spec, BatchConfig(4, None, 1, 1, {'refs': 1}), iteration_order_dir=str(tmp_path / 'orders'))
+        _, label = next(TrainerDataLoader(ds, FakeModel(), ENGINE))
+        assert label[-1].tolist() == [scale]
+
+
+def test_scale_gradient():
+    def loss_fn(output, label):
+        target, mask = label
+        return ((output - target) ** 2).mean()
+
+    def run(fn, *extra):
+        x = torch.arange(5.0, requires_grad=True)
+        loss = fn(x * 0.3, (torch.ones(5), torch.tensor([]), *extra))
+        loss.backward()
+        return loss.detach(), x.grad
+    loss, grad = run(loss_fn)
+    for scale in (1.0, 0.25, 3.0):
+        scaled_loss, scaled_grad = run(scale_gradient(loss_fn), torch.tensor([scale]))
+        torch.testing.assert_close(scaled_loss, loss)    # logged losses are not scaled
+        torch.testing.assert_close(scaled_grad, grad * scale)
+    assert torch.equal(run(scale_gradient(loss_fn), torch.tensor([1.0]))[1], grad)
 
 
 @pytest.mark.parametrize('reset_dataloader', [False, True])

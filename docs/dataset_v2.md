@@ -125,10 +125,21 @@ micro_batch_size_per_gpu = 8
 group_micro_batch_size_per_gpu = {refs1 = 4, refs3 = [[512, 2], [1024, 1]]}
 ```
 
-They replace `micro_batch_size_per_gpu` and `image_micro_batch_size_per_gpu` for those groups. How often each example
-is used stays the same, so a group with smaller batches gets more steps. As the loss is averaged over each batch, an
-example in a batch of 1 has 8 times the weight in its step of one in a batch of 8. Per-resolution batch sizes have the
-same effect. Keep the sizes as close as memory allows.
+They replace `micro_batch_size_per_gpu` and `image_micro_batch_size_per_gpu` for those groups. They are meant for fitting
+memory, and don't change how much the examples of a group count:
+
+- How often each example is used stays the same, so a group with smaller batches gets more steps.
+- The loss is averaged over each batch, so an example in a smaller batch would have a larger effect on the weights. To
+  undo that, the gradients of a group's batches are scaled by its batch size / the default group's at the same
+  resolution, here 4 / 8 for `refs1`. Logged losses are not scaled.
+
+So set `micro_batch_size_per_gpu` to what fits without a group, even if every directory has one: it is the reference for
+the scale. To give a group more or less weight, use `sampling_weight` or `num_repeats`.
+
+Between resolutions there is no such scaling: with smaller batches for a higher resolution, its examples count for more.
+
+A group with small batches takes many steps for its share of the training, so keep the sizes as close as memory allows.
+Eval losses are averages over batches: use one eval batch size for all groups, or give each group its own `eval_name`.
 
 ## Inline eval splits
 

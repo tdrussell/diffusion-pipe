@@ -225,7 +225,7 @@ def test_dataset_path(tmp_path):
     top = {'resolutions': [64], 'min_ar': 0.5, 'max_ar': 2.0, 'num_ar_buckets': 3}
     loader = cache_and_load(model, tmp_path, top, directory, micro_batch_size=2, gradient_accumulation_steps=1)
     micro_batch = next(loader)
-    (latents, _, ids_l, ids_g, _, _), (_, mask) = micro_batch
+    (latents, _, ids_l, ids_g, _, _), (_, mask, _) = micro_batch
     assert latents.shape[0] == 2 and ids_l.shape == ids_g.shape and ids_l.shape[1] == 77
     loss = run_micro_batch(model, micro_batch)
     assert torch.isfinite(loss)

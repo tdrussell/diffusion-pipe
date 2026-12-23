@@ -229,7 +229,7 @@ class TestMinimaxH3(MinimaxTests):
         loader = cache_and_load(model, tmp_path, top, {'path': str(videos)}, micro_batch_size=2,
                                 gradient_accumulation_steps=1)
         micro_batch = next(loader)
-        (video, audio, audio_valid, *_), (_, audio_target, audio_weight, _) = micro_batch
+        (video, audio, audio_valid, *_), (_, audio_target, audio_weight, *_) = micro_batch
         assert video.shape[:3] == (2, 24, 7), video.shape   # 22 frames: 7 latent frames
         assert sorted(audio_valid.tolist()) == [False, True] and audio_weight.sum() == 1
         assert audio.shape == (2, 32, 2, AUDIO_T), audio.shape   # as many audio latent frames as ComfyUI generates

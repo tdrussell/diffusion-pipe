@@ -21,8 +21,9 @@ micro_batch_size_per_gpu = 1
 #image_micro_batch_size_per_gpu = 4
 # Batch sizes for directories with a group (see group in the dataset config), instead of the two settings above. Each is
 # a number or per-resolution list. For example, edit model examples with more reference images need more memory.
-# Batch sizes don't change how often an example is used. But the loss is averaged over each batch, so an example in a
-# smaller batch has a larger effect on the weights; this is also true of per-resolution batch sizes.
+# This doesn't change how much a group's examples count: how often they are used stays the same, and gradients are scaled
+# by the group's batch size / the batch size the two settings above give for that resolution. So set those to what fits
+# without a group, even if all directories have one.
 #group_micro_batch_size_per_gpu = {refs1 = 4, refs3 = [[512, 2], [1024, 1]]}
 # Pipeline parallelism degree. A single instance of the model is divided across this many GPUs.
 pipeline_stages = 1

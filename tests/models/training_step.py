@@ -2,7 +2,7 @@
 
 import torch
 
-from utils.pipeline import split_pipeline_batch
+from utils.pipeline import scale_gradient, split_pipeline_batch
 
 # The activation checkpointing modes train.py offers: activation_checkpointing = true (optionally with
 # reentrant_activation_checkpointing = true) and 'unsloth'. For utils.pipeline.get_activation_checkpoint_func.
@@ -23,9 +23,10 @@ def _check_layer_output(i, layer, output):
 
 
 def _prepare_micro_batch(model, batch):
-    # model.prepare_inputs(), then utils.pipeline.split_pipeline_batch() (which turns None into empty tensors), as
-    # utils.dataloader.TrainerDataLoader does.
-    return split_pipeline_batch(model.prepare_inputs(batch), 1)[0]
+    # model.prepare_inputs(), then utils.pipeline.split_pipeline_batch() (which turns None into empty tensors), and
+    # a gradient scale at the end of the label, as utils.dataloader.TrainerDataLoader does.
+    features, label = split_pipeline_batch(model.prepare_inputs(batch), 1)[0]
+    return features, (*label, torch.ones(1))
 
 
 def _load_micro_batch(micro_batch, device, checkpointing=False):
@@ -108,7 +109,7 @@ def run_micro_batch(model, micro_batch, device='cuda', checkpoint_func=None):
     assert torch.is_tensor(prediction), f'final layer returned {type(prediction).__name__}, expected a tensor'
     assert prediction.shape == target.shape, f'model output shape {tuple(prediction.shape)} != target shape {tuple(target.shape)}'
 
-    loss = model.get_loss_fn()(output, label)
+    loss = scale_gradient(model.get_loss_fn())(output, label)
     loss.backward()
     return loss
 
@@ -127,7 +128,7 @@ def check_pipeline_stage_boundaries(model, batch, device='cuda'):
     """
     x, label = _load_micro_batch(_prepare_micro_batch(model, batch), device)
     layers = model.to_layers()
-    loss_fn = model.get_loss_fn()
+    loss_fn = scale_gradient(model.get_loss_fn())
     problems = []
     for k in range(1, len(layers)):
         sent = x

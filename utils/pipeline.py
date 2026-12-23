@@ -1,4 +1,4 @@
-from functools import partial
+from functools import partial, wraps
 
 import torch
 from torch import nn
@@ -34,6 +34,19 @@ def split_pipeline_batch(batch, pieces):
     split_features = zip(*(torch.split(tensor, split_size) if tensor is not None else [torch.tensor([])]*pieces for tensor in features))
     split_label = zip(*(torch.split(tensor, split_size) if tensor is not None else [torch.tensor([])]*pieces for tensor in label))
     return list(zip(split_features, split_label))
+
+
+def scale_gradient(loss_fn):
+    """Wrap a model's loss function for the labels of utils.dataloader.TrainerDataLoader, which end with the gradient
+    scale of the batch (dataset_v2.config.BatchConfig.grad_scale). Scales only the gradient, not the loss value, so
+    logged losses stay comparable."""
+    @wraps(loss_fn)
+    def scaled_loss_fn(output, label):
+        *label, scale = label
+        loss = loss_fn(output, tuple(label))
+        scale = scale.to(loss.device, loss.dtype).squeeze()
+        return loss * scale + (loss * (1 - scale)).detach()
+    return scaled_loss_fn
 
 
 def broadcast_target(model_engine, target):
