@@ -10,6 +10,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import json
 import math
 import os.path
@@ -231,14 +232,28 @@ def _param_dtype(name, p, dtype, transformer_dtype):
     return transformer_dtype
 
 
+TEXT_SEQ_LEN = 512
+
+
 def _tokenize(tokenizer, prompts):
     return tokenizer(
         prompts,
         return_tensors="pt",
         truncation=True,
         padding="max_length",
-        max_length=512,
+        max_length=TEXT_SEQ_LEN,
     )
+
+
+def _trimmed_seq_len(mask: torch.Tensor, align: int = 16) -> int:
+    """Shortest multiple of `align` covering all non-zero positions in `mask` (shape [B, L])."""
+    full_len = mask.shape[1]
+    active = mask.any(dim=0).nonzero()
+    if active.numel() == 0:
+        return min(align, full_len)
+    needed = int(active[-1].item()) + 1
+    return min(full_len, ((needed + align - 1) // align) * align)
+
 
 def _compute_text_embeddings(text_encoder, input_ids, attn_mask, is_generic_llm=False):
     input_ids = input_ids.to(text_encoder.device)
@@ -246,9 +261,7 @@ def _compute_text_embeddings(text_encoder, input_ids, attn_mask, is_generic_llm=
 
     outputs = text_encoder(input_ids=input_ids, attention_mask=attn_mask)
     encoded_text = outputs.last_hidden_state
-    encoded_text[~attn_mask.bool()] = 0
-
-    return encoded_text
+    return torch.where(attn_mask.bool().unsqueeze(-1), encoded_text, 0)
 
 
 class CosmosPredict2Pipeline(BasePipeline):
@@ -626,12 +639,31 @@ class CosmosPredict2Pipeline(BasePipeline):
         mask = inputs['mask']
 
         if self.cache_text_embeddings:
-            prompt_embeds_or_batch_encoding = (inputs['prompt_embeds'], inputs['attn_mask'], inputs['t5_input_ids'], inputs['t5_attn_mask'])
+            src_tokens, attn_mask, t5_input_ids, t5_attn_mask = (
+                inputs['prompt_embeds'], inputs['attn_mask'], inputs['t5_input_ids'], inputs['t5_attn_mask'],
+            )
         else:
             captions = inputs['caption']
             batch_encoding = _tokenize(self.tokenizer, captions)
             t5_batch_encoding = _tokenize(self.t5_tokenizer, captions)
-            prompt_embeds_or_batch_encoding = (batch_encoding.input_ids, batch_encoding.attention_mask, t5_batch_encoding.input_ids, t5_batch_encoding.attention_mask)
+            src_tokens, attn_mask, t5_input_ids, t5_attn_mask = (
+                batch_encoding.input_ids, batch_encoding.attention_mask,
+                t5_batch_encoding.input_ids, t5_batch_encoding.attention_mask,
+            )
+
+        # Trim trailing padding on CPU so the text encoder, LLM adapter, and cross-attention K/V projections
+        # skip all-pad positions. TransformerLayer accounts for the omitted zero tokens in cross-attention.
+        if attn_mask.shape[1] == TEXT_SEQ_LEN:
+            src_len = _trimmed_seq_len(attn_mask)
+            if src_len < TEXT_SEQ_LEN:
+                src_tokens = src_tokens[:, :src_len]
+                attn_mask = attn_mask[:, :src_len]
+        if t5_attn_mask.shape[1] == TEXT_SEQ_LEN:
+            tgt_len = _trimmed_seq_len(t5_attn_mask)
+            if tgt_len < TEXT_SEQ_LEN:
+                t5_input_ids = t5_input_ids[:, :tgt_len]
+                t5_attn_mask = t5_attn_mask[:, :tgt_len]
+        prompt_embeds_or_batch_encoding = (src_tokens, attn_mask, t5_input_ids, t5_attn_mask)
 
         bs, channels, num_frames, h, w = latents.shape
 
@@ -682,7 +714,15 @@ class CosmosPredict2Pipeline(BasePipeline):
         ]
         num_blocks = len(transformer.blocks)
         for i, block in enumerate(transformer.blocks):
-            layers.append(TransformerLayer(block, i, self.offloader, is_last=(i == num_blocks - 1)))
+            layers.append(
+                TransformerLayer(
+                    block,
+                    i,
+                    self.offloader,
+                    transformer.pos_embedder,
+                    is_last=(i == num_blocks - 1),
+                )
+            )
         layers.append(FinalLayer(transformer))
         return layers
 
@@ -797,17 +837,26 @@ class CosmosPredict2Pipeline(BasePipeline):
         return loss_fn
 
 
+@torch.compiler.disable
+def _enable_float_grads(tensors):
+    # Setting requires_grad_() on returned tensors inside a compiled frame causes a graph break that skips
+    # compiling the whole InitialLayer (including the text encoder when cache_text_embeddings=false).
+    for tensor in tensors:
+        if torch.is_floating_point(tensor):
+            tensor.requires_grad_(True)
+    return tensors
+
+
 class InitialLayer(nn.Module):
     def __init__(self, model, text_encoder, is_generic_llm):
         super().__init__()
         self.x_embedder = model.x_embedder
-        self.pos_embedder = model.pos_embedder
         if model.extra_per_block_abs_pos_emb:
             self.extra_pos_embedder = model.extra_pos_embedder
         self.t_embedder = model.t_embedder
         self.t_embedding_norm = model.t_embedding_norm
         self.text_encoder = text_encoder
-        self.model = [model]
+        self.concat_padding_mask = model.concat_padding_mask
         self.is_generic_llm = is_generic_llm
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
@@ -821,14 +870,13 @@ class InitialLayer(nn.Module):
                 input_ids, attn_mask, t5_input_ids, t5_attn_mask = prompt_embeds_or_batch_encoding
                 crossattn_emb = _compute_text_embeddings(self.text_encoder, input_ids, attn_mask, is_generic_llm=self.is_generic_llm)
 
-        padding_mask = torch.zeros(x_B_C_T_H_W.shape[0], 1, x_B_C_T_H_W.shape[3], x_B_C_T_H_W.shape[4], dtype=x_B_C_T_H_W.dtype, device=x_B_C_T_H_W.device)
-        x_B_T_H_W_D, rope_emb_L_1_1_D, extra_pos_emb_B_T_H_W_D_or_T_H_W_B_D = self.model[0].prepare_embedded_sequence(
-            x_B_C_T_H_W,
-            fps=None,
-            padding_mask=padding_mask,
-        )
-        assert extra_pos_emb_B_T_H_W_D_or_T_H_W_B_D is None
-        assert rope_emb_L_1_1_D is not None
+        if self.concat_padding_mask:
+            padding_mask = torch.zeros(
+                x_B_C_T_H_W.shape[0], 1, x_B_C_T_H_W.shape[2], x_B_C_T_H_W.shape[3], x_B_C_T_H_W.shape[4],
+                dtype=x_B_C_T_H_W.dtype, device=x_B_C_T_H_W.device,
+            )
+            x_B_C_T_H_W = torch.cat([x_B_C_T_H_W, padding_mask], dim=1)
+        x_B_T_H_W_D = self.x_embedder(x_B_C_T_H_W)
 
         if timesteps_B_T.ndim == 1:
             timesteps_B_T = timesteps_B_T.unsqueeze(1)
@@ -837,11 +885,8 @@ class InitialLayer(nn.Module):
 
         # Only pass what later layers use: with pipeline parallelism, every floating-point tensor sent to the next
         # stage must receive a gradient there, or DeepSpeed fails in _exec_send_grads.
-        outputs = make_contiguous(x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, t5_input_ids, attn_mask, t5_attn_mask, rope_emb_L_1_1_D, adaln_lora_B_T_3D)
-        for tensor in outputs:
-            if torch.is_floating_point(tensor):
-                tensor.requires_grad_(True)
-        return outputs
+        outputs = make_contiguous(x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, t5_input_ids, attn_mask, t5_attn_mask, adaln_lora_B_T_3D)
+        return _enable_float_grads(outputs)
 
 
 class LLMAdapterLayer(nn.Module):
@@ -851,7 +896,7 @@ class LLMAdapterLayer(nn.Module):
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, t5_input_ids, attn_mask, t5_attn_mask, rope_emb_L_1_1_D, adaln_lora_B_T_3D = inputs
+        x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, t5_input_ids, attn_mask, t5_attn_mask, adaln_lora_B_T_3D = inputs
 
         if self.llm_adapter is not None:
             crossattn_emb = self.llm_adapter(
@@ -860,32 +905,44 @@ class LLMAdapterLayer(nn.Module):
                 target_attention_mask=t5_attn_mask,
                 source_attention_mask=attn_mask,
             )
-            crossattn_emb[~t5_attn_mask.bool()] = 0
+            crossattn_emb = torch.where(t5_attn_mask.bool().unsqueeze(-1), crossattn_emb, 0)
 
-        return make_contiguous(x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, rope_emb_L_1_1_D, adaln_lora_B_T_3D)
+        return make_contiguous(x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, adaln_lora_B_T_3D)
 
 
 class TransformerLayer(nn.Module):
-    def __init__(self, block, block_idx, offloader, is_last=False):
+    def __init__(self, block, block_idx, offloader, pos_embedder, is_last=False):
         super().__init__()
         self.block = block
         self.block_idx = block_idx
         self.offloader = offloader
+        # Deepcopy non-persistent RoPE buffers (0 params, ~90 KB) so each pipeline stage gets them on its own GPU
+        # without sending RoPE tensors between stages or backpropagating into them.
+        self.pos_embedder = copy.deepcopy(pos_embedder)
         self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, rope_emb_L_1_1_D, adaln_lora_B_T_3D = inputs
+        x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, adaln_lora_B_T_3D = inputs
 
         self.offloader.wait_for_block(self.block_idx)
-        x_B_T_H_W_D = self.block(x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, rope_emb_L_1_1_D=rope_emb_L_1_1_D, adaln_lora_B_T_3D=adaln_lora_B_T_3D)
+        _, T, H, W, _ = x_B_T_H_W_D.shape
+        rope_cos_sin = self.pos_embedder.get_cos_sin(T, H, W, x_B_T_H_W_D.dtype)
+        x_B_T_H_W_D = self.block(
+            x_B_T_H_W_D,
+            t_embedding_B_T_D,
+            crossattn_emb,
+            adaln_lora_B_T_3D=adaln_lora_B_T_3D,
+            rope_cos_sin=rope_cos_sin,
+            crossattn_full_len=TEXT_SEQ_LEN,
+        )
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
         if self.is_last:
-            # FinalLayer doesn't use crossattn_emb or rope_emb. Don't send them: with a pipeline stage boundary before
-            # FinalLayer, they would get no gradient there and DeepSpeed would fail in _exec_send_grads.
+            # FinalLayer doesn't use crossattn_emb. Don't send it: with a pipeline stage boundary before
+            # FinalLayer, it would get no gradient there and DeepSpeed would fail in _exec_send_grads.
             return make_contiguous(x_B_T_H_W_D, t_embedding_B_T_D, adaln_lora_B_T_3D)
-        return make_contiguous(x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, rope_emb_L_1_1_D, adaln_lora_B_T_3D)
+        return make_contiguous(x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, adaln_lora_B_T_3D)
 
 
 class FinalLayer(nn.Module):

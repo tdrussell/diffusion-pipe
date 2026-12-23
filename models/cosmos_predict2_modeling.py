@@ -21,8 +21,15 @@ import torch
 from einops import rearrange, repeat
 from einops.layers.torch import Rearrange
 from torch import nn
+import torch.nn.functional as F
 from torch.distributed import get_process_group_ranks
 from torchvision import transforms
+
+try:
+    from torch.nn.attention.flex_attention import AuxRequest, flex_attention
+except ImportError:
+    AuxRequest = None
+    flex_attention = None
 
 from .llm_adapter import LLMAdapter
 
@@ -272,12 +279,28 @@ class GPT2FeedForward(nn.Module):
         return x
 
 
-def torch_attention_op(q_B_S_H_D: torch.Tensor, k_B_S_H_D: torch.Tensor, v_B_S_H_D: torch.Tensor) -> torch.Tensor:
+def _apply_rotary_pos_emb_cos_sin(t: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """Apply precomputed non-interleaved RoPE (cos, sin) of shape [1, s, 1, d] to t of shape [b, s, h, d]."""
+    t1, t2 = t.chunk(2, dim=-1)
+    return (t * cos) + (torch.cat((-t2, t1), dim=-1) * sin)
+
+
+def torch_attention_op(
+    q_B_S_H_D: torch.Tensor,
+    k_B_S_H_D: torch.Tensor,
+    v_B_S_H_D: torch.Tensor,
+    kv_full_len: Optional[int] = None,
+) -> torch.Tensor:
     """Computes multi-head attention using PyTorch's native implementation.
 
     This function provides a PyTorch backend alternative to Transformer Engine's attention operation.
     It rearranges the input tensors to match PyTorch's expected format, computes scaled dot-product
     attention, and rearranges the output back to the original format.
+
+    When `kv_full_len` is larger than `k_B_S_H_D.shape[1]`, the omitted trailing key/value positions are
+    treated as zero vectors (k=0, v=0, which contribute exp(0)=1 to the softmax denominator and 0 to the
+    numerator). Under torch.compile this is computed exactly via flex_attention's logsumexp without
+    materializing the padded keys/values; in eager mode k and v are zero-padded for FlashAttention.
 
     The input tensor names use the following dimension conventions:
 
@@ -290,20 +313,35 @@ def torch_attention_op(q_B_S_H_D: torch.Tensor, k_B_S_H_D: torch.Tensor, v_B_S_H
         q_B_S_H_D: Query tensor with shape (batch, seq_len, n_heads, head_dim)
         k_B_S_H_D: Key tensor with shape (batch, seq_len, n_heads, head_dim)
         v_B_S_H_D: Value tensor with shape (batch, seq_len, n_heads, head_dim)
+        kv_full_len: Optional full key/value sequence length when trailing zero tokens were trimmed.
 
     Returns:
         Attention output tensor with shape (batch, seq_len, n_heads * head_dim)
     """
-    in_q_shape = q_B_S_H_D.shape
-    in_k_shape = k_B_S_H_D.shape
-    q_B_H_S_D = rearrange(q_B_S_H_D, "b ... h k -> b h ... k").view(in_q_shape[0], in_q_shape[-2], -1, in_q_shape[-1])
-    k_B_H_S_D = rearrange(k_B_S_H_D, "b ... h v -> b h ... v").view(in_k_shape[0], in_k_shape[-2], -1, in_k_shape[-1])
-    v_B_H_S_D = rearrange(v_B_S_H_D, "b ... h v -> b h ... v").view(in_k_shape[0], in_k_shape[-2], -1, in_k_shape[-1])
-    result_B_S_HD = rearrange(
-        torch.nn.functional.scaled_dot_product_attention(q_B_H_S_D, k_B_H_S_D, v_B_H_S_D), "b h ... l -> b ... (h l)"
-    )
+    B, Sq, H, D = q_B_S_H_D.shape
+    Sk = k_B_S_H_D.shape[1]
+    q_B_H_S_D = q_B_S_H_D.transpose(1, 2)
+    k_B_H_S_D = k_B_S_H_D.transpose(1, 2)
+    v_B_H_S_D = v_B_S_H_D.transpose(1, 2)
 
-    return result_B_S_HD
+    if kv_full_len is not None and Sk < kv_full_len:
+        if flex_attention is not None and AuxRequest is not None and torch.compiler.is_compiling():
+            out, aux = flex_attention(q_B_H_S_D, k_B_H_S_D, v_B_H_S_D, return_aux=AuxRequest(lse=True))
+            # Exact correction for (kv_full_len - Sk) trailing zero-key, zero-value tokens:
+            # Z / (Z + pad) = sigmoid(log(Z) - log(pad)) = sigmoid(lse - log(pad)).
+            pad_tokens = torch.scalar_tensor(kv_full_len - Sk, dtype=torch.float32, device=q_B_H_S_D.device)
+            out = out * torch.sigmoid(aux.lse.unsqueeze(-1) - torch.log(pad_tokens)).to(out.dtype)
+        else:
+            pad_n = kv_full_len - Sk
+            out = F.scaled_dot_product_attention(
+                q_B_H_S_D,
+                F.pad(k_B_H_S_D, (0, 0, 0, pad_n)),
+                F.pad(v_B_H_S_D, (0, 0, 0, pad_n)),
+            )
+    else:
+        out = F.scaled_dot_product_attention(q_B_H_S_D, k_B_H_S_D, v_B_H_S_D)
+
+    return out.transpose(1, 2).reshape(B, Sq, H * D)
 
 
 class Attention(nn.Module):
@@ -415,33 +453,41 @@ class Attention(nn.Module):
         x: torch.Tensor,
         context: Optional[torch.Tensor] = None,
         rope_emb: Optional[torch.Tensor] = None,
+        rope_cos_sin: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         q = self.q_proj(x)
         context = x if context is None else context
         k = self.k_proj(context)
         v = self.v_proj(context)
-        q, k, v = map(
-            lambda t: rearrange(t, "b ... (h d) -> b ... h d", h=self.n_heads, d=self.head_dim),
-            (q, k, v),
-        )
+        q = q.view(*q.shape[:-1], self.n_heads, self.head_dim)
+        k = k.view(*k.shape[:-1], self.n_heads, self.head_dim)
+        v = v.view(*v.shape[:-1], self.n_heads, self.head_dim)
 
-        def apply_norm_and_rotary_pos_emb(
-            q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, rope_emb: Optional[torch.Tensor]
-        ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-            q = self.q_norm(q)
-            k = self.k_norm(k)
-            v = self.v_norm(v)
-            if self.is_selfattn and rope_emb is not None:  # only apply to self-attention!
+        q = self.q_norm(q)
+        k = self.k_norm(k)
+        v = self.v_norm(v)
+        if self.is_selfattn:
+            if rope_cos_sin is not None:
+                cos, sin = rope_cos_sin
+                q = _apply_rotary_pos_emb_cos_sin(q, cos, sin)
+                k = _apply_rotary_pos_emb_cos_sin(k, cos, sin)
+            elif rope_emb is not None:
                 q = apply_rotary_pos_emb(q, rope_emb, tensor_format=self.qkv_format, fused=False)
                 k = apply_rotary_pos_emb(k, rope_emb, tensor_format=self.qkv_format, fused=False)
-            return q, k, v
-
-        q, k, v = apply_norm_and_rotary_pos_emb(q, k, v, rope_emb)
 
         return q, k, v
 
-    def compute_attention(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-        result = self.attn_op(q, k, v)  # [B, S, H, D]
+    def compute_attention(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        kv_full_len: Optional[int] = None,
+    ) -> torch.Tensor:
+        if self.backend == "torch":
+            result = self.attn_op(q, k, v, kv_full_len=kv_full_len)  # [B, S, H * D]
+        else:
+            result = self.attn_op(q, k, v)
         return self.output_dropout(self.output_proj(result))
 
     def forward(
@@ -449,15 +495,19 @@ class Attention(nn.Module):
         x: torch.Tensor,
         context: Optional[torch.Tensor] = None,
         rope_emb: Optional[torch.Tensor] = None,
+        rope_cos_sin: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        kv_full_len: Optional[int] = None,
     ) -> torch.Tensor:
         """
         Args:
             x (Tensor): The query tensor of shape [B, Mq, K]
             context (Optional[Tensor]): The key tensor of shape [B, Mk, K] or use x as context [self attention] if None
             rope_emb (Optional[Tensor]): RoPE embedding tensor, or no RoPE embeddings (i.e. in cross attention)
+            rope_cos_sin (Optional[Tuple[Tensor, Tensor]]): Precomputed (cos, sin) tensors for self-attention RoPE.
+            kv_full_len (Optional[int]): Full key/value sequence length when trailing zero tokens were trimmed.
         """
-        q, k, v = self.compute_qkv(x, context, rope_emb=rope_emb)
-        return self.compute_attention(q, k, v)
+        q, k, v = self.compute_qkv(x, context, rope_emb=rope_emb, rope_cos_sin=rope_cos_sin)
+        return self.compute_attention(q, k, v, kv_full_len=kv_full_len)
 
 
 class VideoPositionEmb(nn.Module):
@@ -532,19 +582,48 @@ class VideoRopePosition3DEmb(VideoPositionEmb):
         self.h_ntk_factor = h_extrapolation_ratio ** (dim_h / (dim_h - 2))
         self.w_ntk_factor = w_extrapolation_ratio ** (dim_w / (dim_w - 2))
         self.t_ntk_factor = t_extrapolation_ratio ** (dim_t / (dim_t - 2))
+        # Precomputed 1D axis cos/sin tables (populated in reset_parameters) so blocks can index them
+        # without recomputing trig ops or backpropagating through RoPE frequencies.
+        for name in ("cos_t", "sin_t", "cos_h", "sin_h", "cos_w", "sin_w"):
+            self.register_buffer(name, torch.empty(0), persistent=False)
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
         dim_h = self._dim_h
         dim_t = self._dim_t
+        device = self.dim_spatial_range.device
 
-        self.seq = torch.arange(max(self.max_h, self.max_w, self.max_t)).float().to(self.dim_spatial_range.device)
+        self.seq = torch.arange(max(self.max_h, self.max_w, self.max_t), dtype=torch.float, device=device)
         self.dim_spatial_range = (
-            torch.arange(0, dim_h, 2)[: (dim_h // 2)].float().to(self.dim_spatial_range.device) / dim_h
+            torch.arange(0, dim_h, 2, dtype=torch.float, device=device)[: (dim_h // 2)] / dim_h
         )
         self.dim_temporal_range = (
-            torch.arange(0, dim_t, 2)[: (dim_t // 2)].float().to(self.dim_spatial_range.device) / dim_t
+            torch.arange(0, dim_t, 2, dtype=torch.float, device=device)[: (dim_t // 2)] / dim_t
         )
+
+        h_freqs = 1.0 / ((10000.0 * self.h_ntk_factor) ** self.dim_spatial_range)
+        w_freqs = 1.0 / ((10000.0 * self.w_ntk_factor) ** self.dim_spatial_range)
+        t_freqs = 1.0 / ((10000.0 * self.t_ntk_factor) ** self.dim_temporal_range)
+
+        half_t = torch.outer(self.seq[: self.max_t], t_freqs)
+        half_h = torch.outer(self.seq[: self.max_h], h_freqs)
+        half_w = torch.outer(self.seq[: self.max_w], w_freqs)
+        self.cos_t, self.sin_t = half_t.cos(), half_t.sin()
+        self.cos_h, self.sin_h = half_h.cos(), half_h.sin()
+        self.cos_w, self.sin_w = half_w.cos(), half_w.sin()
+
+    def get_cos_sin(self, T: int, H: int, W: int, dtype: torch.dtype) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return precomputed (cos, sin) of shape [1, T*H*W, 1, D] in `dtype` (requires_grad=False)."""
+        ct = self.cos_t[:T].view(T, 1, 1, -1).expand(T, H, W, -1)
+        ch = self.cos_h[:H].view(1, H, 1, -1).expand(T, H, W, -1)
+        cw = self.cos_w[:W].view(1, 1, W, -1).expand(T, H, W, -1)
+        cos = torch.cat((ct, ch, cw, ct, ch, cw), dim=-1).reshape(1, T * H * W, 1, -1).to(dtype)
+
+        st = self.sin_t[:T].view(T, 1, 1, -1).expand(T, H, W, -1)
+        sh = self.sin_h[:H].view(1, H, 1, -1).expand(T, H, W, -1)
+        sw = self.sin_w[:W].view(1, 1, W, -1).expand(T, H, W, -1)
+        sin = torch.cat((st, sh, sw, st, sh, sw), dim=-1).reshape(1, T * H * W, 1, -1).to(dtype)
+        return cos, sin
 
     def generate_embeddings(
         self,
@@ -1040,106 +1119,55 @@ class Block(nn.Module):
         rope_emb_L_1_1_D: Optional[torch.Tensor] = None,
         adaln_lora_B_T_3D: Optional[torch.Tensor] = None,
         extra_per_block_pos_emb: Optional[torch.Tensor] = None,
+        rope_cos_sin: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        crossattn_full_len: Optional[int] = None,
     ) -> torch.Tensor:
         if extra_per_block_pos_emb is not None:
             x_B_T_H_W_D = x_B_T_H_W_D + extra_per_block_pos_emb
 
         if self.use_adaln_lora:
-            shift_self_attn_B_T_D, scale_self_attn_B_T_D, gate_self_attn_B_T_D = (
-                self.adaln_modulation_self_attn(emb_B_T_D) + adaln_lora_B_T_3D
-            ).chunk(3, dim=-1)
-            shift_cross_attn_B_T_D, scale_cross_attn_B_T_D, gate_cross_attn_B_T_D = (
-                self.adaln_modulation_cross_attn(emb_B_T_D) + adaln_lora_B_T_3D
-            ).chunk(3, dim=-1)
-            shift_mlp_B_T_D, scale_mlp_B_T_D, gate_mlp_B_T_D = (
-                self.adaln_modulation_mlp(emb_B_T_D) + adaln_lora_B_T_3D
-            ).chunk(3, dim=-1)
+            shift_sa, scale_sa, gate_sa = (self.adaln_modulation_self_attn(emb_B_T_D) + adaln_lora_B_T_3D).chunk(3, dim=-1)
+            shift_ca, scale_ca, gate_ca = (self.adaln_modulation_cross_attn(emb_B_T_D) + adaln_lora_B_T_3D).chunk(3, dim=-1)
+            shift_mlp, scale_mlp, gate_mlp = (self.adaln_modulation_mlp(emb_B_T_D) + adaln_lora_B_T_3D).chunk(3, dim=-1)
         else:
-            shift_self_attn_B_T_D, scale_self_attn_B_T_D, gate_self_attn_B_T_D = self.adaln_modulation_self_attn(
-                emb_B_T_D
-            ).chunk(3, dim=-1)
-            shift_cross_attn_B_T_D, scale_cross_attn_B_T_D, gate_cross_attn_B_T_D = self.adaln_modulation_cross_attn(
-                emb_B_T_D
-            ).chunk(3, dim=-1)
-            shift_mlp_B_T_D, scale_mlp_B_T_D, gate_mlp_B_T_D = self.adaln_modulation_mlp(emb_B_T_D).chunk(3, dim=-1)
-
-        # Reshape tensors from (B, T, D) to (B, T, 1, 1, D) for broadcasting
-        shift_self_attn_B_T_1_1_D = rearrange(shift_self_attn_B_T_D, "b t d -> b t 1 1 d")
-        scale_self_attn_B_T_1_1_D = rearrange(scale_self_attn_B_T_D, "b t d -> b t 1 1 d")
-        gate_self_attn_B_T_1_1_D = rearrange(gate_self_attn_B_T_D, "b t d -> b t 1 1 d")
-
-        shift_cross_attn_B_T_1_1_D = rearrange(shift_cross_attn_B_T_D, "b t d -> b t 1 1 d")
-        scale_cross_attn_B_T_1_1_D = rearrange(scale_cross_attn_B_T_D, "b t d -> b t 1 1 d")
-        gate_cross_attn_B_T_1_1_D = rearrange(gate_cross_attn_B_T_D, "b t d -> b t 1 1 d")
-
-        shift_mlp_B_T_1_1_D = rearrange(shift_mlp_B_T_D, "b t d -> b t 1 1 d")
-        scale_mlp_B_T_1_1_D = rearrange(scale_mlp_B_T_D, "b t d -> b t 1 1 d")
-        gate_mlp_B_T_1_1_D = rearrange(gate_mlp_B_T_D, "b t d -> b t 1 1 d")
+            shift_sa, scale_sa, gate_sa = self.adaln_modulation_self_attn(emb_B_T_D).chunk(3, dim=-1)
+            shift_ca, scale_ca, gate_ca = self.adaln_modulation_cross_attn(emb_B_T_D).chunk(3, dim=-1)
+            shift_mlp, scale_mlp, gate_mlp = self.adaln_modulation_mlp(emb_B_T_D).chunk(3, dim=-1)
 
         B, T, H, W, D = x_B_T_H_W_D.shape
 
-        def _fn(_x_B_T_H_W_D, _norm_layer, _scale_B_T_1_1_D, _shift_B_T_1_1_D):
-            return _norm_layer(_x_B_T_H_W_D) * (1 + _scale_B_T_1_1_D) + _shift_B_T_1_1_D
+        if T == 1:
+            # Image path: keep x as 3D (B, H*W, D) throughout the block so AdaLN (B, 1, D) broadcasts
+            # directly and attention needs no 5D<->3D reshapes.
+            x = x_B_T_H_W_D.reshape(B, H * W, D)
 
-        normalized_x_B_T_H_W_D = _fn(
-            x_B_T_H_W_D,
-            self.layer_norm_self_attn,
-            scale_self_attn_B_T_1_1_D,
-            shift_self_attn_B_T_1_1_D,
-        )
-        result_B_T_H_W_D = rearrange(
-            self.self_attn(
-                # normalized_x_B_T_HW_D,
-                rearrange(normalized_x_B_T_H_W_D, "b t h w d -> b (t h w) d"),
-                None,
-                rope_emb=rope_emb_L_1_1_D,
-            ),
-            "b (t h w) d -> b t h w d",
-            t=T,
-            h=H,
-            w=W,
-        )
-        x_B_T_H_W_D = x_B_T_H_W_D + gate_self_attn_B_T_1_1_D * result_B_T_H_W_D
+            norm_x = self.layer_norm_self_attn(x) * (1 + scale_sa) + shift_sa
+            x = x + gate_sa * self.self_attn(norm_x, None, rope_emb=rope_emb_L_1_1_D, rope_cos_sin=rope_cos_sin)
 
-        def _x_fn(
-            _x_B_T_H_W_D: torch.Tensor,
-            layer_norm_cross_attn: Callable,
-            _scale_cross_attn_B_T_1_1_D: torch.Tensor,
-            _shift_cross_attn_B_T_1_1_D: torch.Tensor,
-        ) -> torch.Tensor:
-            _normalized_x_B_T_H_W_D = _fn(
-                _x_B_T_H_W_D, layer_norm_cross_attn, _scale_cross_attn_B_T_1_1_D, _shift_cross_attn_B_T_1_1_D
-            )
-            _result_B_T_H_W_D = rearrange(
-                self.cross_attn(
-                    rearrange(_normalized_x_B_T_H_W_D, "b t h w d -> b (t h w) d"),
-                    crossattn_emb,
-                    rope_emb=rope_emb_L_1_1_D,
-                ),
-                "b (t h w) d -> b t h w d",
-                t=T,
-                h=H,
-                w=W,
-            )
-            return _result_B_T_H_W_D
+            norm_x = self.layer_norm_cross_attn(x) * (1 + scale_ca) + shift_ca
+            x = x + gate_ca * self.cross_attn(norm_x, crossattn_emb, kv_full_len=crossattn_full_len)
 
-        result_B_T_H_W_D = _x_fn(
-            x_B_T_H_W_D,
-            self.layer_norm_cross_attn,
-            scale_cross_attn_B_T_1_1_D,
-            shift_cross_attn_B_T_1_1_D,
-        )
-        x_B_T_H_W_D = result_B_T_H_W_D * gate_cross_attn_B_T_1_1_D + x_B_T_H_W_D
+            norm_x = self.layer_norm_mlp(x) * (1 + scale_mlp) + shift_mlp
+            x = x + gate_mlp * self.mlp(norm_x)
+            return x.reshape(B, T, H, W, D)
 
-        normalized_x_B_T_H_W_D = _fn(
-            x_B_T_H_W_D,
-            self.layer_norm_mlp,
-            scale_mlp_B_T_1_1_D,
-            shift_mlp_B_T_1_1_D,
-        )
-        result_B_T_H_W_D = self.mlp(normalized_x_B_T_H_W_D)
-        x_B_T_H_W_D = x_B_T_H_W_D + gate_mlp_B_T_1_1_D * result_B_T_H_W_D
-        return x_B_T_H_W_D
+        # General multi-frame (T > 1) path.
+        x = x_B_T_H_W_D.reshape(B, T, H * W, D)
+        shift_sa, scale_sa, gate_sa = shift_sa.unsqueeze(2), scale_sa.unsqueeze(2), gate_sa.unsqueeze(2)
+        shift_ca, scale_ca, gate_ca = shift_ca.unsqueeze(2), scale_ca.unsqueeze(2), gate_ca.unsqueeze(2)
+        shift_mlp, scale_mlp, gate_mlp = shift_mlp.unsqueeze(2), scale_mlp.unsqueeze(2), gate_mlp.unsqueeze(2)
+
+        norm_x = self.layer_norm_self_attn(x) * (1 + scale_sa) + shift_sa
+        sa_out = self.self_attn(norm_x.reshape(B, T * H * W, D), None, rope_emb=rope_emb_L_1_1_D, rope_cos_sin=rope_cos_sin)
+        x = x + gate_sa * sa_out.reshape(B, T, H * W, D)
+
+        norm_x = self.layer_norm_cross_attn(x) * (1 + scale_ca) + shift_ca
+        ca_out = self.cross_attn(norm_x.reshape(B, T * H * W, D), crossattn_emb, kv_full_len=crossattn_full_len)
+        x = x + gate_ca * ca_out.reshape(B, T, H * W, D)
+
+        norm_x = self.layer_norm_mlp(x) * (1 + scale_mlp) + shift_mlp
+        x = x + gate_mlp * self.mlp(norm_x)
+        return x.reshape(B, T, H, W, D)
 
 
 class MiniTrainDIT(nn.Module):
@@ -1392,11 +1420,12 @@ class MiniTrainDIT(nn.Module):
             - Otherwise, the positional embeddings are generated without considering fps.
         """
         if self.concat_padding_mask:
-            padding_mask = transforms.functional.resize(
-                padding_mask, list(x_B_C_T_H_W.shape[-2:]), interpolation=transforms.InterpolationMode.NEAREST
-            )
+            if padding_mask.shape[-2:] != x_B_C_T_H_W.shape[-2:]:
+                padding_mask = transforms.functional.resize(
+                    padding_mask, list(x_B_C_T_H_W.shape[-2:]), interpolation=transforms.InterpolationMode.NEAREST
+                )
             x_B_C_T_H_W = torch.cat(
-                [x_B_C_T_H_W, padding_mask.unsqueeze(1).repeat(1, 1, x_B_C_T_H_W.shape[2], 1, 1)], dim=1
+                [x_B_C_T_H_W, padding_mask.unsqueeze(1).expand(-1, -1, x_B_C_T_H_W.shape[2], -1, -1)], dim=1
             )
         x_B_T_H_W_D = self.x_embedder(x_B_C_T_H_W)
 

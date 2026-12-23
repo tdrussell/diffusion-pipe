@@ -35,7 +35,7 @@ from tests.models.saving import check_adapter_saving, check_full_model_saving  #
 from tests.models.training_step import (  # noqa: E402
     CHECKPOINT_CONFIGS, check_gradients, check_pipeline_stage_boundaries, run_micro_batch, run_training_step,
 )
-from utils.pipeline import get_activation_checkpoint_func  # noqa: E402
+from utils.pipeline import SelectiveCheckpointLayer, get_activation_checkpoint_func  # noqa: E402
 
 pytestmark = pytest.mark.gpu
 
@@ -317,3 +317,126 @@ def test_qwen2d_training_step_from_encoders():
     loss = run_training_step(model, batch)
     assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
     check_trainable(model, 'lora')
+
+
+@pytest.mark.parametrize('compile_model', [False, True], ids=['eager', 'compiled'])
+@pytest.mark.parametrize('variant', ['cosmos_predict2', 'anima'])
+def test_trimmed_pipeline_matches_full_dit_forward_and_grads(variant, compile_model):
+    """Trimmed text tokens + precomputed 1D RoPE + flex_attention zero-pad sink match untrimmed 512-token MiniTrainDIT."""
+    torch.manual_seed(0)
+    model = make_model(variant, 'full')
+    batch = make_batch(model, with_mask=False)
+
+    # Full 512-token untrimmed reference through MiniTrainDIT.forward directly.
+    torch.manual_seed(42)
+    features_trimmed, (target, _) = model.prepare_inputs(batch)
+    noisy_latents = features_trimmed[0].cuda()
+    timesteps = features_trimmed[1].cuda()
+    target = target.cuda()
+
+    prompt_embeds_512 = batch['prompt_embeds'].cuda()
+    attn_mask_512 = batch['attn_mask'].cuda()
+    t5_ids_512 = batch['t5_input_ids'].cuda()
+    t5_mask_512 = batch['t5_attn_mask'].cuda()
+
+    with torch.autocast('cuda', dtype=torch.bfloat16):
+        if variant == 'anima':
+            cross_ref = model.transformer.llm_adapter(
+                source_hidden_states=prompt_embeds_512,
+                target_input_ids=t5_ids_512,
+                target_attention_mask=t5_mask_512,
+                source_attention_mask=attn_mask_512,
+            )
+            cross_ref = torch.where(t5_mask_512.bool().unsqueeze(-1), cross_ref, 0)
+        else:
+            cross_ref = prompt_embeds_512
+        padding_mask = torch.zeros(
+            noisy_latents.shape[0], 1, noisy_latents.shape[3], noisy_latents.shape[4],
+            dtype=noisy_latents.dtype, device=noisy_latents.device,
+        )
+        out_ref = model.transformer(noisy_latents, timesteps, cross_ref, padding_mask=padding_mask)
+    loss_ref = torch.nn.functional.mse_loss(out_ref.float(), target.float())
+    loss_ref.backward()
+    grads_ref = {n: p.grad.detach().clone() for n, p in model.transformer.named_parameters()}
+    for p in model.transformer.parameters():
+        p.grad = None
+
+    # Optimized pipeline layers (trimmed tokens, precomputed RoPE, flex_attention sink under compile).
+    layers = model.to_layers()
+    if compile_model:
+        torch._dynamo.reset()
+        for layer in layers:
+            layer.compile(dynamic=True)
+
+    x = tuple(t.cuda() for t in features_trimmed)
+    assert x[2].shape[1] < TEXT_SEQ_LEN, 'expected short test captions to be trimmed below 512'
+    for layer in layers:
+        x = layer(x)
+    loss_opt = torch.nn.functional.mse_loss(x.float(), target.float())
+    loss_opt.backward()
+
+    torch.testing.assert_close(x.float(), out_ref.float(), atol=5e-2, rtol=2e-2)
+    torch.testing.assert_close(loss_opt, loss_ref, atol=1e-2, rtol=1e-2)
+    for n, p in model.transformer.named_parameters():
+        assert p.grad is not None, f'missing grad for {n}'
+        torch.testing.assert_close(p.grad.float(), grads_ref[n].float(), atol=5e-2, rtol=5e-2, msg=f'grad mismatch for {n}')
+
+
+@pytest.mark.parametrize('compile_model', [False, True], ids=['eager', 'compiled'])
+@pytest.mark.parametrize('adapter', ['lora', 'full'])
+def test_selective_activation_checkpointing(adapter, compile_model):
+    torch.manual_seed(0)
+    model = make_model('anima', adapter)
+    batch = make_batch(model, with_mask=False)
+    features, (target, _) = model.prepare_inputs(batch)
+    features = tuple(t.cuda() for t in features)
+    target = target.cuda()
+
+    layers = model.to_layers()
+    checkpointable = set(model.checkpointable_layers)
+    layers = [
+        SelectiveCheckpointLayer(layer) if type(layer).__name__ in checkpointable else layer
+        for layer in layers
+    ]
+    if compile_model:
+        torch._dynamo.reset()
+        for layer in layers:
+            layer.compile(dynamic=True)
+
+    x = features
+    for layer in layers:
+        x = layer(x)
+    loss = torch.nn.functional.mse_loss(x.float(), target.float())
+    loss.backward()
+    assert torch.isfinite(loss)
+    check_trainable(model, adapter)
+
+    # Also verify no_grad eval works through SelectiveCheckpointLayer.
+    with torch.no_grad():
+        x_eval = features
+        for layer in layers:
+            x_eval = layer(x_eval)
+    assert torch.isfinite(x_eval).all()
+
+
+@pytest.mark.parametrize('cache_text_embeddings', [True, False], ids=['cached_te', 'uncached_te'])
+def test_empty_captions_trimming(cache_text_embeddings):
+    torch.manual_seed(0)
+    model = make_model('anima', 'lora', cache_text_embeddings=cache_text_embeddings)
+    if not cache_text_embeddings:
+        model.init_random_text_encoder(**TINY_QWEN3)
+        model.text_encoder.to('cuda')
+    captions = ['', '']
+    be = cosmos_predict2._tokenize(model.tokenizer, captions)
+    t5_be = cosmos_predict2._tokenize(model.t5_tokenizer, captions)
+    batch = {
+        'latents': torch.randn(2, LATENT_CHANNELS, 1, LATENT_H, LATENT_W, dtype=torch.bfloat16),
+        'mask': None,
+        'prompt_embeds': torch.zeros(2, TEXT_SEQ_LEN, TEXT_DIM, dtype=torch.bfloat16),
+        'attn_mask': be.attention_mask,
+        't5_input_ids': t5_be.input_ids,
+        't5_attn_mask': t5_be.attention_mask,
+        'caption': captions,
+    }
+    loss = run_training_step(model, batch)
+    assert loss.ndim == 0 and torch.isfinite(loss)
