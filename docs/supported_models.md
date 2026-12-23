@@ -195,7 +195,7 @@ dtype = 'bfloat16'
 
 Cosmos-Predict2 supports LoRA and full fine tuning. Currently only for the t2i model variants.
 
-Set transformer_path to the original model checkpoint, vae_path to the ComfyUI Wan VAE, and t5_path to the ComfyUI [old T5 model file](https://huggingface.co/comfyanonymous/cosmos_1.0_text_encoder_and_VAE_ComfyUI/blob/main/text_encoders/oldt5_xxl_fp16.safetensors). Please note this is the OLDER version of T5, not the one that is more commonly used with other models.
+Set transformer_path to the original model checkpoint, vae_path to the ComfyUI Wan VAE (or the 2D-collapsed [Qwen2D-VAE](https://huggingface.co/Anzhc/Qwen2D-VAE), which is autodetected from the weights), and t5_path to the ComfyUI [old T5 model file](https://huggingface.co/comfyanonymous/cosmos_1.0_text_encoder_and_VAE_ComfyUI/blob/main/text_encoders/oldt5_xxl_fp16.safetensors). Please note this is the OLDER version of T5, not the one that is more commonly used with other models.
 
 This model appears more sensitive to fp8 / quantization than most models. float8_e4m3fn WILL NOT work well. If you are using fp8 transformer, use float8_e5m2 as in the config above. Probably avoid using fp8 on the 2B model if you can. float8_e5m2 on the 14B transformer seems fine, and is required for training on a 24GB GPU.
 
@@ -429,7 +429,7 @@ dtype = 'bfloat16'
 llm_adapter_lr = 0
 ```
 
-Use the official [ComfyUI format model files](https://huggingface.co/circlestone-labs/Anima).
+Use the official [ComfyUI format model files](https://huggingface.co/circlestone-labs/Anima). For `vae_path`, you can also use the 2D-collapsed [Qwen2D-VAE](https://huggingface.co/Anzhc/Qwen2D-VAE) (autodetected from the weights) for faster latent encoding and lower VRAM usage.
 
 Notes:
 - Might need to use lower learning rate than other models.

@@ -16,6 +16,7 @@ No weight files are needed. Both are image models, so latents always have 1 fram
 """
 
 import pytest
+import safetensors.torch
 import torch
 
 
@@ -23,6 +24,7 @@ if not torch.cuda.is_available():
     pytest.skip('needs an NVIDIA GPU', allow_module_level=True)
 
 from models import cosmos_predict2  # noqa: E402
+from models.wan_vae import Qwen2DVAE, WanVAE_  # noqa: E402
 from tests.models.cosmos_predict2_tiny import (  # noqa: E402
     TEXT_DIM, TINY_DIT, TINY_LLM_ADAPTER, TINY_QWEN3, TINY_T5, TINY_VAE,
 )
@@ -264,3 +266,54 @@ def test_full_model_saving(tmp_path, variant):
     _, saved = check_full_model_saving(model, tmp_path, key_prefix='net.')
     if variant == 'anima':
         assert any(k.startswith('net.llm_adapter.') for k in saved)
+
+
+@pytest.mark.parametrize('vae_2d', [False, True], ids=['wan3d', 'qwen2d'])
+def test_vae_autodetect_and_encode(tmp_path, vae_2d):
+    torch.manual_seed(0)
+    # Build a tiny random VAE (stored as fp32 on disk, like Qwen2D_VAE.safetensors), save it, and verify loading
+    # through vae_path autodetects the architecture and casts it to model.dtype.
+    src_vae = cosmos_predict2._video_vae(z_dim=LATENT_CHANNELS, vae_2d=vae_2d, **TINY_VAE)
+    vae_path = tmp_path / ('qwen2d.safetensors' if vae_2d else 'wan3d.safetensors')
+    safetensors.torch.save_file({k: v.float().contiguous() for k, v in src_vae.state_dict().items()}, vae_path)
+
+    config = make_config('anima', 'lora')
+    config['model']['vae_path'] = str(vae_path)
+    model = cosmos_predict2.CosmosPredict2Pipeline(config)
+    model._load_vae_to('cuda')
+
+    expected_cls = Qwen2DVAE if vae_2d else WanVAE_
+    assert isinstance(model.get_vae(), expected_cls)
+    assert next(model.get_vae().parameters()).dtype == torch.bfloat16
+
+    pixel_h, pixel_w = LATENT_H * SPATIAL_COMPRESSION, LATENT_W * SPATIAL_COMPRESSION
+    pixels = torch.rand(BATCH_SIZE, 3, 1, pixel_h, pixel_w)
+    out = model._vae_encode(pixels)
+    latents = out['latents']
+    assert latents.shape == (BATCH_SIZE, LATENT_CHANNELS, 1, LATENT_H, LATENT_W)
+    assert latents.dtype == torch.bfloat16
+    assert torch.isfinite(latents).all()
+
+    decoded = model.get_vae().decode(latents, model.vae.scale)
+    assert decoded.shape == (BATCH_SIZE, 3, 1, pixel_h, pixel_w)
+    assert torch.isfinite(decoded).all()
+
+
+def test_qwen2d_training_step_from_encoders():
+    torch.manual_seed(0)
+    model = make_model('anima', 'lora', cache_text_embeddings=True)
+    model.init_random_vae(vae_2d=True, **TINY_VAE)
+    model.init_random_text_encoder(**TINY_QWEN3)
+    assert isinstance(model.get_vae(), Qwen2DVAE)
+
+    pixel_h, pixel_w = LATENT_H * SPATIAL_COMPRESSION, LATENT_W * SPATIAL_COMPRESSION
+    pixels = torch.randint(0, 256, (BATCH_SIZE, 3, 1, pixel_h, pixel_w), dtype=torch.uint8)
+    batch = encode_like_dataset_v2(model, pixels, CAPTIONS, [None] * BATCH_SIZE)
+
+    assert batch['latents'].shape == (BATCH_SIZE, LATENT_CHANNELS, 1, LATENT_H, LATENT_W)
+    assert batch['latents'].dtype == torch.bfloat16
+    assert torch.isfinite(batch['latents']).all()
+
+    loss = run_training_step(model, batch)
+    assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
+    check_trainable(model, 'lora')

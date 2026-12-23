@@ -29,7 +29,7 @@ from models.base import BasePipeline, make_contiguous
 from models.cosmos_predict2_modeling import MiniTrainDIT
 from utils.common import load_state_dict, AUTOCAST_DTYPE, is_main_process, iterate_safetensors, seeded_cpu_rng
 from utils.offloading import ModelOffloader
-from models.wan_vae import WanVAE_
+from models.wan_vae import WanVAE_, Qwen2DVAE, is_qwen2d_vae_state_dict
 
 
 KEEP_IN_HIGH_PRECISION = ['x_embedder', 't_embedder', 't_embedding_norm', 'final_layer']
@@ -64,31 +64,66 @@ def get_lin_function(x1: float = 256, y1: float = 0.5, x2: float = 4096, y2: flo
 
 def _video_vae(pretrained_path=None, z_dim=None, device='cpu', **kwargs):
     """
-    Autoencoder3d adapted from Stable Diffusion 1.x, 2.x and XL.
+    Autoencoder3d adapted from Stable Diffusion 1.x, 2.x and XL, or its 2D image-only variant (Qwen2D-VAE).
     """
-    # params
-    cfg = dict(
-        dim=96,
-        z_dim=z_dim,
-        dim_mult=[1, 2, 4, 4],
-        num_res_blocks=2,
-        attn_scales=[],
-        temperal_downsample=[False, True, True],
-        dropout=0.0)
-    cfg.update(**kwargs)
+    vae_2d = kwargs.pop('vae_2d', False)
 
     if pretrained_path is None:
         # random init (tests)
+        if vae_2d:
+            cfg = dict(
+                dim=96,
+                z_dim=z_dim,
+                dim_mult=(1, 2, 4, 4),
+                num_res_blocks=2,
+                attn_scales=(),
+                image_channels=3,
+                dropout=0.0,
+            )
+            cfg.update(**kwargs)
+            return Qwen2DVAE(**cfg)
+        cfg = dict(
+            dim=96,
+            z_dim=z_dim,
+            dim_mult=[1, 2, 4, 4],
+            num_res_blocks=2,
+            attn_scales=[],
+            temperal_downsample=[False, True, True],
+            dropout=0.0,
+        )
+        cfg.update(**kwargs)
         return WanVAE_(**cfg)
 
-    # init model
-    with torch.device('meta'):
-        model = WanVAE_(**cfg)
+    sd = load_state_dict(pretrained_path)
 
-    # load checkpoint
-    model.load_state_dict(
-        load_state_dict(pretrained_path), assign=True)
+    if is_qwen2d_vae_state_dict(sd):
+        cfg = dict(
+            dim=sd['decoder.norm_out.gamma'].shape[0],
+            z_dim=sd['decoder.conv_in.weight'].shape[1],
+            dim_mult=(1, 2, 4, 4),
+            num_res_blocks=2,
+            attn_scales=(),
+            image_channels=sd['decoder.conv_out.weight'].shape[0],
+            dropout=0.0,
+        )
+        cfg.update(**kwargs)
+        with torch.device('meta'):
+            model = Qwen2DVAE(**cfg)
+    else:
+        cfg = dict(
+            dim=sd['decoder.head.0.gamma'].shape[0] if 'decoder.head.0.gamma' in sd else 96,
+            z_dim=sd['decoder.conv1.weight'].shape[1] if 'decoder.conv1.weight' in sd else z_dim,
+            dim_mult=[1, 2, 4, 4],
+            num_res_blocks=2,
+            attn_scales=[],
+            temperal_downsample=[False, True, True],
+            dropout=0.0,
+        )
+        cfg.update(**kwargs)
+        with torch.device('meta'):
+            model = WanVAE_(**cfg)
 
+    model.load_state_dict(sd, assign=True)
     return model
 
 
@@ -99,7 +134,7 @@ class WanVAE:
                  dtype=torch.float,
                  device="cpu",
                  **vae_kwargs):
-        # vae_pth=None means random init. vae_kwargs override the WanVAE_ architecture.
+        # vae_pth=None means random init. vae_kwargs override the WanVAE_ / Qwen2DVAE architecture.
         self.dtype = dtype
         self.device = device
 
@@ -120,7 +155,7 @@ class WanVAE:
             pretrained_path=vae_pth,
             z_dim=z_dim,
             **vae_kwargs,
-        ).eval().requires_grad_(False).to(device)
+        ).eval().requires_grad_(False).to(device, dtype)
 
 
 def vae_encode(tensor, vae):
@@ -302,7 +337,8 @@ class CosmosPredict2Pipeline(BasePipeline):
     def init_random_vae(self, **vae_kwargs):
         """Randomly initialized VAE, in place of loading vae_path. For tests.
 
-        vae_kwargs override the WanVAE_ architecture, e.g. dim to make it small. z_dim stays 16.
+        vae_kwargs override the WanVAE_ / Qwen2DVAE architecture, e.g. dim to make it small, or vae_2d=True for
+        Qwen2DVAE. z_dim stays 16.
         """
         self._vae = self._make_vae(None, **vae_kwargs)
 

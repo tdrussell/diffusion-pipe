@@ -662,3 +662,305 @@ class Wan2_1_VAE:
                                   self.scale).float().clamp_(-1, 1).squeeze(0)
                 for u in zs
             ]
+
+
+class Resample2d(nn.Module):
+
+    def __init__(self, dim, mode):
+        assert mode in ('none', 'upsample2d', 'downsample2d')
+        super().__init__()
+        self.dim = dim
+        self.mode = mode
+
+        if mode == 'upsample2d':
+            self.resample = nn.Sequential(
+                Upsample(scale_factor=(2., 2.), mode='nearest-exact'),
+                nn.Conv2d(dim, dim // 2, 3, padding=1))
+        elif mode == 'downsample2d':
+            self.resample = nn.Sequential(
+                nn.ZeroPad2d((0, 1, 0, 1)),
+                nn.Conv2d(dim, dim, 3, stride=(2, 2)))
+        else:
+            self.resample = nn.Identity()
+
+    def forward(self, x):
+        return self.resample(x)
+
+
+class ResidualBlock2d(nn.Module):
+
+    def __init__(self, in_dim, out_dim, dropout=0.0):
+        super().__init__()
+        self.norm1 = RMS_norm(in_dim, images=True)
+        self.conv1 = nn.Conv2d(in_dim, out_dim, 3, padding=1)
+        self.norm2 = RMS_norm(out_dim, images=True)
+        self.dropout = nn.Dropout(dropout)
+        self.conv2 = nn.Conv2d(out_dim, out_dim, 3, padding=1)
+        self.conv_shortcut = nn.Conv2d(in_dim, out_dim, 1) \
+            if in_dim != out_dim else nn.Identity()
+
+    def forward(self, x):
+        h = self.conv_shortcut(x)
+        x = F.silu(self.norm1(x))
+        x = self.conv1(x)
+        x = F.silu(self.norm2(x))
+        x = self.dropout(x)
+        x = self.conv2(x)
+        return x + h
+
+
+class AttentionBlock2d(nn.Module):
+
+    def __init__(self, dim):
+        super().__init__()
+        self.dim = dim
+        self.norm = RMS_norm(dim, images=True)
+        self.to_qkv = nn.Conv2d(dim, dim * 3, 1)
+        self.proj = nn.Conv2d(dim, dim, 1)
+        nn.init.zeros_(self.proj.weight)
+
+    def forward(self, x):
+        identity = x
+        b, c, h, w = x.size()
+        x = self.norm(x)
+        q, k, v = self.to_qkv(x).reshape(b, 1, c * 3,
+                                         -1).permute(0, 1, 3,
+                                                     2).contiguous().chunk(
+                                                         3, dim=-1)
+        x = F.scaled_dot_product_attention(q, k, v)
+        x = x.squeeze(1).permute(0, 2, 1).reshape(b, c, h, w)
+        x = self.proj(x)
+        return x + identity
+
+
+class MidBlock2d(nn.Module):
+
+    def __init__(self, dim, dropout=0.0, num_layers=1):
+        super().__init__()
+        resnets = [ResidualBlock2d(dim, dim, dropout)]
+        attentions = []
+        for _ in range(num_layers):
+            attentions.append(AttentionBlock2d(dim))
+            resnets.append(ResidualBlock2d(dim, dim, dropout))
+        self.attentions = nn.ModuleList(attentions)
+        self.resnets = nn.ModuleList(resnets)
+
+    def forward(self, x):
+        x = self.resnets[0](x)
+        for attn, resnet in zip(self.attentions, self.resnets[1:]):
+            x = attn(x)
+            x = resnet(x)
+        return x
+
+
+class Encoder2d(nn.Module):
+
+    def __init__(self,
+                 dim=96,
+                 z_dim=32,
+                 input_channels=3,
+                 dim_mult=(1, 2, 4, 4),
+                 num_res_blocks=2,
+                 attn_scales=(),
+                 dropout=0.0):
+        super().__init__()
+        self.dim = dim
+        self.z_dim = z_dim
+        self.dim_mult = list(dim_mult)
+        self.num_res_blocks = num_res_blocks
+        self.attn_scales = list(attn_scales)
+
+        dims = [dim * u for u in [1] + self.dim_mult]
+        scale = 1.0
+
+        self.conv_in = nn.Conv2d(input_channels, dims[0], 3, padding=1)
+        self.down_blocks = nn.ModuleList([])
+        for i, (in_dim, out_dim) in enumerate(zip(dims[:-1], dims[1:])):
+            for _ in range(num_res_blocks):
+                self.down_blocks.append(ResidualBlock2d(in_dim, out_dim, dropout))
+                if scale in self.attn_scales:
+                    self.down_blocks.append(AttentionBlock2d(out_dim))
+                in_dim = out_dim
+            if i != len(self.dim_mult) - 1:
+                self.down_blocks.append(Resample2d(out_dim, mode='downsample2d'))
+                scale /= 2.0
+
+        self.mid_block = MidBlock2d(out_dim, dropout, num_layers=1)
+        self.norm_out = RMS_norm(out_dim, images=True)
+        self.conv_out = nn.Conv2d(out_dim, z_dim, 3, padding=1)
+
+    def forward(self, x):
+        x = self.conv_in(x)
+        for layer in self.down_blocks:
+            x = layer(x)
+        x = self.mid_block(x)
+        x = F.silu(self.norm_out(x))
+        return self.conv_out(x)
+
+
+class UpBlock2d(nn.Module):
+
+    def __init__(self, in_dim, out_dim, num_res_blocks, dropout=0.0, upsample_mode=None):
+        super().__init__()
+        resnets = []
+        current_dim = in_dim
+        for _ in range(num_res_blocks + 1):
+            resnets.append(ResidualBlock2d(current_dim, out_dim, dropout))
+            current_dim = out_dim
+        self.resnets = nn.ModuleList(resnets)
+        self.upsamplers = (
+            nn.ModuleList([Resample2d(out_dim, mode=upsample_mode)])
+            if upsample_mode is not None
+            else None
+        )
+
+    def forward(self, x):
+        for resnet in self.resnets:
+            x = resnet(x)
+        if self.upsamplers is not None:
+            x = self.upsamplers[0](x)
+        return x
+
+
+class Decoder2d(nn.Module):
+
+    def __init__(self,
+                 dim=96,
+                 z_dim=16,
+                 output_channels=3,
+                 dim_mult=(1, 2, 4, 4),
+                 num_res_blocks=2,
+                 attn_scales=(),
+                 dropout=0.0):
+        super().__init__()
+        self.dim = dim
+        self.z_dim = z_dim
+        self.dim_mult = list(dim_mult)
+        self.num_res_blocks = num_res_blocks
+        self.attn_scales = list(attn_scales)
+
+        dims = [dim * u for u in [self.dim_mult[-1]] + self.dim_mult[::-1]]
+
+        self.conv_in = nn.Conv2d(z_dim, dims[0], 3, padding=1)
+        self.mid_block = MidBlock2d(dims[0], dropout, num_layers=1)
+
+        self.up_blocks = nn.ModuleList([])
+        for i, (in_dim, out_dim) in enumerate(zip(dims[:-1], dims[1:])):
+            if i > 0:
+                in_dim = in_dim // 2
+            upsample_mode = 'upsample2d' if i != len(self.dim_mult) - 1 else None
+            self.up_blocks.append(
+                UpBlock2d(
+                    in_dim=in_dim,
+                    out_dim=out_dim,
+                    num_res_blocks=num_res_blocks,
+                    dropout=dropout,
+                    upsample_mode=upsample_mode,
+                ))
+
+        self.norm_out = RMS_norm(out_dim, images=True)
+        self.conv_out = nn.Conv2d(out_dim, output_channels, 3, padding=1)
+
+    def forward(self, x):
+        x = self.conv_in(x)
+        x = self.mid_block(x)
+        for up_block in self.up_blocks:
+            x = up_block(x)
+        x = F.silu(self.norm_out(x))
+        return self.conv_out(x)
+
+
+class Qwen2DVAE(nn.Module):
+    """2D-collapsed Wan 2.1 / Qwen-Image VAE for images (no temporal convs).
+
+    Shares the same encode/decode(x, scale) interface as WanVAE_, accepting 5D [B, C, T, H, W]
+    (or 4D [B, C, H, W]) tensors and processing each frame independently in 2D.
+    """
+
+    def __init__(self,
+                 dim=96,
+                 z_dim=16,
+                 dim_mult=(1, 2, 4, 4),
+                 num_res_blocks=2,
+                 attn_scales=(),
+                 image_channels=3,
+                 dropout=0.0):
+        super().__init__()
+        self.dim = dim
+        self.z_dim = z_dim
+        self.dim_mult = list(dim_mult)
+        self.num_res_blocks = num_res_blocks
+        self.attn_scales = list(attn_scales)
+        self.image_channels = image_channels
+
+        self.encoder = Encoder2d(
+            dim=dim,
+            z_dim=z_dim * 2,
+            input_channels=image_channels,
+            dim_mult=self.dim_mult,
+            num_res_blocks=num_res_blocks,
+            attn_scales=self.attn_scales,
+            dropout=dropout,
+        )
+        self.quant_conv = nn.Conv2d(z_dim * 2, z_dim * 2, 1)
+        self.post_quant_conv = nn.Conv2d(z_dim, z_dim, 1)
+        self.decoder = Decoder2d(
+            dim=dim,
+            z_dim=z_dim,
+            output_channels=image_channels,
+            dim_mult=self.dim_mult,
+            num_res_blocks=num_res_blocks,
+            attn_scales=self.attn_scales,
+            dropout=dropout,
+        )
+
+    def _flatten_frames(self, x):
+        if x.ndim == 4:
+            return x, None
+        if x.ndim != 5:
+            raise ValueError(f'Unsupported Qwen2DVAE input shape: {tuple(x.shape)}')
+        b, c, t, h, w = x.shape
+        if t == 1:
+            return x[:, :, 0], (b, 1)
+        return x.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w), (b, t)
+
+    def _restore_frames(self, x, frame_info):
+        if frame_info is None:
+            return x
+        b, t = frame_info
+        if t == 1:
+            return x.unsqueeze(2)
+        c, h, w = x.shape[1:]
+        return x.reshape(b, t, c, h, w).permute(0, 2, 1, 3, 4)
+
+    def encode(self, x, scale):
+        x, frame_info = self._flatten_frames(x)
+        mu, _ = self.quant_conv(self.encoder(x)).chunk(2, dim=1)
+        mu = self._restore_frames(mu, frame_info)
+        if isinstance(scale[0], torch.Tensor):
+            view_shape = (1, self.z_dim, 1, 1, 1) if mu.ndim == 5 else (1, self.z_dim, 1, 1)
+            mu = (mu - scale[0].view(view_shape)) * scale[1].view(view_shape)
+        else:
+            mu = (mu - scale[0]) * scale[1]
+        return mu
+
+    def decode(self, z, scale):
+        if isinstance(scale[0], torch.Tensor):
+            view_shape = (1, self.z_dim, 1, 1, 1) if z.ndim == 5 else (1, self.z_dim, 1, 1)
+            z = z / scale[1].view(view_shape) + scale[0].view(view_shape)
+        else:
+            z = z / scale[1] + scale[0]
+        z, frame_info = self._flatten_frames(z)
+        out = self.decoder(self.post_quant_conv(z))
+        return self._restore_frames(out, frame_info)
+
+
+def is_qwen2d_vae_state_dict(sd):
+    return (
+        sd is not None
+        and 'decoder.mid_block.attentions.0.norm.gamma' in sd
+        and 'quant_conv.weight' in sd
+        and 'post_quant_conv.weight' in sd
+        and 'decoder.conv_in.weight' in sd
+        and sd['decoder.conv_in.weight'].ndim == 4
+    )
