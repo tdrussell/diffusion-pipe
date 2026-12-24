@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import shutil
 import time
@@ -18,7 +19,7 @@ from dataset_v2.storage import LocalStorage
 from dataset_v2.store import KeyIndex, StoreLock, StoreLockedError
 from dataset_v2.training_dataset import TrainingDataset
 from fake_specs import CallLog, SpecFactory, failing_spec, fake_latents, fake_te_embedding, make_spec
-from helpers import cache, ds_config
+from helpers import cache, ds_config, make_synthetic
 
 AR = {'resolutions': [64, 96], 'min_ar': 0.5, 'max_ar': 2.0, 'num_ar_buckets': 3}
 
@@ -401,6 +402,26 @@ def test_free_mode_and_sized_mode(testdata, tmp_path):
     cache(ds, spec)
     p = load_plan(ds.directories[0], spec)
     assert set(zip(p.media.column('w').to_pylist(), p.media.column('h').to_pylist())) <= {(64, 64), (96, 48)}
+
+
+def test_free_ar_max_ratio(tmp_path):
+    log = CallLog(str(tmp_path / 'calls'))
+    spec = make_spec(log.path)
+    make_synthetic(str(tmp_path), 'A', 6, sizes=((64, 64), (64, 192), (400, 64)))
+
+    def plan(**top):
+        ds = ds_config(tmp_path, {'resolutions': [64], **top}, [{'path': 'A'}])
+        cache(ds, spec)
+        return load_plan(ds.directories[0], spec).meta['counts']
+    c = plan()     # default limit: 4
+    assert c['items'] == 4 and c['skipped_by_reason'] == {'extreme_ar': 2} and c['skipped_entries'] == 2
+    log.reset()
+    # Changing the limit only rebuilds the plan: no latents are encoded again.
+    c = plan(free_ar_max_ratio=2)
+    assert c['items'] == 2 and c['skipped_by_reason'] == {'extreme_ar': 4}
+    c = plan(free_ar_max_ratio=math.inf)
+    assert c['items'] == 6 and c['skipped_by_reason'] == {}
+    assert not log.counts()
 
 
 @pytest.mark.video

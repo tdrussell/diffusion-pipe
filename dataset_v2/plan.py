@@ -4,6 +4,7 @@ Also holds the key and caption helpers shared by caching and planning (§7.1, §
 """
 import datetime
 import json
+import math
 import os
 import random
 
@@ -82,8 +83,10 @@ def te_store_dir(d: DirectoryConfig, spec, i: int) -> str:
 
 
 def dir_plan_settings(d: DirectoryConfig):
-    return (d.mode, [list(r) for r in d.resolutions], list(d.ars), list(d.frame_buckets), [list(b) for b in d.size_buckets],
+    s = (d.mode, [list(r) for r in d.resolutions], list(d.ars), list(d.frame_buckets), [list(b) for b in d.size_buckets],
             d.video_clip_mode, list(d.caption_settings()), d.caption_dropout > 0)
+    # Added only when it applies, so that other plans keep their fingerprint.
+    return s if math.isinf(d.free_ar_max_ratio) else s + (d.free_ar_max_ratio,)
 
 
 def plan_fingerprint(d: DirectoryConfig, manifest_id: str, spec) -> str:
@@ -121,7 +124,7 @@ class FragmentBuilder:
                     self.examples[f'te{i}{p}_{c}'] = []
         self.captions = {'item_idx': [], 'cap_j': [], 'text': []}
         self.skipped_keys = []         # latent keys of skipped entries
-        self.counts = {'no_caption': 0, 'te_skipped': 0, 'all_entries_skipped': 0}
+        self.counts = {'no_caption': 0, 'te_skipped': 0, 'all_entries_skipped': 0, 'extreme_ar': 0}
 
     def _locate(self, index: KeyIndex, keys, what):
         rows = index.locate_keys(keys)
@@ -161,6 +164,10 @@ class FragmentBuilder:
                 k = n * nr + r
                 if status[k] == STATUS_SKIPPED:
                     self.skipped_keys.append(lkeys[k])
+                    continue
+                # Checked here and not when caching the latents, so that changing the limit doesn't recompute them.
+                if self.rules[r].exceeds_ratio(int(W[k]), int(H[k]), self.d.free_ar_max_ratio):
+                    self.counts['extreme_ar'] += 1
                     continue
                 ents.append((r, k))
             if not ents:
@@ -429,11 +436,14 @@ def concat_fragments(storage, d: DirectoryConfig, spec, plan_fp: str, manifest: 
     for k in skipped_keys:
         r = (skip_reasons or {}).get(k, 'unknown').split(':')[0]
         by_reason[r] = by_reason.get(r, 0) + 1
+    n_extreme_ar = counts.pop('extreme_ar', 0)
+    if n_extreme_ar:
+        by_reason['extreme_ar'] = n_extreme_ar
     meta = {
         'plan_fp': plan_fp,
         'manifest_id': manifest.manifest_id,
         'counts': {'items': n_items, 'media_entries': out['media_entries'].num_rows, 'examples': out['examples'].num_rows,
-                   **counts, 'skipped_entries': len(skipped_keys), 'skipped_by_reason': by_reason},
+                   **counts, 'skipped_entries': len(skipped_keys) + n_extreme_ar, 'skipped_by_reason': by_reason},
         'packs': {'latents': lat_packs, **{f'te{i}': te_pack_names[i] for i, _ in tes}},
         'uncond': uncond,
         'created': datetime.datetime.now(datetime.timezone.utc).isoformat(),

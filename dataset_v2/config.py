@@ -19,10 +19,11 @@ class ConfigError(ValueError):
 
 AR_KEYS = ('min_ar', 'max_ar', 'num_ar_buckets', 'ar_buckets')
 RES_KEYS = ('resolutions',) + AR_KEYS
+DEFAULT_FREE_AR_MAX_RATIO = 4.0
 
 # Keys that can be set at the top level and overridden per directory.
 DIR_KEYS = {
-    'resolutions', 'min_ar', 'max_ar', 'num_ar_buckets', 'ar_buckets', 'frame_buckets', 'size_buckets',
+    'resolutions', 'min_ar', 'max_ar', 'num_ar_buckets', 'ar_buckets', 'free_ar_max_ratio', 'frame_buckets', 'size_buckets',
     'video_clip_mode', 'caption_prefix', 'tag_shuffle_variants', 'tag_shuffle_delimiter', 'skip_empty_caption',
     'caption_dropout', 'caption_fn', 'caption_fn_args', 'num_repeats', 'sampling_weight', 'control_path', 'mask_path',
     'metadata_file', 'caption_columns',
@@ -87,6 +88,7 @@ class DirectoryConfig:
     eval_train_name: str = 'eval_train'
     eval_resolutions: tuple = ()    # subset of resolutions for eval; empty = all resolutions
     eval_seed: int = 0
+    free_ar_max_ratio: float = math.inf   # 'free' mode: skip items with a longer side / shorter side above this
     group: str | None = None        # a global batch never mixes groups; None = the default group
 
     @property
@@ -332,6 +334,14 @@ def parse_dataset_config(cfg: dict, base_dir: str | None = None, source: str | N
                         raise ConfigError(f'{where}: need 0 < min_ar <= max_ar and num_ar_buckets >= 1')
                 ars = _ar_list(eff, where)
 
+        max_ratio = math.inf
+        if mode == 'free':
+            max_ratio = get('free_ar_max_ratio', DEFAULT_FREE_AR_MAX_RATIO)
+            if isinstance(max_ratio, bool) or not isinstance(max_ratio, (int, float)) or not max_ratio >= 1:
+                raise ConfigError(f'{where}: free_ar_max_ratio must be a number >= 1 (inf for no limit)')
+        elif get('free_ar_max_ratio') is not None:
+            raise ConfigError(f'{where}: free_ar_max_ratio only applies without AR bucketing and size_buckets')
+
         fb = get('frame_buckets', [1])
         if not isinstance(fb, list) or any(int(f) < 1 for f in fb):
             raise ConfigError(f'{where}: frame_buckets must be a list of positive ints')
@@ -447,7 +457,8 @@ def parse_dataset_config(cfg: dict, base_dir: str | None = None, source: str | N
             caption_fn=caption_fn, caption_fn_args=dict(caption_fn_args), caption_columns=caption_columns,
             eval_size=eval_size, eval_fraction=eval_fraction, eval_train_size=eval_train_size,
             eval_train_fraction=eval_train_fraction, eval_name=eval_name, eval_train_name=eval_train_name,
-            eval_resolutions=eval_resolutions, eval_seed=eval_seed, group=group,
+            eval_resolutions=eval_resolutions, eval_seed=eval_seed, free_ar_max_ratio=float(max_ratio),
+            group=group,
         ))
 
     modes = {d.mode for d in directories}

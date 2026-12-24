@@ -21,7 +21,7 @@ def test_defaults(dirs):
     ds = parse({'resolutions': [512], 'directory': [{'path': 'a'}]}, dirs)
     d = ds.directories[0]
     assert ds.sampling == 'fixed' and ds.seed == 0 and ds.cache_root is None
-    assert d.mode == 'free'
+    assert d.mode == 'free' and d.free_ar_max_ratio == 4.0
     assert d.resolutions == ((512, 512),)
     assert d.frame_buckets == (1,)
     assert d.video_clip_mode == 'single_beginning'
@@ -70,6 +70,8 @@ def test_explicit_ar_buckets(dirs):
     ({'directory': [{'path': 'a'}]}, 'resolutions'),
     ({'resolutions': [512], 'video_clip_mode': 'x', 'directory': [{'path': 'a'}]}, 'video_clip_mode'),
     ({'resolutions': [512], 'sampling': 'x', 'directory': [{'path': 'a'}]}, 'sampling'),
+    ({'resolutions': [512], 'free_ar_max_ratio': 0.5, 'directory': [{'path': 'a'}]}, 'free_ar_max_ratio'),
+    ({'resolutions': [512], 'ar_buckets': [1.0], 'free_ar_max_ratio': 3, 'directory': [{'path': 'a'}]}, 'free_ar_max_ratio'),
     # free mode mixed with sized
     ({'resolutions': [512], 'directory': [{'path': 'a'}, {'path': 'b', 'size_buckets': [[512, 512, 1]]}]}, 'free mode'),
 ])

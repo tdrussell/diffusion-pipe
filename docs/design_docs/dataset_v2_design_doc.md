@@ -443,7 +443,7 @@ Inputs: the resolved directory settings, the spec's `round_w`, `round_h` and `ro
 - **Frame bucket list**: add 1, then map each value through `align_frames(f) = ((f - 1) // round_frames) * round_frames + 1`, then sort and dedupe. Warn once if alignment changed any value.
 - **Frame bucket choice**: images get 1. Videos get the largest bucket `fb > 1` with `fb <= frames`; if there is none, skip the item (`too_short`).
 - **AR mode**: `ars` = `geomspace(min_ar, max_ar, num_ar_buckets)` or the explicit `ar_buckets`, rounded to 3 decimals, deduped and sorted. Pick the bucket with the smallest `|log(w/h) - log(ar_i)|`. For each resolution with area A: `bw = round_to_multiple(sqrt(A * ar), round_w)` and `bh = round_to_multiple(A / sqrt(A * ar), round_h)`. Bucket = `(bw, bh, fb)`. The full set of buckets can be enumerated from the config alone, for logging.
-- **Free mode** (AR bucketing off): `bw`/`bh` are computed in the same way using the item's own `ar = w/h`. Bucket key = `('free', A, fb)`; the shape is per item.
+- **Free mode** (AR bucketing off): `bw`/`bh` are computed in the same way using the item's own `ar = w/h`. Bucket key = `('free', A, fb)`; the shape is per item. Items more extreme than `free_ar_max_ratio` (default 4) are left out when building the plan (`extreme_ar`). The limit is in the plan fingerprint but not in the latent key, so changing it re-encodes nothing.
 - **Sized mode**: legacy algorithm. Sort `size_buckets` by frames, descending. Rank candidates by AR distance with a stable sort, and take the first where `frames >= fb`, also requiring `fb > 1` for videos. If none fits, skip.
 - `round_to_multiple(x, m) = max(m, int(round(x / m)) * m)`. Never 0.
 
