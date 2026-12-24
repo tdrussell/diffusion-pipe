@@ -8,7 +8,7 @@ import copy
 import pytest
 import torch
 
-from optimizers.generic_optim import MATRIX_METHODS, GenericOptim
+from optimizers.generic_optim import MATRIX_METHODS, GenericOptim, stochastic_round_to_bfloat16
 from optimizers.matrix_transforms import polar_express, sr_sinkhorn, zeropower_via_newtonschulz5
 from utils.distributed import clip_grad_norm_
 
@@ -169,19 +169,52 @@ def test_sinkhorn_normalizes_rows_and_columns():
     ({'adamuon': True}, 'exp_avg_sq'),
     ({'normuon': True}, 'second_momentum_buffer'),
 ])
-def test_second_moment_decays_with_bfloat16_params(kwargs, state_key):
-    """In bfloat16, x * 0.999 rounds back to x."""
-    p = make_param(48, 64, dtype=torch.bfloat16)
-    optimizer = GenericOptim([p], betas=(0.9, 0.999), **kwargs)
-    run_steps(optimizer, p, make_grads(p, 5))
-    before = optimizer.state[p][state_key].float().mean().item()
-    run_steps(optimizer, p, [torch.zeros_like(p)] * 200)
-    after = optimizer.state[p][state_key].float().mean().item()
-    if kwargs.get('adamuon') or kwargs.get('normuon'):
-        # These average the orthogonalized momentum, which doesn't shrink with the gradient.
-        assert optimizer.state[p][state_key].dtype == torch.float32
-    else:
-        assert after == pytest.approx(before * 0.999**200, rel=1e-3)
+def test_second_moment_with_bfloat16_params(kwargs, state_key):
+    """It must follow the float32 one, although rounding x * 0.999 to the nearest bfloat16 gives x again."""
+    means = []
+    for dtype in DTYPES:
+        p = make_param(48, 64, dtype=dtype)
+        optimizer = GenericOptim([p], betas=(0.9, 0.999), **kwargs)
+        grads = [grad.bfloat16().to(dtype) for grad in make_grads(make_param(48, 64), 10)]
+        run_steps(optimizer, p, grads * 60)
+        large = optimizer.state[p][state_key].float().mean().item()
+        run_steps(optimizer, p, [grad * 0.125 for grad in grads] * 60)
+        means.append((large, optimizer.state[p][state_key].float().mean().item()))
+    assert means[1] == pytest.approx(means[0], rel=0.01)
+
+
+def test_stochastic_rounding():
+    generator = torch.Generator(DEVICE).manual_seed(0)
+    # A quarter of the way between two neighboring bfloat16 numbers.
+    low, high = 1.0, 1.0 + 2**-7
+    x = torch.full((100_000,), low + 2**-9, device=DEVICE)
+    for sign in (1, -1):
+        rounded = stochastic_round_to_bfloat16(sign * x, generator)
+        assert rounded.dtype == torch.bfloat16
+        assert set((sign * rounded).tolist()) == {low, high}
+        assert ((sign * rounded) == high).float().mean().item() == pytest.approx(0.25, abs=0.01)
+    exact = make_param(100, 100, dtype=torch.bfloat16).detach()
+    exact[0, 0] = 0.0
+    assert torch.equal(stochastic_round_to_bfloat16(exact.float(), generator), exact)
+
+
+@pytest.mark.parametrize('kwargs', [{}, {'adamuon': True}, {'automagic': True}], ids=str)
+def test_stochastic_rounding_is_the_same_on_every_rank(kwargs):
+    """Data parallel ranks have different global random states, which the optimizer must neither use nor change."""
+    results = []
+    for rank in range(2):
+        torch.manual_seed(rank)
+        params = [make_param(48, 64, dtype=torch.bfloat16, seed=i) for i in range(2)]
+        optimizer = GenericOptim(params, **kwargs)
+        rng_state = torch.cuda.get_rng_state() if DEVICE.type == 'cuda' else torch.get_rng_state()
+        for grads in zip(*(make_grads(p, 5, seed=i) for i, p in enumerate(params))):
+            for p, grad in zip(params, grads):
+                p.grad = grad
+            optimizer.step()
+        assert torch.equal(rng_state, torch.cuda.get_rng_state() if DEVICE.type == 'cuda' else torch.get_rng_state())
+        results.append(params)
+    for a, b in zip(*results):
+        assert torch.equal(a, b)
 
 
 @pytest.mark.parametrize('method', MATRIX_METHODS)
@@ -194,11 +227,11 @@ def test_matrix_methods_have_the_same_update_scale(method):
 
 @all_dtypes
 def test_automagic_lr_range(dtype):
-    """In bfloat16, the bumps would round away before the learning rate reached max_lr."""
+    """Rounded to the nearest bfloat16, the bumps would have no effect before the learning rate reached max_lr."""
     p = make_param(8, 8, dtype=dtype)
     optimizer = GenericOptim([p], automagic=True, max_lr=1e-3, lr_bump=1e-6)
-    run_steps(optimizer, p, [torch.ones_like(p)] * 1010)
-    assert optimizer.state[p]['avg_lr'].item() == pytest.approx(1e-3)
+    run_steps(optimizer, p, [torch.ones_like(p)] * 1500)
+    assert optimizer.state[p]['avg_lr'].item() == pytest.approx(1e-3, rel=0.01)
 
 
 def test_automagic_weight_decay_uses_its_own_lr():

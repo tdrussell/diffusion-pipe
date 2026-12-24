@@ -20,9 +20,12 @@ MIN_MATRIX_DIM = 32
 # The matrix methods scale their directions to about this RMS, so that they work with Adam-like learning rates.
 MATRIX_UPDATE_RMS = 0.2
 
-# State kept in float32 whatever the parameter's dtype. These change by a tiny fraction of their value per step, which
-# bfloat16 rounds away: with beta2 = 0.999, x * beta2 rounds back to x, so the average could never decrease.
-FLOAT32_STATE = {'exp_avg_sq', 'exp_avg_sq_row', 'exp_avg_sq_col', 'second_momentum_buffer', 'automagic_lr', 'avg_lr'}
+# State that is computed in float32 whatever the parameter's dtype. It changes by a tiny fraction of its value per step,
+# which rounding to the nearest bfloat16 undoes: with beta2 = 0.999, x * beta2 rounds back to x, so the average could
+# never decrease. The small tensors are also stored in float32. The ones as large as the parameter are stored in bfloat16
+# for bfloat16 parameters, with stochastic rounding, which is right on average.
+FLOAT32_STATE = {'exp_avg_sq_row', 'exp_avg_sq_col', 'second_momentum_buffer', 'avg_lr'}
+STOCHASTIC_STATE = {'exp_avg_sq', 'automagic_lr'}
 # State as large as the parameter, which cpu_offload moves to the CPU. The rest is too small to be worth moving.
 OFFLOADED_STATE = {'exp_avg', 'exp_avg_sq', 'automagic_lr', 'shift'}
 
@@ -37,6 +40,14 @@ def accumulate_second_moment_(second_moment, value, beta2):
         second_moment.mul_(beta2).add_(value, alpha=1.0 - beta2)
     else:  # AdaGrad
         second_moment.add_(value)
+
+
+def stochastic_round_to_bfloat16(x, generator):
+    """Round float32 x up or down to a bfloat16 number, with probabilities that make the expected result equal x."""
+    # bfloat16 is the upper 16 bits of float32: add a random number to the lower 16 bits, which may carry, and drop them.
+    bits = torch.randint(0, 1 << 16, x.shape, dtype=torch.int32, device=x.device, generator=generator)
+    bits.add_(x.view(torch.int32)).bitwise_and_(-1 << 16)
+    return bits.view(torch.float32).bfloat16()
 
 
 class GenericOptim(Optimizer):
@@ -117,6 +128,7 @@ class GenericOptim(Optimizer):
         self.kahan_buffer_offload = kahan_buffer_offload
         self.polar_express = polar_express
         self.skip_invalid_grads = skip_invalid_grads
+        self._rounding_generators = {}  # by device
 
         defaults = dict(
             lr=lr, betas=betas, eps=eps, weight_decay=weight_decay, correct_bias=correct_bias,
@@ -158,8 +170,10 @@ class GenericOptim(Optimizer):
                 loss = closure()
 
         num_skipped = 0
+        param_index = -1
         for group in self.param_groups:
             for p in group["params"]:
+                param_index += 1
                 if p.grad is None:
                     continue
                 if p.grad.is_sparse:
@@ -170,6 +184,7 @@ class GenericOptim(Optimizer):
 
                 state = self.state[p]
                 state['step'] = state.get('step', 0) + 1
+                self._seed_rounding(p, state['step'], param_index)
 
                 # Must come before the momentum update: it compares the gradient with the momentum so far.
                 lr = self._update_automagic_lr(group, p) if group['automagic'] else group['lr']
@@ -184,30 +199,43 @@ class GenericOptim(Optimizer):
 
     # Optimizer state
 
+    def _seed_rounding(self, p, step, param_index):
+        """Make stochastic rounding depend only on the step and the parameter: data parallel ranks must round the same way,
+        or their weights would drift apart, and resuming from a checkpoint must continue the same way."""
+        if p.dtype != torch.bfloat16:
+            return
+        if p.device not in self._rounding_generators:
+            self._rounding_generators[p.device] = torch.Generator(p.device)
+        # Differs in the lower 32 bits, because CPU generators ignore the rest.
+        self._rounding_generators[p.device].manual_seed(step * 1_000_003 + param_index)
+
     def _state_placement(self, p, key):
         """The device and dtype to store a state tensor with."""
         offload = p.ndim >= 2 and key in OFFLOADED_STATE and (
             self.cpu_offload or (self.kahan_buffer_offload and key == 'shift')
         )
-        return (
-            torch.device('cpu') if offload else p.device,
-            torch.float32 if key in FLOAT32_STATE else p.dtype,
-        )
+        if key in FLOAT32_STATE or (key in STOCHASTIC_STATE and p.dtype != torch.bfloat16):
+            dtype = torch.float32
+        else:
+            dtype = p.dtype
+        return torch.device('cpu') if offload else p.device, dtype
 
     def _load_state(self, p, key, shape=None):
-        """Get a state tensor on the parameter's device, initialized to zeros if it doesn't exist. It may or may not be
-        the stored tensor itself, so after modifying it, call _store_state."""
+        """Get a state tensor on the parameter's device, in the dtype to compute it in, initialized to zeros if it doesn't
+        exist. It may or may not be the stored tensor itself, so after modifying it, call _store_state."""
         state = self.state[p]
+        dtype = torch.float32 if key in FLOAT32_STATE | STOCHASTIC_STATE else p.dtype
         if key not in state:
-            _, dtype = self._state_placement(p, key)
             if shape is None:
                 return torch.zeros_like(p, dtype=dtype)
             return torch.zeros(shape, dtype=dtype, device=p.device)
-        return state[key].to(p.device, non_blocking=True)
+        return state[key].to(p.device, dtype, non_blocking=True)
 
     def _store_state(self, p, key, value):
         # TODO: non_blocking=True here causes CUDA error on first step after checkpoint save.
         device, dtype = self._state_placement(p, key)
+        if key in STOCHASTIC_STATE and dtype == torch.bfloat16:
+            value = stochastic_round_to_bfloat16(value, self._rounding_generators[p.device])
         self.state[p][key] = value.to(device, dtype)
 
     def load_state_dict(self, state_dict):
@@ -221,9 +249,8 @@ class GenericOptim(Optimizer):
             for param_id, p in zip(saved_group['params'], group['params']):
                 for key, value in state_dict['state'].get(param_id, {}).items():
                     if torch.is_tensor(value):
-                        self._store_state(p, key, value)
-                    else:
-                        self.state[p][key] = value
+                        value = value.to(*self._state_placement(p, key))
+                    self.state[p][key] = value
 
     # Stage 1: momentum
 
