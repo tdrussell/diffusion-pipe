@@ -20,6 +20,7 @@ No weight files are needed. Both are image models, so latents always have 1 fram
 import pytest
 import safetensors.torch
 import torch
+from einops import rearrange
 
 
 if not torch.cuda.is_available():
@@ -458,12 +459,20 @@ def make_free_ar_batch(model, with_mask, sizes=FREE_AR_SIZES):
     return batch
 
 
+def from_strips(strips, sizes):
+    """Inverse of cosmos_predict2.to_strips. sizes: [B, 2] tensor of (height, width) in patches."""
+    return [
+        rearrange(x[..., :h * w * 2], 'c t p (h w q) -> c t (h p) (w q)', h=h, w=w, q=2)
+        for x, (h, w) in zip(strips, sizes.tolist(), strict=True)
+    ]
+
+
 def test_strips_round_trip():
     images = [torch.randn(3, 1, h, w) for h, w in FREE_AR_SIZES]
     sizes = torch.tensor(FREE_AR_SIZES) // 2
     strips = cosmos_predict2.to_strips(images)
     assert strips.shape == (2, 3, 1, 2, 2 * 14)
-    for image, restored in zip(images, cosmos_predict2.from_strips(strips, sizes), strict=True):
+    for image, restored in zip(images, from_strips(strips, sizes), strict=True):
         assert torch.equal(image, restored)
     # Tokens are in the same order as the model's own patches: row by row.
     assert torch.equal(strips[0, :, 0, :, 2:4], images[0][:, 0, 0:2, 2:4])
@@ -474,8 +483,8 @@ def test_strips_round_trip():
 @pytest.mark.parametrize('variant', ['cosmos_predict2', 'anima'])
 def test_free_ar_matches_single_images(variant, compile_model, monkeypatch):
     torch.manual_seed(0)
-    # Low enough for the multiscale loss to apply to these tiny images, as it needs their 2D layout.
-    monkeypatch.setattr(cosmos_predict2, 'MULTISCALE_LOSS_THRESHOLDS', [1])
+    # Low enough for the multiscale loss to apply to these tiny images.
+    monkeypatch.setattr(cosmos_predict2, 'MULTISCALE_LOSS_THRESHOLD', 1)
     model = make_model(variant, 'full')
     model.multiscale_loss_weight = 0.5
     # fp32, so that rounding doesn't hide a wrong result.
@@ -496,7 +505,7 @@ def test_free_ar_matches_single_images(variant, compile_model, monkeypatch):
 
     # Reference: each image on its own, on the same-size code path.
     layers = model.to_layers()
-    split = [cosmos_predict2.from_strips(x, sizes) for x in (features[0], *label[::2])]
+    split = [from_strips(x, sizes) for x in (features[0], *label[::2])]
     outputs_ref, losses_ref = [], []
     for i, (latents, target, mask) in enumerate(zip(*split, strict=True)):
         x = (latents.unsqueeze(0), *(f[i:i + 1] for f in features[1:-1]))
@@ -515,11 +524,60 @@ def test_free_ar_matches_single_images(variant, compile_model, monkeypatch):
     output, loss = run(layers, features, label)
     loss.backward()
 
-    for image, image_ref in zip(cosmos_predict2.from_strips(output, sizes), outputs_ref, strict=True):
+    for image, image_ref in zip(from_strips(output, sizes), outputs_ref, strict=True):
         torch.testing.assert_close(image, image_ref[0], atol=1e-4, rtol=1e-3)
     torch.testing.assert_close(loss, loss_ref, atol=1e-5, rtol=1e-4)
     for n, p in model.transformer.named_parameters():
         torch.testing.assert_close(p.grad, grads_ref[n], atol=1e-4, rtol=1e-2, msg=lambda m, n=n: f'{n}: {m}')
+
+
+@pytest.mark.parametrize('loss_config', [{}, {'huber_delta': 0.5}, {'smooth_l1_beta': 0.5}], ids=['mse', 'huber', 'smooth_l1'])
+@pytest.mark.parametrize('with_mask', [False, True], ids=['no_mask', 'mask'])
+@pytest.mark.parametrize('multiscale_weight', [None, 0.5])
+@pytest.mark.parametrize('free_ar', [False, True], ids=['same_size', 'free_ar'])
+def test_loss_matches_2d_reference(free_ar, multiscale_weight, with_mask, loss_config, monkeypatch):
+    # Between the side lengths of the two FREE_AR_SIZES, so that only the second image gets the multiscale loss.
+    monkeypatch.setattr(cosmos_predict2, 'MULTISCALE_LOSS_THRESHOLD', 58)
+    torch.manual_seed(0)
+    model = cosmos_predict2.CosmosPredict2Pipeline(make_config('cosmos_predict2', 'lora'))
+    model.config.update(loss_config)
+    model.multiscale_loss_weight = multiscale_weight
+    shapes = FREE_AR_SIZES if free_ar else [FREE_AR_SIZES[1]] * 2
+    targets = [torch.randn(LATENT_CHANNELS, 1, h, w) for h, w in shapes]
+    outputs = [torch.randn(LATENT_CHANNELS, 1, h, w, requires_grad=True) for h, w in shapes]
+    masks = [torch.rand(1, 1, h, w) if with_mask else torch.ones(1, 1, h, w) for h, w in shapes]
+
+    # Each image on its own in its 2D layout.
+    losses = []
+    for (h, w), output, target, mask in zip(shapes, outputs, targets, masks, strict=True):
+        if 'huber_delta' in loss_config:
+            loss = torch.nn.functional.huber_loss(output, target, reduction='none', delta=0.5)
+        elif 'smooth_l1_beta' in loss_config:
+            loss = torch.nn.functional.smooth_l1_loss(output, target, reduction='none', beta=0.5)
+        else:
+            loss = (output - target) ** 2
+        loss = (loss * mask).mean()
+        if multiscale_weight and (h * w) ** 0.5 * 8 >= 58:
+            error = torch.nn.functional.avg_pool2d((output - target).squeeze(1), 2)
+            loss = (loss + multiscale_weight * (error ** 2).mean()) / (1 + multiscale_weight)
+        losses.append(loss)
+    loss_ref = torch.stack(losses).mean()
+    grads_ref = torch.autograd.grad(loss_ref, outputs)
+
+    batched = cosmos_predict2.to_strips if free_ar else torch.stack
+    output, target, mask = batched(outputs), batched(targets), batched(masks) if with_mask else torch.tensor([])
+    if free_ar:
+        # What the model predicts for padding, and the noise in its target, must not matter.
+        n = shapes[0][0] * shapes[0][1] // 2
+        padding = torch.zeros_like(target, dtype=torch.bool)
+        padding[0, ..., n:] = True
+        assert padding.any()
+        output, target = output + 100 * padding, target - 100 * padding
+    sizes = [torch.tensor(shapes) // 2] if free_ar else []
+    loss = model.get_loss_fn()(output, (target, *sizes, mask))
+    torch.testing.assert_close(loss, loss_ref)
+    for grad, grad_ref in zip(torch.autograd.grad(loss, outputs), grads_ref, strict=True):
+        torch.testing.assert_close(grad, grad_ref)
 
 
 @pytest.mark.parametrize('checkpointing', [None, *CHECKPOINT_CONFIGS])

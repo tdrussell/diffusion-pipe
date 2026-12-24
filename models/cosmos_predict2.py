@@ -35,8 +35,8 @@ from models.wan_vae import WanVAE_, Qwen2DVAE, is_qwen2d_vae_state_dict
 
 KEEP_IN_HIGH_PRECISION = ['x_embedder', 't_embedder', 't_embedding_norm', 'final_layer']
 
-MULTISCALE_LOSS_THRESHOLDS = [size * 0.9 for size in [1024]]
-MULTISCALE_LOSS_THRESHOLDS.sort()
+# Images with at least this side length (sqrt of the area, in pixels) also get a loss at half resolution.
+MULTISCALE_LOSS_THRESHOLD = 1024 * 0.9
 
 
 def count_blocks(state_dict_keys, prefix_string):
@@ -246,14 +246,6 @@ def to_strips(images):
     strips = [rearrange(x, 'c t (h p) (w q) -> c t p (h w q)', p=PATCH_SIZE, q=PATCH_SIZE) for x in images]
     length = max(x.shape[-1] for x in strips)
     return torch.stack([F.pad(x, (0, length - x.shape[-1])) for x in strips])
-
-
-def from_strips(strips, sizes):
-    """Inverse of to_strips. sizes: [B, 2] tensor of (height, width) in patches."""
-    return [
-        rearrange(x[..., :h * w * PATCH_SIZE], 'c t p (h w q) -> c t (h p) (w q)', h=h, w=w, q=PATCH_SIZE)
-        for x, (h, w) in zip(strips, sizes.tolist(), strict=True)
-    ]
 
 
 def resize_mask(mask, size):
@@ -828,22 +820,25 @@ class CosmosPredict2Pipeline(BasePipeline):
 
     def get_loss_fn(self):
         def loss_fn(output, label):
+            # target, output and mask are [B, C, 1, H, W], or strips (see to_strips) if there are sizes.
             target, *sizes, mask = label
-            if not sizes:
-                return same_size_loss_fn(output, target, mask)
-            # Average over images, so that each counts the same whatever its size, as with a same-size batch.
-            outputs, targets = from_strips(output, sizes[0]), from_strips(target, sizes[0])
-            masks = from_strips(mask, sizes[0]) if mask.numel() > 0 else [mask] * len(outputs)
-            losses = [
-                same_size_loss_fn(o.unsqueeze(0), t.unsqueeze(0), m.unsqueeze(0))
-                for o, t, m in zip(outputs, targets, masks, strict=True)
-            ]
-            return torch.stack(losses).mean()
-
-        def same_size_loss_fn(output, target, mask):
             with torch.autocast('cuda', enabled=False):
                 output = output.to(torch.float32)
                 target = target.to(output.device, torch.float32)
+                bs = len(target)
+                max_tokens = target[0, 0].numel() // PATCH_SIZE**2
+                if sizes:
+                    tokens = sizes[0].to(output.device).prod(dim=1)
+                    column = torch.arange(target.shape[-1], device=output.device)
+                    is_image = column < PATCH_SIZE * tokens.view(-1, 1, 1, 1, 1)
+                    output = torch.where(is_image, output, target)   # no loss on padding
+                else:
+                    tokens = torch.full((bs,), max_tokens, device=output.device)
+
+                def mean_per_image(x):
+                    # Padding is zero in x, and doesn't count toward the mean.
+                    return x.flatten(1).mean(dim=1) * (max_tokens / tokens)
+
                 if 'huber_delta' in self.config:
                     loss = F.huber_loss(output, target, reduction='none', delta=self.config['huber_delta'])
                 elif 'smooth_l1_beta' in self.config:
@@ -854,28 +849,19 @@ class CosmosPredict2Pipeline(BasePipeline):
                 if mask.numel() > 0:
                     mask = mask.to(output.device, torch.float32)
                     loss *= mask
-                loss = loss.mean()
+                loss = mean_per_image(loss)
 
-                if weight := self.multiscale_loss_weight:
-                    assert output.ndim == 5 and target.ndim == 5
-                    output = output.squeeze(2)
-                    target = target.squeeze(2)
-                    terms = [loss]
-                    total_weight = 1.0
-                    h, w = target.shape[-2:]
-                    side_length = math.sqrt(h*w) * 8
-                    for thresh in MULTISCALE_LOSS_THRESHOLDS:
-                        if side_length >= thresh:
-                            output = F.avg_pool2d(output, 2)
-                            target = F.avg_pool2d(target, 2)
-                            additional_loss = F.mse_loss(output, target) * weight
-                            terms.append(additional_loss)
-                            total_weight += weight
-                        else:
-                            break
-                    loss = sum(terms) / total_weight
+                if self.multiscale_loss_weight:
+                    # Averages each patch, so this is the same for strips.
+                    output = F.avg_pool2d(output.squeeze(2), PATCH_SIZE)
+                    target = F.avg_pool2d(target.squeeze(2), PATCH_SIZE)
+                    downscaled_loss = mean_per_image(F.mse_loss(output, target, reduction='none'))
+                    side_length = tokens.sqrt() * PATCH_SIZE * 8
+                    weight = self.multiscale_loss_weight * (side_length >= MULTISCALE_LOSS_THRESHOLD)
+                    loss = (loss + weight * downscaled_loss) / (1 + weight)
 
-            return loss
+                # Each image counts the same, whatever its size.
+                return loss.mean()
         return loss_fn
 
 
