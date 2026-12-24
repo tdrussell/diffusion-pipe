@@ -86,7 +86,7 @@ def dir_plan_settings(d: DirectoryConfig):
     s = (d.mode, [list(r) for r in d.resolutions], list(d.ars), list(d.frame_buckets), [list(b) for b in d.size_buckets],
             d.video_clip_mode, list(d.caption_settings()), d.caption_dropout > 0)
     # Added only when it applies, so that other plans keep their fingerprint.
-    return s if math.isinf(d.free_ar_max_ratio) else s + (d.free_ar_max_ratio,)
+    return s if math.isinf(d.skip_ar_above) else s + (d.skip_ar_above,)
 
 
 def plan_fingerprint(d: DirectoryConfig, manifest_id: str, spec) -> str:
@@ -151,6 +151,7 @@ class FragmentBuilder:
         lrows = self._locate(li, lkeys, 'latent')
         status = li.col('status')[lrows]
         W, H, Fr = li.col('w')[lrows], li.col('h')[lrows], li.col('frames')[lrows]
+        SW, SH = li.col('src_w')[lrows], li.col('src_h')[lrows]
         P, O, L, M = li.col('pack_id')[lrows], li.col('offset')[lrows], li.col('length')[lrows], li.col('has_mask')[lrows]
         nr = len(self.rules)
 
@@ -166,7 +167,8 @@ class FragmentBuilder:
                     self.skipped_keys.append(lkeys[k])
                     continue
                 # Checked here and not when caching the latents, so that changing the limit doesn't recompute them.
-                if self.rules[r].exceeds_ratio(int(W[k]), int(H[k]), self.d.free_ar_max_ratio):
+                sw, sh = int(SW[k]), int(SH[k])
+                if max(sw, sh) / min(sw, sh) > self.d.skip_ar_above:
                     self.counts['extreme_ar'] += 1
                     continue
                 ents.append((r, k))

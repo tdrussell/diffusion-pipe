@@ -33,9 +33,11 @@ num_ar_buckets = 7
 # ar_buckets = [[512, 512], [448, 576]]
 # ar_buckets = [1.0, 1.5]
 
-# (dir) Only with aspect ratio bucketing off: skip images whose longer side is more than this many times the shorter
-# side. Changing it doesn't recompute any latents. Default: 4. Set to inf for no limit.
-# free_ar_max_ratio = 4
+# (dir) Skip images and videos whose longer side is more than this many times the shorter side. This looks at the
+# original size, before any cropping to a bucket, and works with aspect ratio bucketing on or off and with size_buckets.
+# Changing it doesn't recompute any latents. Default: 4. Set to inf for no limit, or raise it if you have buckets more
+# extreme than 4:1.
+# skip_ar_above = 4
 
 # (dir) If you just want to use predetermined (width, height, frames) size buckets, set size_buckets instead of
 # resolutions and the aspect ratio bucket settings. Each image or video goes to the bucket with the closest aspect

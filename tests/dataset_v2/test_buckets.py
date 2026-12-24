@@ -77,20 +77,6 @@ def test_free_mode(tmp_path):
     assert rule.key[0] == 'free'
 
 
-@pytest.mark.parametrize('res', [512, 720, 1024])
-def test_free_mode_ratio_limit(tmp_path, res):
-    (rule,) = target_rules(dcfg(tmp_path, resolutions=[res]), Rounding(16, 16))
-
-    def exceeds(w, h, limit=4.0):
-        a = rule.assign(w, h, 1, False)
-        return rule.exceeds_ratio(a.w, a.h, limit)
-    # Never rejects an item within the limit, however its target size is rounded.
-    for long_side in range(100, 401):
-        assert not exceeds(long_side, 100) and not exceeds(100, long_side), long_side
-    assert exceeds(500, 100) and exceeds(100, 500)
-    assert not exceeds(5000, 100, math.inf)
-
-
 def test_sized_mode(tmp_path):
     d = dcfg(tmp_path, size_buckets=[[512, 512, 1], [768, 384, 1], [512, 512, 33], [768, 384, 17]])
     (rule,) = target_rules(d, Rounding(16, 16, 4))

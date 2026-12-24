@@ -115,16 +115,6 @@ class TargetRule:
         bh = round_to_multiple(A / s, r.round_h)
         return Assignment(kind, bw, bh, fb, A)
 
-    def exceeds_ratio(self, w: int, h: int, max_ratio: float) -> bool:
-        """Free mode: whether an item with target size (w, h) has a more extreme aspect ratio than max_ratio.
-
-        Only the target size is known when planning, which rounding makes a bit more or less extreme than the item. So
-        compare with the target size of an item right at the limit: then none within the limit is ever rejected."""
-        if self.mode != 'free' or math.isinf(max_ratio):
-            return False
-        widest, tallest = self.assign(max_ratio, 1, 1, False), self.assign(1, max_ratio, 1, False)
-        return w / h > widest.w / widest.h or h / w > tallest.h / tallest.w
-
 
 def target_rules(d: DirectoryConfig, rounding: Rounding) -> list[TargetRule]:
     """One rule per resolution index (sized mode: a single rule)."""

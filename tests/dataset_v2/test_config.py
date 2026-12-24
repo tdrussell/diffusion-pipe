@@ -21,7 +21,7 @@ def test_defaults(dirs):
     ds = parse({'resolutions': [512], 'directory': [{'path': 'a'}]}, dirs)
     d = ds.directories[0]
     assert ds.sampling == 'fixed' and ds.seed == 0 and ds.cache_root is None
-    assert d.mode == 'free' and d.free_ar_max_ratio == 4.0
+    assert d.mode == 'free' and d.skip_ar_above == 4.0
     assert d.resolutions == ((512, 512),)
     assert d.frame_buckets == (1,)
     assert d.video_clip_mode == 'single_beginning'
@@ -47,6 +47,12 @@ def test_overrides_and_ar(dirs):
     assert a.caption_prefix == 'p ' and b.caption_prefix == 'q'
 
 
+def test_skip_ar_above(dirs):
+    ds = parse({'resolutions': [512], 'ar_buckets': [1.0], 'directory': [
+        {'path': 'a'}, {'path': 'b', 'skip_ar_above': 3}, {'path': 'ctrl', 'size_buckets': [[512, 512, 1]]}]}, dirs)
+    assert [d.skip_ar_above for d in ds.directories] == [4.0, 3.0, 4.0]
+
+
 def test_explicit_ar_buckets(dirs):
     ds = parse({'resolutions': [512], 'ar_buckets': [1.0, 1.5, [832, 1216]], 'directory': [{'path': 'a'}]}, dirs)
     assert ds.directories[0].ars == (round(832 / 1216, 3), 1.0, 1.5)
@@ -70,8 +76,8 @@ def test_explicit_ar_buckets(dirs):
     ({'directory': [{'path': 'a'}]}, 'resolutions'),
     ({'resolutions': [512], 'video_clip_mode': 'x', 'directory': [{'path': 'a'}]}, 'video_clip_mode'),
     ({'resolutions': [512], 'sampling': 'x', 'directory': [{'path': 'a'}]}, 'sampling'),
-    ({'resolutions': [512], 'free_ar_max_ratio': 0.5, 'directory': [{'path': 'a'}]}, 'free_ar_max_ratio'),
-    ({'resolutions': [512], 'ar_buckets': [1.0], 'free_ar_max_ratio': 3, 'directory': [{'path': 'a'}]}, 'free_ar_max_ratio'),
+    ({'resolutions': [512], 'skip_ar_above': 0.5, 'directory': [{'path': 'a'}]}, 'skip_ar_above'),
+    ({'size_buckets': [[512, 512, 1]], 'skip_ar_above': True, 'directory': [{'path': 'a'}]}, 'skip_ar_above'),
     # free mode mixed with sized
     ({'resolutions': [512], 'directory': [{'path': 'a'}, {'path': 'b', 'size_buckets': [[512, 512, 1]]}]}, 'free mode'),
 ])

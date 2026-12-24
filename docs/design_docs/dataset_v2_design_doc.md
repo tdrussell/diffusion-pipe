@@ -413,7 +413,7 @@ Reserved keys that model outputs must not use: `mask`, `pixels`, `caption`, `is_
 - Each writer (one per rank per run) has `writer_id = <uuid4 hex[:12]>`. It appends records to `packs/<writer_id>-<seq>.pack` and rolls over to a new pack at `pack_size_bytes` (default 2 GiB).
 - **Commit** every `commit_interval_s` (default 30 s), at pass end, and on KeyboardInterrupt:
   1. Flush and fsync the pack.
-  2. Write `segments/<writer_id>-<seq>.seg.arrow` atomically, containing the records added since the last commit: `key_hi:u64, key_lo:u64, pack:string, offset:u64, length:u32, status:u8, w:u32, h:u32, frames:u32, has_mask:bool`. `status` is 0 = ok, 1 = skipped; skipped records have length 0, and their reason goes to `skipped.jsonl`. `w`/`h`/`frames` are zero for TE stores.
+  2. Write `segments/<writer_id>-<seq>.seg.arrow` atomically, containing the records added since the last commit: `key_hi:u64, key_lo:u64, pack:string, offset:u64, length:u32, status:u8, w:u32, h:u32, frames:u32, has_mask:bool, src_w:u32, src_h:u32`. `status` is 0 = ok, 1 = skipped; skipped records have length 0, and their reason goes to `skipped.jsonl`. `w`/`h`/`frames` are the target size, `src_w`/`src_h` the item's own size before cropping and resizing; all are zero for TE stores.
 
   Bytes after the last committed record in a pack are garbage and are simply never referenced. A resumed run never appends to an old pack; it always starts a new writer.
 - **Index**: `index.arrow` holds the same columns, sorted by `(key_hi, key_lo)` and deduplicated (first occurrence wins). Pack names are replaced by `pack_id:u32` in the table, with the id-to-filename table in `index.json`.
@@ -443,8 +443,9 @@ Inputs: the resolved directory settings, the spec's `round_w`, `round_h` and `ro
 - **Frame bucket list**: add 1, then map each value through `align_frames(f) = ((f - 1) // round_frames) * round_frames + 1`, then sort and dedupe. Warn once if alignment changed any value.
 - **Frame bucket choice**: images get 1. Videos get the largest bucket `fb > 1` with `fb <= frames`; if there is none, skip the item (`too_short`).
 - **AR mode**: `ars` = `geomspace(min_ar, max_ar, num_ar_buckets)` or the explicit `ar_buckets`, rounded to 3 decimals, deduped and sorted. Pick the bucket with the smallest `|log(w/h) - log(ar_i)|`. For each resolution with area A: `bw = round_to_multiple(sqrt(A * ar), round_w)` and `bh = round_to_multiple(A / sqrt(A * ar), round_h)`. Bucket = `(bw, bh, fb)`. The full set of buckets can be enumerated from the config alone, for logging.
-- **Free mode** (AR bucketing off): `bw`/`bh` are computed in the same way using the item's own `ar = w/h`. Bucket key = `('free', A, fb)`; the shape is per item. Items more extreme than `free_ar_max_ratio` (default 4) are left out when building the plan (`extreme_ar`). The limit is in the plan fingerprint but not in the latent key, so changing it re-encodes nothing.
+- **Free mode** (AR bucketing off): `bw`/`bh` are computed in the same way using the item's own `ar = w/h`. Bucket key = `('free', A, fb)`; the shape is per item.
 - **Sized mode**: legacy algorithm. Sort `size_buckets` by frames, descending. Rank candidates by AR distance with a stable sort, and take the first where `frames >= fb`, also requiring `fb > 1` for videos. If none fits, skip.
+- **Aspect ratio limit** (all modes): items whose own `max(w, h) / min(w, h)` is above `skip_ar_above` (default 4) are left out when building the plan (`extreme_ar`), using the original size stored in the latent index (`src_w`, `src_h`). The limit is in the plan fingerprint but not in the latent key, so changing it re-encodes nothing.
 - `round_to_multiple(x, m) = max(m, int(round(x / m)) * m)`. Never 0.
 
 ### 8.3 Decoding and the probe

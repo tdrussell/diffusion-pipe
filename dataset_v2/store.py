@@ -19,12 +19,12 @@ NO_PACK = 0xFFFFFFFF
 SEG_SCHEMA = pa.schema([
     ('key_hi', pa.uint64()), ('key_lo', pa.uint64()), ('pack', pa.string()), ('offset', pa.uint64()),
     ('length', pa.uint32()), ('status', pa.uint8()), ('w', pa.uint32()), ('h', pa.uint32()),
-    ('frames', pa.uint32()), ('has_mask', pa.bool_()),
+    ('frames', pa.uint32()), ('has_mask', pa.bool_()), ('src_w', pa.uint32()), ('src_h', pa.uint32()),
 ])
 INDEX_SCHEMA = pa.schema([
     ('key_hi', pa.uint64()), ('key_lo', pa.uint64()), ('pack_id', pa.uint32()), ('offset', pa.uint64()),
     ('length', pa.uint32()), ('status', pa.uint8()), ('w', pa.uint32()), ('h', pa.uint32()),
-    ('frames', pa.uint32()), ('has_mask', pa.bool_()),
+    ('frames', pa.uint32()), ('has_mask', pa.bool_()), ('src_w', pa.uint32()), ('src_h', pa.uint32()),
 ])
 _COLS = ('offset', 'length', 'status', 'w', 'h', 'frames', 'has_mask')
 
@@ -89,7 +89,9 @@ class StoreWriter:
     def __contains__(self, key: bytes) -> bool:
         return key in self.written
 
-    def append(self, key: bytes, data: bytes | None, w: int = 0, h: int = 0, frames: int = 0, has_mask: bool = False):
+    def append(self, key: bytes, data: bytes | None, w: int = 0, h: int = 0, frames: int = 0, has_mask: bool = False,
+               src_size: tuple = (0, 0)):
+        """(w, h, frames) is the target size, src_size the item's own (w, h) before cropping and resizing."""
         if key in self.written:
             return
         if data:
@@ -99,9 +101,9 @@ class StoreWriter:
                     self.pack.close()
                 self._open_pack()
             off = self.pack.write(data)
-            row = (key, self.pack_name, off, len(data), STATUS_OK, w, h, frames, has_mask)
+            row = (key, self.pack_name, off, len(data), STATUS_OK, w, h, frames, has_mask, *src_size)
         else:
-            row = (key, '', 0, 0, STATUS_OK, w, h, frames, has_mask)
+            row = (key, '', 0, 0, STATUS_OK, w, h, frames, has_mask, *src_size)
         self.written.add(key)
         self.pending.append(row)
         self.num_appended += 1
@@ -111,7 +113,7 @@ class StoreWriter:
         if key in self.written:
             return
         self.written.add(key)
-        self.pending.append((key, '', 0, 0, STATUS_SKIPPED, 0, 0, 0, False))
+        self.pending.append((key, '', 0, 0, STATUS_SKIPPED, 0, 0, 0, False, 0, 0))
         self.pending_skips.append(json.dumps({'key': key.hex(), 'reason': reason, **(info or {})}))
         self.num_appended += 1
         self.maybe_commit()
@@ -138,6 +140,8 @@ class StoreWriter:
             'h': pa.array([r[6] for r in rows], pa.uint32()),
             'frames': pa.array([r[7] for r in rows], pa.uint32()),
             'has_mask': pa.array([bool(r[8]) for r in rows], pa.bool_()),
+            'src_w': pa.array([r[9] for r in rows], pa.uint32()),
+            'src_h': pa.array([r[10] for r in rows], pa.uint32()),
         }, schema=SEG_SCHEMA)
         seg = os.path.join(self.store_dir, 'segments', f'{self.writer_id}-{self.seg_seq:05d}.seg.arrow')
         self.seg_seq += 1
@@ -161,6 +165,18 @@ class StoreWriter:
 
 # ---------------------------------------------------------------- merge
 
+class OldStoreError(RuntimeError):
+    pass
+
+
+def _read_index(path: str, schema: pa.Schema) -> pa.Table:
+    t = read_arrow(path)
+    if missing := [c for c in schema.names if c not in t.column_names]:
+        raise OldStoreError(f'{path} was written by an older version of the caching code (no {", ".join(missing)}). '
+                            'Run cache_dataset.py again with --regenerate_cache to delete the cache and build a new one.')
+    return t
+
+
 def _load_pack_table(store_dir) -> list:
     p = os.path.join(store_dir, 'index.json')
     if not os.path.exists(p):
@@ -177,16 +193,16 @@ def merge_store(store_dir: str, storage=None) -> int:
     segs = sorted(f for f in (os.listdir(seg_dir) if os.path.isdir(seg_dir) else []) if f.endswith('.seg.arrow'))
     index_path = os.path.join(store_dir, 'index.arrow')
     if not segs and os.path.exists(index_path):
-        return read_arrow(index_path).num_rows
+        return _read_index(index_path, INDEX_SCHEMA).num_rows
     packs = _load_pack_table(store_dir)
     pack_ids = {p: i for i, p in enumerate(packs) if p is not None}
 
     parts = []
     if os.path.exists(index_path):
-        t = read_arrow(index_path)
+        t = _read_index(index_path, INDEX_SCHEMA)
         parts.append({c: col_np(t, c) for c in INDEX_SCHEMA.names})
     for s in segs:
-        t = read_arrow(os.path.join(seg_dir, s))
+        t = _read_index(os.path.join(seg_dir, s), SEG_SCHEMA)
         names = t.column('pack').to_pylist()
         ids = np.empty(len(names), np.uint32)
         for i, n in enumerate(names):
@@ -231,7 +247,7 @@ class KeyIndex:
         self.store_dir = store_dir
         path = os.path.join(store_dir, 'index.arrow')
         if os.path.exists(path):
-            self.table = read_arrow(path)
+            self.table = _read_index(path, INDEX_SCHEMA)
         else:
             self.table = INDEX_SCHEMA.empty_table()
         self.packs = _load_pack_table(store_dir)
@@ -346,7 +362,7 @@ def gc_store(store_dir: str, keep_packs: set, storage=None) -> dict:
     dead_ids = np.array([i for i, p in enumerate(packs) if p in dead], np.uint32)
     index_path = os.path.join(store_dir, 'index.arrow')
     if os.path.exists(index_path):
-        t = read_arrow(index_path)
+        t = _read_index(index_path, INDEX_SCHEMA)
         pid = col_np(t, 'pack_id')
         keep = ~np.isin(pid, dead_ids)
         cols = {c: col_np(t, c)[keep] for c in INDEX_SCHEMA.names}

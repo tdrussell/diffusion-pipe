@@ -12,8 +12,8 @@ import torch
 from dataset_v2 import records
 from dataset_v2.keys import h128, keys_to_hilo
 from dataset_v2.storage import LocalStorage
-from dataset_v2.store import (KeyIndex, StoreLock, StoreLockedError, StoreWriter, merge_store, read_arrow,
-                              read_record_bytes, STATUS_SKIPPED)
+from dataset_v2.store import (KeyIndex, OldStoreError, StoreLock, StoreLockedError, StoreWriter, merge_store, read_arrow,
+                              read_record_bytes, write_arrow, STATUS_SKIPPED)
 
 
 def rec(i):
@@ -169,3 +169,18 @@ def test_crash_and_resume(tmp_path):
         r = idx.locate_keys([keys[i]])[0]
         out = records.decode(read_record_bytes(st, d, idx.pack_name(idx.col('pack_id')[r]), idx.col('offset')[r], idx.col('length')[r]))
         assert out['i'] == i
+
+
+def test_old_index_is_an_error(tmp_path):
+    d, st = str(tmp_path / 's'), LocalStorage()
+    w = StoreWriter(d, st)
+    w.append(b'k' * 16, b'data', 64, 32, 1, src_size=(640, 320))
+    w.close()
+    merge_store(d, st)
+    idx = KeyIndex(d)
+    assert (idx.col('src_w')[0], idx.col('src_h')[0]) == (640, 320)
+    path = os.path.join(d, 'index.arrow')
+    write_arrow(st, path, read_arrow(path).drop_columns(['src_w', 'src_h']))
+    for f in (lambda: merge_store(d, st), lambda: KeyIndex(d)):
+        with pytest.raises(OldStoreError, match='--regenerate_cache'):
+            f()

@@ -404,24 +404,29 @@ def test_free_mode_and_sized_mode(testdata, tmp_path):
     assert set(zip(p.media.column('w').to_pylist(), p.media.column('h').to_pylist())) <= {(64, 64), (96, 48)}
 
 
-def test_free_ar_max_ratio(tmp_path):
+@pytest.mark.parametrize('kind', ['vae', 'pixel'])
+@pytest.mark.parametrize('mode', ['free', 'ar', 'sized'])
+def test_skip_ar_above(tmp_path, mode, kind):
     log = CallLog(str(tmp_path / 'calls'))
-    spec = make_spec(log.path)
+    spec = make_spec(log.path, kind=kind)
+    # Ratios 1, 3 and 6.25. In the AR and sized modes, 3 and 6.25 both end up in a 2:1 or 1:2 bucket.
     make_synthetic(str(tmp_path), 'A', 6, sizes=((64, 64), (64, 192), (400, 64)))
+    buckets = {'free': {'resolutions': [64]}, 'ar': {'resolutions': [64], 'ar_buckets': [0.5, 1.0, 2.0]},
+               'sized': {'size_buckets': [[64, 64, 1], [96, 48, 1], [48, 96, 1]]}}[mode]
 
     def plan(**top):
-        ds = ds_config(tmp_path, {'resolutions': [64], **top}, [{'path': 'A'}])
+        ds = ds_config(tmp_path, {**buckets, **top}, [{'path': 'A'}])
         cache(ds, spec)
         return load_plan(ds.directories[0], spec).meta['counts']
     c = plan()     # default limit: 4
     assert c['items'] == 4 and c['skipped_by_reason'] == {'extreme_ar': 2} and c['skipped_entries'] == 2
     log.reset()
     # Changing the limit only rebuilds the plan: no latents are encoded again.
-    c = plan(free_ar_max_ratio=2)
-    assert c['items'] == 2 and c['skipped_by_reason'] == {'extreme_ar': 4}
-    c = plan(free_ar_max_ratio=math.inf)
-    assert c['items'] == 6 and c['skipped_by_reason'] == {}
-    assert not log.counts()
+    for limit, skipped in ((4, 2), (3, 2), (2.9, 4), (math.inf, 0)):
+        c = plan(skip_ar_above=limit)
+        assert c['items'] == 6 - skipped, limit
+        assert c['skipped_by_reason'] == ({'extreme_ar': skipped} if skipped else {}), limit
+    assert not log.items('latent')
 
 
 @pytest.mark.video

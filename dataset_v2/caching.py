@@ -186,7 +186,8 @@ def _chunks(a, n=ITEM_CHUNK):
 class Prepared:
     store: str
     key: bytes
-    shape: tuple
+    shape: tuple                    # target (w, h, frames)
+    src_size: tuple                 # the item's own (w, h)
     pixels: torch.Tensor | None = None
     audio: torch.Tensor | None = None
     mask: torch.Tensor | None = None
@@ -227,6 +228,7 @@ def process_media_item(row, entries, spec, reader, store) -> list:
         probe = (pixel_space and sm.probe_from_hints()) or sm.probe()
     except Exception as e:
         return [Skipped(store, k, describe_error(e), row.path) for k, _ in entries]
+    src_size = (probe.w, probe.h)
     for key, rule in entries:
         a = rule.assign(probe.w, probe.h, probe.frames, probe.is_video)
         if isinstance(a, str):
@@ -236,11 +238,12 @@ def process_media_item(row, entries, spec, reader, store) -> list:
             if pixel_space:
                 if row.mask:
                     sm.mask((a.w, a.h))       # validates the mask size
-                out.append(Prepared(store, key, a.shape, is_video=row.is_video, has_mask=bool(row.mask)))
+                out.append(Prepared(store, key, a.shape, src_size, is_video=row.is_video,
+                                    has_mask=bool(row.mask)))
             else:
                 mt = preprocess_item(row, a.shape, spec, reader, rule.clip_mode, media=sm)
-                out.append(Prepared(store, key, a.shape, mt.pixels, mt.audio, mt.mask, mt.refs, row.is_video,
-                                    mt.mask is not None))
+                out.append(Prepared(store, key, a.shape, src_size, mt.pixels, mt.audio, mt.mask, mt.refs,
+                                    row.is_video, mt.mask is not None))
         except Exception as e:
             out.append(Skipped(store, key, describe_error(e), row.path))
     return out
@@ -463,7 +466,7 @@ class RankRunner:
                 if isinstance(r, Skipped):
                     w.append_skipped(r.key, r.reason, {'path': r.path})
                 elif r.pixels is None:
-                    w.append(r.key, None, *r.shape, has_mask=r.has_mask)
+                    w.append(r.key, None, *r.shape, has_mask=r.has_mask, src_size=r.src_size)
                 else:
                     qk = (tuple(r.pixels.shape), tuple(tuple(x.shape) for x in r.refs))
                     queues[qk].append(r)
@@ -492,7 +495,8 @@ class RankRunner:
         for p, rec in zip(batch, recs):
             if p.mask is not None:
                 rec['mask'] = p.mask
-            self.writer(p.store).append(p.key, records.encode(rec), *p.shape, has_mask=p.mask is not None)
+            self.writer(p.store).append(p.key, records.encode(rec), *p.shape, has_mask=p.mask is not None,
+                                        src_size=p.src_size)
 
     # -------------------------------------------------- text encoder passes
     def _sample_keys(self, store):

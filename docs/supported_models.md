@@ -200,7 +200,7 @@ This model appears more sensitive to fp8 / quantization than most models. float8
 
 float8_e5m2 is also the only fp8 datatype that works for inference (as of this writing). But beware, in ComfyUI, **LoRAs don't work well when applied on a float8_e5m2 model**. The generated images are very noisy. I guess the stochastic rounding when merging the LoRA weights with this datatype just introduces too much noise. This issue doesn't affect training because the LoRA weights are separate and not merged during training. TLDR: you can use ```transformer_dtype = 'float8_e5m2'``` for training LoRAs for the 14B, but don't use fp8 on this model when applying LoRAs in ComfyUI. UPDATE: LoRAs will work fine for inference using GGUF model weights, because in that case the LoRAs aren't merged into the quantized weights.
 
-Aspect-ratio bucketing can be turned off with any micro-batch size: leave out all of `min_ar`, `max_ar`, `num_ar_buckets` and `ar_buckets` in the dataset config. Images then keep their own aspect ratio, and images of different shapes (but the same resolution) are trained together. This is somewhat slower than same-size batches. Images more extreme than 4:1 are skipped by default (`free_ar_max_ratio`).
+Aspect-ratio bucketing can be turned off with any micro-batch size: leave out all of `min_ar`, `max_ar`, `num_ar_buckets` and `ar_buckets` in the dataset config. Images then keep their own aspect ratio, and images of different shapes (but the same resolution) are trained together. This is somewhat slower than same-size batches. Images more extreme than 4:1 are skipped by default (`skip_ar_above`).
 
 Cosmos-Predict2 LoRAs are saved in ComfyUI format.
 
@@ -440,7 +440,7 @@ Notes:
 
 Text embeddings are cached by default. With `cache_text_embeddings = false` in `[model]`, the text encoder runs at training time on each batch's captions instead, which is what the dataset's `caption_fn` needs (see [dataset_v2.md](dataset_v2.md)). It costs some speed and memory (the text encoder stays on the GPU).
 
-Aspect-ratio bucketing can be turned off with any micro-batch size: leave out all of `min_ar`, `max_ar`, `num_ar_buckets` and `ar_buckets` in the dataset config. Images then keep their own aspect ratio, and images of different shapes (but the same resolution) are trained together. This is somewhat slower than same-size batches. Images more extreme than 4:1 are skipped by default (`free_ar_max_ratio`).
+Aspect-ratio bucketing can be turned off with any micro-batch size: leave out all of `min_ar`, `max_ar`, `num_ar_buckets` and `ar_buckets` in the dataset config. Images then keep their own aspect ratio, and images of different shapes (but the same resolution) are trained together. This is somewhat slower than same-size batches. Images more extreme than 4:1 are skipped by default (`skip_ar_above`).
 
 Anima LoRAs are saved in ComfyUI format.
 
