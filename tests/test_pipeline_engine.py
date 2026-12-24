@@ -179,7 +179,7 @@ def _run_reference_steps(layers_fn, steps_mbs, lr=1e-2, max_norm=1.0, ckpt_mode=
     grad_norms = []
     for mbs in steps_mbs:
         losses.append(engine.train_batch(mbs, num_micro_batches=len(mbs)))
-        grad_norms.append(engine._last_grad_norm)
+        grad_norms.append(engine.last_grad_norm)
     eval_loss = engine.eval_batch(steps_mbs[0], num_micro_batches=len(steps_mbs[0]))
     flat_params = [p.detach().clone() for p in stage.parameters()]
     return losses, grad_norms, eval_loss, flat_params
@@ -290,7 +290,7 @@ def _pipeline_equiv_worker(rank, world_size, num_stages, gas, ckpt_mode, freeze_
         local_mbs = mbs if (grid.is_first_stage or grid.is_last_stage) else None
         loss = engine.train_batch(local_mbs, num_micro_batches=gas)
         assert loss == pytest.approx(ref_losses[step_idx], rel=1e-5, abs=1e-5)
-        assert engine._last_grad_norm == pytest.approx(ref_norms[step_idx], rel=1e-5, abs=1e-5)
+        assert engine.last_grad_norm == pytest.approx(ref_norms[step_idx], rel=1e-5, abs=1e-5)
 
     eval_mbs = steps_mbs[0] if (grid.is_first_stage or grid.is_last_stage) else None
     eval_loss = engine.eval_batch(eval_mbs, num_micro_batches=gas)
@@ -366,7 +366,7 @@ def _dp_hybrid_worker(rank, world_size, num_stages, gas_per_rank, ref_losses, re
         local_mbs = my_mbs if (grid.is_first_stage or grid.is_last_stage) else None
         loss = engine.train_batch(local_mbs, num_micro_batches=gas_per_rank)
         assert loss == pytest.approx(ref_losses[step_idx], rel=1e-5, abs=1e-5)
-        assert engine._last_grad_norm == pytest.approx(ref_norms[step_idx], rel=1e-5, abs=1e-5)
+        assert engine.last_grad_norm == pytest.approx(ref_norms[step_idx], rel=1e-5, abs=1e-5)
 
     all_layers = _build_layers(d=8, num_blocks=4, seed=123)
     start, stop = stage.parts[grid.stage_id], stage.parts[grid.stage_id + 1]
@@ -524,7 +524,7 @@ def _nccl_dp_pp_worker(rank, world_size, device, num_stages, gas_per_rank, ckpt_
         local_mbs = my_mbs if (grid.is_first_stage or grid.is_last_stage) else None
         loss = engine.train_batch(local_mbs, num_micro_batches=gas_per_rank)
         assert loss == pytest.approx(ref_losses[step_idx], rel=1e-4, abs=1e-4)
-        assert engine._last_grad_norm == pytest.approx(ref_norms[step_idx], rel=1e-4, abs=1e-4)
+        assert engine.last_grad_norm == pytest.approx(ref_norms[step_idx], rel=1e-4, abs=1e-4)
 
     all_eval = _make_dynamic_micro_batches(dp_size * gas_per_rank, d=8, seed=0)
     my_eval = all_eval[grid.dp_rank * gas_per_rank : (grid.dp_rank + 1) * gas_per_rank]
@@ -613,18 +613,18 @@ def _nccl_generic_optim_pp_worker(rank, world_size, device, ckpt_root):
         layers = _build_layers(d=8, num_blocks=4, seed=seed)
         stage = StageModule(layers, grid, partition_method='uniform').to(device)
         trainable = [p for p in stage.parameters() if p.requires_grad]
-        opt = GenericOptim(trainable, lr=1e-2, betas=(0.9, 0.99), weight_decay=0.0, pp_group=grid.pp_group)
+        opt = GenericOptim(trainable, lr=1e-2, betas=(0.9, 0.99), weight_decay=0.0)
         return stage, opt, TrainEngine(
             stage_module=stage, grid=grid, loss_fn=scale_gradient(_loss_fn),
             gradient_accumulation_steps=gas, gradient_clipping=1.0,
             device=device, optimizer=opt,
         )
 
-    _, opt1, eng1 = make_engine(seed=123)
+    _, _, eng1 = make_engine(seed=123)
     for mbs in steps_mbs[:2]:
         loss = eng1.train_batch(mbs, num_micro_batches=gas)
         assert torch.isfinite(torch.tensor(loss))
-        assert opt1._grad_norm >= 0.0
+        assert eng1.last_grad_norm > 0.0
     eng1.save_checkpoint(ckpt_root, step=2, client_state={'step': 2})
 
     _, opt2, eng2 = make_engine(seed=999)

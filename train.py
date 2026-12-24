@@ -237,14 +237,11 @@ def get_prodigy_d(optimizer):
 
 
 def _get_automagic_lrs(optimizer):
-    lrs = []
-    for group in optimizer.param_groups:
-        for p in group['params']:
-            state = optimizer.state[p]
-            lr = optimizer._get_lr(group, state)
-            lrs.append(lr)
-    lrs = torch.stack(lrs)
-    return lrs, lrs.mean()
+    """The mean learning rate of each parameter that automagic has updated, or None if there are none."""
+    lrs = [state['avg_lr'].float() for state in optimizer.state.values() if 'avg_lr' in state]
+    if len(lrs) == 0:
+        return None
+    return torch.stack([lr.to(lrs[0].device) for lr in lrs])
 
 
 def _current_lr(optimizer):
@@ -466,34 +463,7 @@ if __name__ == '__main__':
             import pytorch_optimizer
             klass = getattr(pytorch_optimizer, optim_type)
 
-        if optim_type_lower == 'genericoptim':
-            kwargs['compile'] = config['compile']
-            kwargs['pp_group'] = grid.pp_group
-            new_param_groups = []
-            param_groups = model.get_param_groups(model_parameters)
-            for pg in param_groups:
-                params = pg.pop('params')
-                params_2d = []
-                params_other = []
-                for p in params:
-                    if p.ndim == 2:
-                        params_2d.append(p)
-                    else:
-                        params_other.append(p)
-                pg_2d = pg.copy()
-                pg_2d['params'] = params_2d
-                if kwargs.get('second_moment_type', None) == 'sn':
-                    pg_2d['subset_size'] = 'heuristics'
-                for key in ('rank', 'proj_type', 'update_proj_gap'):
-                    if key in kwargs:
-                        pg_2d[key] = kwargs.pop(key)
-                new_param_groups.append(pg_2d)
-                pg_other = pg
-                pg_other['params'] = params_other
-                new_param_groups.append(pg_other)
-            param_groups = new_param_groups
-        else:
-            param_groups = model.get_param_groups(model_parameters)
+        param_groups = model.get_param_groups(model_parameters)
 
         # split weight decay and no weight decay params
         new_param_groups = []
@@ -511,10 +481,11 @@ if __name__ == '__main__':
             pg_no_wd['params'] = params_no_wd
             pg_no_wd['weight_decay'] = 0
             if optim_type_lower == 'genericoptim':
-                # If we aren't using weight decay, don't use Muon either (handles LLM adapter embed properly)
+                # If we aren't using weight decay, don't use Muon etc. either (handles LLM adapter embed properly)
                 pg_no_wd['muon'] = False
                 pg_no_wd['adamuon'] = False
                 pg_no_wd['normuon'] = False
+                pg_no_wd['sinkhorn'] = False
             if len(params_wd) > 0:
                 new_param_groups.append(pg)
             if len(params_no_wd) > 0:
@@ -616,20 +587,17 @@ if __name__ == '__main__':
 
         if is_main_process() and step % config['logging_steps'] == 0:
             tb_writer.add_scalar('train/loss', loss, x_axis)
-            if hasattr(optimizer, '_grad_norm'):
-                tb_writer.add_scalar('train/grad_norm', optimizer._grad_norm, x_axis)
+            tb_writer.add_scalar('train/grad_norm', engine.last_grad_norm, x_axis)
             if wandb_enable:
-                wandb.log({'train/loss': loss, 'step': x_axis})
-                if hasattr(optimizer, '_grad_norm'):
-                    wandb.log({'train/grad_norm': optimizer._grad_norm, 'step': x_axis})
+                wandb.log({'train/loss': loss, 'train/grad_norm': engine.last_grad_norm, 'step': x_axis})
             if optimizer.__class__.__name__ == 'Prodigy':
                 prodigy_d = get_prodigy_d(optimizer)
                 tb_writer.add_scalar('train/prodigy_d', prodigy_d, x_axis)
             if optimizer.__class__.__name__ in ('Automagic', 'GenericOptim'):
-                lrs, avg_lr = _get_automagic_lrs(optimizer)
-                if avg_lr > 0:
+                lrs = _get_automagic_lrs(optimizer)
+                if lrs is not None:
                     tb_writer.add_histogram('train/automagic_lrs', lrs, x_axis)
-                    tb_writer.add_scalar('train/automagic_avg_lr', avg_lr, x_axis)
+                    tb_writer.add_scalar('train/automagic_avg_lr', lrs.mean(), x_axis)
 
         if (config['eval_every_n_steps'] and step % config['eval_every_n_steps'] == 0) or (finished_epoch and config['eval_every_n_epochs'] and epoch % config['eval_every_n_epochs'] == 0):
             evaluate(model, engine, eval_dataloaders, tb_writer, x_axis, config['eval_gradient_accumulation_steps'], disable_block_swap_for_eval)

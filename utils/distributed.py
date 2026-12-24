@@ -194,11 +194,15 @@ def all_reduce_grads(
         flush()
 
 
-def clip_grad_norm_(parameters, max_norm: float, grid: ProcessGrid, device: torch.device) -> float:
-    """Compute global L2 gradient norm across all pipeline stages and clip gradients in place.
+def clip_grad_norm_(
+    parameters, max_norm: float, grid: ProcessGrid, device: torch.device, ignore_invalid: bool = False,
+) -> float:
+    """Compute global L2 gradient norm across all pipeline stages and clip gradients in place (if max_norm > 0).
 
     Safe when a pipeline stage owns zero trainable parameters (contributes 0 to the PP all-reduce) or when
     gradients span multiple devices (e.g. CPU + CUDA under block swapping).
+    With `ignore_invalid`, gradients containing Inf or NaN don't count toward the norm and are left as they are, for an
+    optimizer that skips them. Otherwise a single one makes the norm invalid, and clipping then ruins every gradient.
     Returns the pre-clip global L2 norm as a Python float.
     """
     grads = [p.grad for p in parameters if p.requires_grad and p.grad is not None]
@@ -207,8 +211,13 @@ def clip_grad_norm_(parameters, max_norm: float, grid: ProcessGrid, device: torc
         by_device[g.device].append(g)
 
     sq_norm = torch.zeros((), dtype=torch.float32, device=device)
-    for dev_grads in by_device.values():
-        sq_norm.add_(torch.stack([g.detach().float().pow(2).sum() for g in dev_grads]).sum().to(device))
+    for dev, dev_grads in by_device.items():
+        sq_norms = torch.stack([g.detach().float().pow(2).sum() for g in dev_grads])
+        if ignore_invalid:
+            valid = torch.isfinite(sq_norms).tolist()
+            by_device[dev] = [g for g, v in zip(dev_grads, valid) if v]
+            sq_norms = sq_norms.nan_to_num(nan=0.0, posinf=0.0)
+        sq_norm.add_(sq_norms.sum().to(device))
 
     if grid.is_pipe_parallel and grid.pp_group is not None:
         dist.all_reduce(sq_norm, op=dist.ReduceOp.SUM, group=grid.pp_group)
@@ -217,7 +226,7 @@ def clip_grad_norm_(parameters, max_norm: float, grid: ProcessGrid, device: torc
     if max_norm > 0 and grads:
         clip_coef = torch.clamp(max_norm / (total_norm + 1e-6), max=1.0)
         for dev, dev_grads in by_device.items():
-            coef = clip_coef.to(dev)
-            torch._foreach_mul_(dev_grads, coef)
+            if dev_grads:
+                torch._foreach_mul_(dev_grads, clip_coef.to(dev))
 
     return total_norm.item()

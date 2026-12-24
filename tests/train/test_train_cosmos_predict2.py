@@ -125,6 +125,7 @@ def train_and_resume(
     run_dir = only_run_dir(config['output_dir'])
     scalars = read_scalars(run_dir)
     check_finite_series(scalars, 'train/loss', range(1, RESUMED_RUN_STEPS + 1))
+    check_finite_series(scalars, 'train/grad_norm', range(1, RESUMED_RUN_STEPS + 1))
     # Epochs 1 and 2 finish at steps 2 and 4, one in each run.
     check_finite_series(scalars, 'train/epoch_loss', [1, 2])
     # Eval before the first step (not again on resume), then every EVAL_EVERY steps.
@@ -144,6 +145,16 @@ def train_and_resume(
 @pytest.mark.parametrize('variant', ['cosmos_predict2', 'anima'])
 def test_train_and_resume(tmp_path, variant, adapter):
     train_and_resume(tmp_path, variant, adapter)
+
+
+@pytest.mark.parametrize('adapter, options', [
+    ('lora', {'second_moment_type': 'factored'}),
+    ('full', {'muon': True, 'cpu_offload': True}),
+    ('full', {'sinkhorn': True, 'automagic': True}),
+], ids=['factored', 'muon_offload', 'sinkhorn_automagic'])
+def test_train_and_resume_generic_optim(tmp_path, adapter, options):
+    optimizer = {'type': 'GenericOptim', 'lr': 1e-4, 'weight_decay': 0.01} | options
+    train_and_resume(tmp_path, 'anima', adapter, extra_config={'optimizer': optimizer, 'gradient_clipping': 0})
 
 
 def test_fails_without_cache(tmp_path):

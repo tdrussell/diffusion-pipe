@@ -608,7 +608,7 @@ class TrainEngine:
         self.optimizer = optimizer
         self.lr_scheduler = lr_scheduler
         self.activation_checkpointing = activation_checkpointing
-        self._last_grad_norm = None
+        self.last_grad_norm = None  # global gradient norm of the last step, before clipping
 
     @property
     def is_pipe_parallel(self) -> bool:
@@ -758,10 +758,11 @@ class TrainEngine:
         params = list(self.stage_module.parameters())
         all_reduce_grads(params, self.grid, device=self.device)
 
-        if self.gradient_clipping > 0:
-            self._last_grad_norm = clip_grad_norm_(params, self.gradient_clipping, self.grid, self.device)
-        else:
-            self._last_grad_norm = None
+        # Also computes the norm (for logging) when clipping is off.
+        self.last_grad_norm = clip_grad_norm_(
+            params, self.gradient_clipping, self.grid, self.device,
+            ignore_invalid=getattr(self.optimizer, 'skip_invalid_grads', False),
+        )
 
         self.optimizer.step()
         if self.lr_scheduler is not None:
