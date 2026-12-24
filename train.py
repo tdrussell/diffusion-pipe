@@ -568,17 +568,23 @@ if __name__ == '__main__':
     num_steps = 0
     empty_cuda_cache()
     while True:
-        step_start = time.time()
+        step_start = time.monotonic()
         micro_batches = preload_micro_batches(train_dataloader, engine)
         loss = engine.train_batch(micro_batches)
-        step_time = time.time() - step_start
-        examples += train_dataloader.last_global_batch_size
+        step_time = time.monotonic() - step_start
+        step_examples = train_dataloader.last_global_batch_size
+        examples += step_examples
         epoch_loss += loss
         num_steps += 1
         train_dataloader.sync_epoch()
 
         if is_main_process() and steps_per_print and step % steps_per_print == 0:
-            print(f'step={step}, loss={loss:.4f}, lr={_current_lr(optimizer):.3e}, step_time={step_time:.2f}s', flush=True)
+            examples_per_sec = step_examples / step_time if step_time > 0 else 0.0
+            print(
+                f'step={step}, loss={loss:.4f}, lr={_current_lr(optimizer):.3e}, '
+                f'step_time={step_time:.2f}s, examples/s={examples_per_sec:.2f}',
+                flush=True,
+            )
 
         new_epoch, checkpointed, saved = saver.process_epoch(epoch, step, examples)
         finished_epoch = new_epoch != epoch
