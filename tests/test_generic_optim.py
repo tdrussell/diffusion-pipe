@@ -1,4 +1,4 @@
-"""Tests for optimizers/generic_optim.py and optimizers/matrix_transforms.py, on small random matrices.
+"""Tests for optimizers/generic_optim.py and the modules it uses, on small random matrices.
 
 They run on the GPU if there is one, otherwise on the CPU. The offloading tests need a GPU.
 """
@@ -8,7 +8,9 @@ import copy
 import pytest
 import torch
 
-from optimizers.generic_optim import MATRIX_METHODS, GenericOptim, stochastic_round_to_bfloat16
+from optimizers import elementwise, generic_optim
+from optimizers.elementwise import Hyperparams
+from optimizers.generic_optim import MATRIX_METHODS, GenericOptim
 from optimizers.matrix_transforms import polar_express, sr_sinkhorn, zeropower_via_newtonschulz5
 from utils.distributed import clip_grad_norm_
 
@@ -33,13 +35,6 @@ METHODS = {
 }
 all_methods = pytest.mark.parametrize('kwargs', METHODS.values(), ids=METHODS.keys())
 all_dtypes = pytest.mark.parametrize('dtype', DTYPES, ids=['float32', 'bfloat16'])
-
-
-@pytest.fixture(autouse=True)
-def allow_recompiles():
-    # The matrix transforms are compiled, and the tests call them with many more kinds of input than one training run.
-    with torch._dynamo.config.patch(recompile_limit=100):
-        yield
 
 
 def make_param(*shape, dtype=torch.float32, seed=0):
@@ -136,14 +131,15 @@ def test_momentum_is_the_ema_of_the_gradient(kwargs, dtype):
         return
     expected = torch.zeros_like(p)
     for grad in grads:
-        expected.mul_(0.9).add_(grad, alpha=1.0 - 0.9)
-    assert torch.equal(optimizer.state[p]['exp_avg'], expected)
+        expected.copy_(expected.float() * 0.9 + grad.float() * 0.1)
+    # Not equal: the kernels use fused multiply-add, which can round differently.
+    torch.testing.assert_close(optimizer.state[p]['exp_avg'], expected, rtol=0.0, atol=0.02 if dtype == torch.bfloat16 else 1e-6)
 
 
 @pytest.mark.parametrize('transform', [zeropower_via_newtonschulz5, polar_express, sr_sinkhorn])
 @all_dtypes
 def test_matrix_transforms_keep_their_input(transform, dtype):
-    x = make_param(48, 64, dtype=dtype).detach()
+    x = make_param(2, 48, 64, dtype=dtype).detach()
     before = x.clone()
     transform(x)
     assert torch.equal(x, before)
@@ -152,14 +148,35 @@ def test_matrix_transforms_keep_their_input(transform, dtype):
 @pytest.mark.parametrize('transform', [zeropower_via_newtonschulz5, polar_express])
 @pytest.mark.parametrize('shape', [(32, 256), (256, 32)], ids=str)
 def test_orthogonalization(transform, shape):
-    singular_values = torch.linalg.svdvals(transform(make_param(*shape).detach()).float())
+    x = make_param(3, *shape).detach()
+    result = transform(x).float()
+    singular_values = torch.linalg.svdvals(result)
     assert singular_values.min() > 0.6 and singular_values.max() < 1.3
+    # The same singular vectors: for an orthogonal Q close to the polar factor of x, Q^T x is close to symmetric.
+    u, _, vh = torch.linalg.svd(x, full_matrices=False)
+    cosine = torch.nn.functional.cosine_similarity(result.flatten(1), (u @ vh).flatten(1))
+    assert cosine.min() > 0.98
 
 
 def test_sinkhorn_normalizes_rows_and_columns():
-    x = sr_sinkhorn(make_param(48, 64).detach() * 0.01)
-    torch.testing.assert_close(x.pow(2).mean(dim=0), torch.ones(64, device=DEVICE), rtol=0.02, atol=0)
-    torch.testing.assert_close(x.pow(2).mean(dim=1), torch.ones(48, device=DEVICE), rtol=0.02, atol=0)
+    x = sr_sinkhorn(make_param(3, 48, 64).detach() * 0.01)
+    torch.testing.assert_close(x.pow(2).mean(dim=1), torch.ones(3, 64, device=DEVICE), rtol=0.02, atol=0)
+    torch.testing.assert_close(x.pow(2).mean(dim=2), torch.ones(3, 48, device=DEVICE), rtol=0.02, atol=0)
+
+
+def test_sinkhorn_matches_rescaling_the_matrix():
+    for shape in [(48, 64), (64, 48)]:
+        for scale in (1.0, 1e-6, 1e-12):  # the small ones are affected by the stability floor
+            x = make_param(1, *shape).detach() * scale
+            x[0, 7] *= 1e-6
+            x[0, 3] = 0.0
+            x[0, :, 5] = 0.0
+            expected = x[0].clone()
+            first = 0 if shape[0] > shape[1] else 1
+            for dim in (first, 1 - first) * 5:
+                size = shape[dim]
+                expected *= size**0.5 / expected.norm(dim=dim, keepdim=True).clamp_min(size**-0.5)
+            torch.testing.assert_close(sr_sinkhorn(x)[0], expected, rtol=1e-4, atol=1e-6)
 
 
 @pytest.mark.parametrize('kwargs, state_key', [
@@ -184,18 +201,97 @@ def test_second_moment_with_bfloat16_params(kwargs, state_key):
 
 
 def test_stochastic_rounding():
-    generator = torch.Generator(DEVICE).manual_seed(0)
     # A quarter of the way between two neighboring bfloat16 numbers.
     low, high = 1.0, 1.0 + 2**-7
     x = torch.full((100_000,), low + 2**-9, device=DEVICE)
     for sign in (1, -1):
-        rounded = stochastic_round_to_bfloat16(sign * x, generator)
-        assert rounded.dtype == torch.bfloat16
-        assert set((sign * rounded).tolist()) == {low, high}
-        assert ((sign * rounded) == high).float().mean().item() == pytest.approx(0.25, abs=0.01)
+        for seed in (0, 123456789, 2**32 - 1):
+            rounded = torch.empty_like(x, dtype=torch.bfloat16)
+            elementwise.store_(rounded, sign * x, seed)
+            assert set((sign * rounded).tolist()) == {low, high}
+            assert ((sign * rounded) == high).float().mean().item() == pytest.approx(0.25, abs=0.01)
     exact = make_param(100, 100, dtype=torch.bfloat16).detach()
     exact[0, 0] = 0.0
-    assert torch.equal(stochastic_round_to_bfloat16(exact.float(), generator), exact)
+    rounded = torch.empty_like(exact)
+    elementwise.store_(rounded, exact.float(), 1)
+    assert torch.equal(rounded, exact)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(DEVICE.type != 'cuda' or elementwise.triton is None, reason='needs a GPU and Triton')
+@all_dtypes
+@pytest.mark.parametrize('has_exp_avg', [True, False])
+@pytest.mark.parametrize('has_exp_avg_sq', [True, False])
+@pytest.mark.parametrize('has_automagic', [True, False])
+def test_triton_kernels_match_pytorch(monkeypatch, dtype, has_exp_avg, has_exp_avg_sq, has_automagic):
+    hp = Hyperparams(
+        lr=1e-2, weight_decay=0.1, eps=1e-3, beta1=0.9, beta1_weight=0.1, beta2=0.99, beta2_weight=0.01,
+        exp_avg_correction=1.5, denominator_correction=1.2, lr_bump=1e-3, lr_decrease=2e-3, min_lr=1e-3, max_lr=1e-2,
+        polarity_from_exp_avg=has_exp_avg,
+    )
+
+    def run():
+        # The last block of elements isn't full.
+        shape = (3, 1000)
+        p, grad, exp_avg, shift, direction = (make_param(*shape, dtype=dtype, seed=i).detach() for i in range(5))
+        exp_avg_sq = make_param(*shape, dtype=dtype, seed=5).detach().abs()
+        automagic_lr = make_param(*shape, dtype=dtype, seed=6).detach() * 5e-3
+        direction32 = direction.float()
+        shift = shift * 1e-3 if dtype == torch.bfloat16 else None
+        exp_avg = exp_avg if has_exp_avg else None
+        automagic_lr = automagic_lr if has_automagic else None
+        seed = 2**32 - 5
+        elementwise.adam_step_(p, grad, exp_avg, exp_avg_sq if has_exp_avg_sq else None, automagic_lr, shift, hp, seed)
+        elementwise.momentum_step_(grad, exp_avg, automagic_lr, hp, seed + 1)
+        elementwise.normalize_by_second_moment_(direction32, exp_avg_sq, hp, seed + 2)
+        elementwise.apply_direction_(p, direction, automagic_lr, shift, hp, 0.5)
+        elementwise.apply_direction_(p, direction32, automagic_lr, shift, hp, 0.5)
+        total = p.float() if shift is None else p.float() + shift.float()
+        return [t for t in (total, exp_avg, exp_avg_sq, automagic_lr, direction32) if t is not None]
+
+    results = run()
+    monkeypatch.setattr(elementwise, '_use_triton', lambda *tensors: False)
+    for result, expected in zip(results, run(), strict=True):
+        # The same up to float32 precision, but that can change which way a few elements are rounded to bfloat16.
+        difference = (result.float() - expected.float()).abs()
+        tolerance = 1e-5 * expected.float().abs() + 1e-6
+        if dtype == torch.float32:
+            assert (difference <= tolerance).all()
+        else:
+            assert (difference <= tolerance).float().mean() > 0.95
+            assert (difference <= 0.02 * expected.float().abs() + 1e-3).all()
+
+
+@all_methods
+@all_dtypes
+@pytest.mark.parametrize('max_batch_numel', [1, 48 * 64 * 3, 2**30], ids=['single', 'some', 'all'])
+def test_batches_do_not_mix_parameters(monkeypatch, kwargs, dtype, max_batch_numel):
+    """Each parameter is updated as if it were the only one."""
+    monkeypatch.setattr(generic_optim, 'MAX_BATCH_NUMEL', max_batch_numel)
+    shapes = [(48, 64), (64, 48), (48, 64), (64,), (48, 64), (2, 48, 64), (48, 64), (8, 64), (48, 64), (2, 48, 64)]
+    params = [make_param(*shape, dtype=dtype, seed=i) for i, shape in enumerate(shapes)]
+    before = [p.detach().float().clone() for p in params]
+    grads = [make_grads(p, 3, seed=100 + i, scale=0.5**i) for i, p in enumerate(params)]
+    options = dict(lr=1e-2, eps=1e-15, lr_bump=1e-3, max_lr=1e-2) | kwargs
+    optimizer = GenericOptim(params, **options)
+    for step in range(3):
+        for p, g in zip(params, grads):
+            p.grad = g[step].clone()
+        optimizer.step()
+
+    def total_update(optimizer, p, before):
+        shift = optimizer.state[p].get('shift')
+        return p.detach().float() - before + (0 if shift is None else shift.float())
+
+    for i, (p, shape) in enumerate(zip(params, shapes)):
+        single = make_param(*shape, dtype=dtype, seed=i)
+        single_optimizer = GenericOptim([single], **options)
+        run_steps(single_optimizer, single, grads[i])
+        expected = total_update(single_optimizer, single, before[i])
+        # Orthogonalization in bfloat16 and stochastic rounding differ a bit. In its first steps, AdaMuon divides elements by
+        # about their own size, so it amplifies that for the ones near 0.
+        tolerance = 0.15 if kwargs.get('adamuon') else 0.03
+        assert (total_update(optimizer, p, before[i]) - expected).norm() < tolerance * expected.norm()
 
 
 @pytest.mark.parametrize('kwargs', [{}, {'adamuon': True}, {'automagic': True}], ids=str)

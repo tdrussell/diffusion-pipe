@@ -1,9 +1,8 @@
 """Matrix transforms that GenericOptim turns momentum into an update direction with.
 
-None of these modify their inputs: the input is often the optimizer's momentum buffer itself.
+They all work on batches of matrices, (batch, rows, cols): with many small matrices of the same shape (LoRAs), that is many
+times faster than one by one. None of them modify their input.
 """
-
-import math
 
 import torch
 
@@ -21,8 +20,6 @@ POLAR_EXPRESS_COEFFS = [
 ]
 
 
-# Taken from https://github.com/KellerJordan/Muon
-@torch.compile(dynamic=True, fullgraph=True)
 def zeropower_via_newtonschulz5(G: torch.Tensor) -> torch.Tensor:
     """
     Newton-Schulz iteration to compute the zeroth power / orthogonalization of G. We opt to use a
@@ -32,69 +29,48 @@ def zeropower_via_newtonschulz5(G: torch.Tensor) -> torch.Tensor:
     on the interval. This iteration therefore does not produce UV^T but rather something like US'V^T
     where S' is diagonal with S_{ii}' ~ Uniform(0.5, 1.5), which turns out not to hurt model
     performance at all relative to UV^T, where USV^T = G is the SVD.
+
+    Taken from https://github.com/KellerJordan/Muon
     """
-    assert G.ndim >= 2 # batched Muon implementation by @scottjmaddox, and put into practice in the record by @YouJiacheng
-    a, b, c = (3.4445, -4.7750,  2.0315)
-    X = G.bfloat16()
-    if G.size(-2) > G.size(-1):
-        X = X.mT
-
-    # Ensure spectral norm is at most 1
-    X = X / (X.norm(dim=(-2, -1), keepdim=True) + 1e-7)
-    # Perform the NS iterations
-    for _ in range(NS_STEPS):
-        A = X @ X.mT
-        B = b * A + c * A @ A # quintic computation strategy adapted from suggestion by @jxbz, @leloykun, and @YouJiacheng
-        X = a * X + B @ X
-
-    if G.size(-2) > G.size(-1):
-        X = X.mT
-    return X
+    return _odd_polynomial_iteration(G, 1.0, 1e-7, [(3.4445, -4.7750, 2.0315)] * NS_STEPS)
 
 
-@torch.compile(dynamic=True, fullgraph=True)
 def polar_express(G: torch.Tensor) -> torch.Tensor:
     """
     Polar Express Sign Method: https://arxiv.org/pdf/2505.16932
     by Noah Amsel, David Persson, Christopher Musco, Robert M. Gower.
     """
-    X = G.bfloat16()
-    if G.size(-2) > G.size(-1):
-        X = X.mT
+    return _odd_polynomial_iteration(G, 1 + 2e-2, 1e-6, POLAR_EXPRESS_COEFFS)
 
+
+def _odd_polynomial_iteration(G, safety_factor, eps, coeffs):
+    """Apply X = a X + b (X X^T) X + c (X X^T)^2 X for each (a, b, c), in bfloat16."""
     # Ensure spectral norm is at most 1
-    X = X / (X.norm(dim=(-2, -1), keepdim=True) * (1 + 2e-2) + 1e-6)
-
-    # Allocate buffers
-    X = X.contiguous()
-    C = torch.empty_like(X)
-
-    aX_plus_BX = torch.baddbmm if X.ndim > 2 else torch.addmm
-    for a, b, c in POLAR_EXPRESS_COEFFS:
-        A = X @ X.mT
-        B = b * A + c * A @ A
-        aX_plus_BX(X, B, X, beta=a, out=C)  # C = a * X + B @ X
-        X, C = C, X  # Swap references to avoid unnecessary copies
-
-    if G.size(-2) > G.size(-1):
-        X = X.mT
+    norm = torch.linalg.vector_norm(G, dim=(-2, -1), keepdim=True, dtype=torch.float32)
+    X = G.bfloat16() / (norm * safety_factor + eps).bfloat16()
+    tall = X.size(-2) > X.size(-1)
+    out = torch.empty_like(X)
+    for a, b, c in coeffs:
+        # The same polynomial with X^T X on the right, if that is the smaller one.
+        A = torch.bmm(X.mT, X) if tall else torch.bmm(X, X.mT)
+        B = torch.baddbmm(A, A, A, beta=b, alpha=c)  # b A + c A^2
+        torch.baddbmm(X, *((X, B) if tall else (B, X)), beta=a, out=out)
+        X, out = out, X
     return X
 
 
-def normuon_scale(update: torch.Tensor, second_moment: torch.Tensor, red_dim: int) -> torch.Tensor:
+def normuon_scale(update: torch.Tensor, second_moment: torch.Tensor) -> torch.Tensor:
     """NorMuon variance reduction: divide each row (or column) of the orthogonalized update by the root of its second
     moment, then rescale so that the norm of the whole matrix doesn't change.
 
-    `second_moment` holds the running mean of update**2 along red_dim, already including this update.
+    `second_moment` holds the running mean of update**2 of each row or column, already including this update.
     """
     scaled = update * second_moment.clamp_min(1e-10).rsqrt()
-    norm = update.norm(dim=(-2, -1), keepdim=True)
-    scaled_norm = scaled.norm(dim=(-2, -1), keepdim=True)
+    norm = torch.linalg.vector_norm(update, dim=(-2, -1), keepdim=True)
+    scaled_norm = torch.linalg.vector_norm(scaled, dim=(-2, -1), keepdim=True)
     return scaled.mul_(norm / scaled_norm.clamp_min(1e-10))
 
 
-# SinkGD, adapted from https://github.com/Koratahiu/Advanced_Optimizers
-@torch.compile(dynamic=True, fullgraph=True)
 def sr_sinkhorn(update: torch.Tensor) -> torch.Tensor:
     """
     Applies Square-Root Sinkhorn (SR-Sinkhorn) multi-normalization.
@@ -102,21 +78,32 @@ def sr_sinkhorn(update: torch.Tensor) -> torch.Tensor:
 
     This technique normalizes a 2D matrix alternatively by its row-wise L2 norm
     and column-wise L2 norm, driving it toward a fixed point that uniformly
-    distributes update magnitudes. Dimensions after the first are flattened. The result is float32, with an RMS of 1.
-    """
-    # copy=True: the steps below are in-place, and .float() returns a float32 input itself.
-    X = update.to(torch.float32, copy=True).reshape(update.shape[0], -1)
-    m, n = X.shape
+    distributes update magnitudes. The result is float32, with an RMS of 1.
 
-    # Dynamically determine the order of normalization based on aspect ratio
-    # Normalizing the longer dimension first aids stability.
-    dim = 0 if m > n else 1
+    The first version was adapted from https://github.com/Koratahiu/Advanced_Optimizers. This one gives the same result, but
+    instead of rescaling the matrix in each iteration, it keeps track of one scale per row and column. The squared norms of
+    the rescaled matrix are matrix-vector products with the squared matrix.
+    """
+    m, n = update.shape[-2:]
+    # Gradients can be so small that their squares underflow. Make the largest element 1, and undo it in the row scale.
+    largest = update.abs().amax(dim=(-2, -1), keepdim=True).float().clamp_min_(1e-18)
+    X = update / largest
+    X_sq = X.square()
+    row_scale_sq = largest.square().repeat(1, m, 1)
+    col_scale_sq = X.new_ones(X.shape[0], n, 1)
+
+    def rescale_(scale_sq, X_sq, other_scale_sq, size):
+        norm_sq = torch.bmm(X_sq, other_scale_sq).mul_(scale_sq)
+        # Bring norms to sqrt(size). Stability floor: equivalent to a single-element vector norm lower bound. The upper
+        # limit is for rows and columns of zeros, whose scale would overflow otherwise.
+        scale_sq.mul_(size).div_(norm_sq.clamp_min_(1 / size)).clamp_max_(1e30)
 
     for _ in range(SINKHORN_ITERATIONS):
-        for d in (dim, 1 - dim):
-            size = X.shape[d]
-            # Stability floor: equivalent to a single-element vector norm lower bound
-            norm = X.norm(p=2, dim=d, keepdim=True).clamp_min(1 / math.sqrt(size))
-            X.mul_(math.sqrt(size) / norm)
+        # Normalizing the longer dimension first aids stability.
+        for rows in ((False, True) if m > n else (True, False)):
+            if rows:
+                rescale_(row_scale_sq, X_sq, col_scale_sq, n)
+            else:
+                rescale_(col_scale_sq, X_sq.mT, row_scale_sq, m)
 
-    return X.view(update.shape)
+    return (X * row_scale_sq.sqrt_()).mul_(col_scale_sq.sqrt_().mT)

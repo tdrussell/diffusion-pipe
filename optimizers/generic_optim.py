@@ -4,14 +4,21 @@ Originally based on https://github.com/timmytonga/sn-sm (its subset-norm and sub
 bfloat16 parameters are automatically updated with Kahan summation.
 """
 
+from collections import defaultdict
+from dataclasses import dataclass
 from typing import Callable, Iterable, Tuple
 import math
 
 import torch
 from torch.optim import Optimizer
 
+from optimizers.elementwise import (
+    Hyperparams, adam_step_, apply_direction_, momentum_step_, normalize_by_second_moment_,
+)
 from optimizers.matrix_transforms import normuon_scale, polar_express, sr_sinkhorn, zeropower_via_newtonschulz5
+from optimizers.state_offload import StateOffloader, to_pinned_cpu
 from utils.common import is_main_process
+from utils.distributed import get_grad_norms
 
 
 MATRIX_METHODS = ('muon', 'adamuon', 'normuon', 'sinkhorn')
@@ -20,19 +27,14 @@ MIN_MATRIX_DIM = 32
 # The matrix methods scale their directions to about this RMS, so that they work with Adam-like learning rates.
 MATRIX_UPDATE_RMS = 0.2
 
-# State that is computed in float32 whatever the parameter's dtype. It changes by a tiny fraction of its value per step,
-# which rounding to the nearest bfloat16 undoes: with beta2 = 0.999, x * beta2 rounds back to x, so the average could
-# never decrease. The small tensors are also stored in float32. The ones as large as the parameter are stored in bfloat16
-# for bfloat16 parameters, with stochastic rounding, which is right on average.
-FLOAT32_STATE = {'exp_avg_sq_row', 'exp_avg_sq_col', 'second_momentum_buffer', 'avg_lr'}
-STOCHASTIC_STATE = {'exp_avg_sq', 'automagic_lr'}
-# State as large as the parameter, which cpu_offload moves to the CPU. The rest is too small to be worth moving.
-OFFLOADED_STATE = {'exp_avg', 'exp_avg_sq', 'automagic_lr', 'shift'}
+# State with the parameter's shape and dtype. cpu_offload moves it to the CPU. (See elementwise.py for how the second moment
+# and the learning rates work in bfloat16.)
+FULL_SIZE_STATE = {'exp_avg', 'exp_avg_sq', 'automagic_lr', 'shift'}
+# The rest of the tensors are small. They are always float32 and on the parameter's device.
 
-
-def is_invalid_grad(grad):
-    # The same test as in utils.distributed.clip_grad_norm_, so both agree about which gradients to skip.
-    return not torch.isfinite(grad.float().pow(2).sum())
+# Parameters are updated in batches of at most this many elements in total (or a single parameter). More is faster with many
+# small matrices, but uses more temporary memory: up to about 16 bytes per element.
+MAX_BATCH_NUMEL = 16 * 2**20
 
 
 def accumulate_second_moment_(second_moment, value, beta2):
@@ -42,12 +44,13 @@ def accumulate_second_moment_(second_moment, value, beta2):
         second_moment.add_(value)
 
 
-def stochastic_round_to_bfloat16(x, generator):
-    """Round float32 x up or down to a bfloat16 number, with probabilities that make the expected result equal x."""
-    # bfloat16 is the upper 16 bits of float32: add a random number to the lower 16 bits, which may carry, and drop them.
-    bits = torch.randint(0, 1 << 16, x.shape, dtype=torch.int32, device=x.device, generator=generator)
-    bits.add_(x.view(torch.int32)).bitwise_and_(-1 << 16)
-    return bits.view(torch.float32).bfloat16()
+@dataclass
+class Batch:
+    """Parameters to update together. For methods other than 'adam', they have the same shape."""
+    group: dict
+    method: str  # 'adam', 'factored', or one of MATRIX_METHODS
+    params: list
+    seeds: list  # for stochastic rounding, one per parameter
 
 
 class GenericOptim(Optimizer):
@@ -56,6 +59,7 @@ class GenericOptim(Optimizer):
         1. momentum: the EMA of the gradient, or the gradient itself without momentum.
         2. direction: Adam's m / sqrt(v), or a matrix method (Muon etc.) applied to the momentum.
         3. apply: learning rate, weight decay, and Kahan summation for bfloat16 parameters.
+    Plain Adam is elementwise, so it does all three at once (elementwise.py).
 
     Parameters:
         params (`Iterable[Any]`):
@@ -128,7 +132,7 @@ class GenericOptim(Optimizer):
         self.kahan_buffer_offload = kahan_buffer_offload
         self.polar_express = polar_express
         self.skip_invalid_grads = skip_invalid_grads
-        self._rounding_generators = {}  # by device
+        self._offloaders = {}  # by device
 
         defaults = dict(
             lr=lr, betas=betas, eps=eps, weight_decay=weight_decay, correct_bias=correct_bias,
@@ -169,74 +173,154 @@ class GenericOptim(Optimizer):
             with torch.enable_grad():
                 loss = closure()
 
-        num_skipped = 0
-        param_index = -1
-        for group in self.param_groups:
-            for p in group["params"]:
-                param_index += 1
-                if p.grad is None:
-                    continue
-                if p.grad.is_sparse:
-                    raise RuntimeError("Currently does not support sparse gradients.")
-                if self.skip_invalid_grads and is_invalid_grad(p.grad):
-                    num_skipped += 1
-                    continue
+        batches = self._make_batches()
+        loads = {}
 
-                state = self.state[p]
-                state['step'] = state.get('step', 0) + 1
-                self._seed_rounding(p, state['step'], param_index)
+        def start_load(i):
+            if i < len(batches):
+                loads[i] = self._start_load(batches[i])
 
-                # Must come before the momentum update: it compares the gradient with the momentum so far.
-                lr = self._update_automagic_lr(group, p) if group['automagic'] else group['lr']
-                momentum = self._update_momentum(group, p)
-                direction = self._get_direction(group, p, momentum)
-                self._apply_update(group, p, direction, lr)
-
-        if num_skipped > 0:
-            print(f'WARNING: {num_skipped} parameter updates were skipped due to Inf or NaN.')
+        start_load(0)
+        for i, batch in enumerate(batches):
+            # Load the state of the next batch while the GPU works on this one.
+            start_load(i + 1)
+            state = self._finish_load(batch, loads.pop(i))
+            self._update_batch(batch, state)
+            self._store_state(batch, state)
+        for offloader in self._offloaders.values():
+            offloader.synchronize()
 
         return loss
 
+    def _make_batches(self):
+        params = [
+            (group, param_index, p)
+            for param_index, (group, p) in enumerate((group, p) for group in self.param_groups for p in group['params'])
+            if p.grad is not None
+        ]
+        if any(p.grad.is_sparse for _, _, p in params):
+            raise RuntimeError("Currently does not support sparse gradients.")
+
+        if self.skip_invalid_grads:
+            # The same test as in utils.distributed.clip_grad_norm_, so both agree about which gradients to skip.
+            valid = [math.isfinite(norm) for norm in get_grad_norms([p.grad for _, _, p in params])]
+            if not all(valid):
+                print(f'WARNING: {len(valid) - sum(valid)} parameter updates were skipped due to Inf or NaN.')
+            params = [x for x, v in zip(params, valid) if v]
+
+        batches = []
+        open_batches = {}
+        numels = defaultdict(int)
+        for group, param_index, p in params:
+            state = self.state[p]
+            step = state['step'] = state.get('step', 0) + 1
+            # Rounding depends only on the step and the parameter: data parallel ranks must round the same way, or their
+            # weights would drift apart, and resuming from a checkpoint must continue the same way.
+            seed = (step * 0x9e3779b1 + param_index * 0x27d4eb2f) & 0xffffffff
+
+            method = self._get_method(group, p)
+            key = (id(group), method, p.device, p.dtype, None if method == 'adam' else p.shape)
+            if key not in open_batches or numels[key] + p.numel() > MAX_BATCH_NUMEL:
+                open_batches[key] = Batch(group, method, [], [])
+                batches.append(open_batches[key])
+                numels[key] = 0
+            open_batches[key].params.append(p)
+            open_batches[key].seeds.append(seed)
+            numels[key] += p.numel()
+        return batches
+
+    def _get_method(self, group, p):
+        if p.ndim in (2, 3) and min(p.shape[-2:]) >= MIN_MATRIX_DIM:
+            for method in MATRIX_METHODS:
+                if group[method]:
+                    return method
+        if self.second_moment_type == 'factored' and p.ndim >= 2 and self._uses_second_moment(group):
+            return 'factored'
+        return 'adam'
+
+    def _uses_momentum(self, group):
+        return self.momentum_type != 'none' and group['betas'][0] > 0
+
+    def _uses_second_moment(self, group):
+        return self.second_moment_type != 'none' and group['betas'][1] > 0
+
     # Optimizer state
 
-    def _seed_rounding(self, p, step, param_index):
-        """Make stochastic rounding depend only on the step and the parameter: data parallel ranks must round the same way,
-        or their weights would drift apart, and resuming from a checkpoint must continue the same way."""
-        if p.dtype != torch.bfloat16:
-            return
-        if p.device not in self._rounding_generators:
-            self._rounding_generators[p.device] = torch.Generator(p.device)
-        # Differs in the lower 32 bits, because CPU generators ignore the rest.
-        self._rounding_generators[p.device].manual_seed(step * 1_000_003 + param_index)
-
-    def _state_placement(self, p, key):
-        """The device and dtype to store a state tensor with."""
-        offload = p.ndim >= 2 and key in OFFLOADED_STATE and (
-            self.cpu_offload or (self.kahan_buffer_offload and key == 'shift')
+    def _is_offloaded(self, p, key):
+        return (self.cpu_offload or (self.kahan_buffer_offload and key == 'shift')) and (
+            p.device.type == 'cuda' and p.ndim >= 2 and key in FULL_SIZE_STATE
         )
-        if key in FLOAT32_STATE or (key in STOCHASTIC_STATE and p.dtype != torch.bfloat16):
-            dtype = torch.float32
-        else:
-            dtype = p.dtype
-        return torch.device('cpu') if offload else p.device, dtype
 
-    def _load_state(self, p, key, shape=None):
-        """Get a state tensor on the parameter's device, in the dtype to compute it in, initialized to zeros if it doesn't
-        exist. It may or may not be the stored tensor itself, so after modifying it, call _store_state."""
-        state = self.state[p]
-        dtype = torch.float32 if key in FLOAT32_STATE | STOCHASTIC_STATE else p.dtype
-        if key not in state:
-            if shape is None:
-                return torch.zeros_like(p, dtype=dtype)
-            return torch.zeros(shape, dtype=dtype, device=p.device)
-        return state[key].to(p.device, dtype, non_blocking=True)
+    def _get_state_shapes(self, batch):
+        """The state tensors that each parameter in the batch needs."""
+        group, method, p = batch.group, batch.method, batch.params[0]
+        *stack, rows, cols = p.shape if p.ndim >= 2 else (1, 1)
+        shapes = {}  # None: the parameter's shape
+        if self._uses_momentum(group):
+            shapes['exp_avg'] = None
+        if group['automagic']:
+            shapes['automagic_lr'] = None
+        if p.dtype == torch.bfloat16:
+            shapes['shift'] = None
+        if method == 'adamuon' and self.second_moment_type == 'factored' or method == 'factored':
+            shapes['exp_avg_sq_row'] = (*stack, rows)
+            shapes['exp_avg_sq_col'] = (*stack, cols)
+        elif method in ('adam', 'adamuon') and self._uses_second_moment(group):
+            shapes['exp_avg_sq'] = None
+        elif method == 'normuon':
+            shapes['second_momentum_buffer'] = (*stack, rows, 1) if rows >= cols else (*stack, 1, cols)
+        return shapes
 
-    def _store_state(self, p, key, value):
-        # TODO: non_blocking=True here causes CUDA error on first step after checkpoint save.
-        device, dtype = self._state_placement(p, key)
-        if key in STOCHASTIC_STATE and dtype == torch.bfloat16:
-            value = stochastic_round_to_bfloat16(value, self._rounding_generators[p.device])
-        self.state[p][key] = value.to(device, dtype)
+    def _start_load(self, batch):
+        """Create state that doesn't exist, and start copying offloaded state to the GPU."""
+        for key, shape in self._get_state_shapes(batch).items():
+            for p in batch.params:
+                state = self.state[p]
+                if key not in state:
+                    dtype = p.dtype if key in FULL_SIZE_STATE else torch.float32
+                    fill = batch.group['lr_bump'] if key == 'automagic_lr' else 0.0
+                    if self._is_offloaded(p, key):
+                        state[key] = torch.full(p.shape, fill, dtype=dtype, device='cpu', pin_memory=True)
+                    else:
+                        state[key] = torch.full(p.shape if shape is None else shape, fill, dtype=dtype, device=p.device)
+                elif state[key].device != p.device and not self._is_offloaded(p, key):
+                    state[key] = state[key].to(p.device)
+
+        cpu_tensors = [self.state[p][key] for key, p in self._iterate_offloaded(batch)]
+        if not cpu_tensors:
+            return None
+        device = batch.params[0].device
+        if device not in self._offloaders:
+            self._offloaders[device] = StateOffloader(device)
+        return self._offloaders[device].start_load(cpu_tensors)
+
+    def _iterate_offloaded(self, batch):
+        for key in self._get_state_shapes(batch):
+            for p in batch.params:
+                if self._is_offloaded(p, key):
+                    yield key, p
+
+    def _finish_load(self, batch, load):
+        """The state on the parameters' device, to be modified in place: a list with one tensor per parameter for each key."""
+        loaded = {}
+        if load is not None:
+            tensors = self._offloaders[batch.params[0].device].finish_load(load)
+            loaded = {(key, p): t for (key, p), t in zip(self._iterate_offloaded(batch), tensors, strict=True)}
+        return {
+            key: [loaded[key, p] if (key, p) in loaded else self.state[p][key] for p in batch.params]
+            for key in self._get_state_shapes(batch)
+        }
+
+    def _store_state(self, batch, state):
+        """Start copying offloaded state back."""
+        gpu_tensors, cpu_tensors = [], []
+        for key, tensors in state.items():
+            for p, t in zip(batch.params, tensors):
+                if self._is_offloaded(p, key):
+                    gpu_tensors.append(t)
+                    cpu_tensors.append(self.state[p][key])
+        if gpu_tensors:
+            self._offloaders[batch.params[0].device].start_store(gpu_tensors, cpu_tensors)
 
     def load_state_dict(self, state_dict):
         # Optimizer.load_state_dict would cast all state to the parameter's dtype and move it to the parameter's device.
@@ -249,133 +333,116 @@ class GenericOptim(Optimizer):
             for param_id, p in zip(saved_group['params'], group['params']):
                 for key, value in state_dict['state'].get(param_id, {}).items():
                     if torch.is_tensor(value):
-                        value = value.to(*self._state_placement(p, key))
+                        value = value.to(p.dtype if key in FULL_SIZE_STATE else torch.float32)
+                        # Never the state_dict's own tensor, because the state is updated in place.
+                        value = to_pinned_cpu(value) if self._is_offloaded(p, key) else value.to(p.device, copy=True)
                     self.state[p][key] = value
 
-    # Stage 1: momentum
+    # Update
 
-    def _uses_momentum(self, group):
-        return self.momentum_type != 'none' and group['betas'][0] > 0
+    def _get_hyperparams(self, group, p):
+        beta1, beta2 = group['betas']
+        step = self.state[p]['step']
+        hp = Hyperparams(
+            lr=0.0 if group['automagic'] else group['lr'], weight_decay=group['weight_decay'], eps=group['eps'],
+            beta1=beta1, beta1_weight=1.0 - beta1, beta2=beta2, beta2_weight=1.0 - beta2 if beta2 < 1 else 1.0,
+            lr_bump=group['lr_bump'], lr_decrease=group['lr_decrease_factor'] * group['lr_bump'],
+            min_lr=group['min_lr'], max_lr=group['max_lr'],
+            polarity_from_exp_avg=self._uses_momentum(group) and step > 1,
+        )
+        if group['correct_bias']:
+            if self._uses_momentum(group):
+                hp.exp_avg_correction = 1.0 / (1.0 - beta1 ** step)
+            if self._uses_second_moment(group) and beta2 < 1:  # AdaGrad's sum has no bias
+                hp.denominator_correction = 1.0 / math.sqrt(1.0 - beta2 ** step)
+        return hp
 
-    def _update_momentum(self, group, p):
-        """Returns the gradient or the momentum buffer itself, which must not be modified."""
-        if not self._uses_momentum(group):
-            return p.grad
-        beta1 = group['betas'][0]
-        exp_avg = self._load_state(p, 'exp_avg')
-        exp_avg.mul_(beta1).add_(p.grad, alpha=1.0 - beta1)
-        self._store_state(p, 'exp_avg', exp_avg)
-        return exp_avg
+    def _update_batch(self, batch, state):
+        params = batch.params
+        nones = [None] * len(params)
+        hyperparams = [self._get_hyperparams(batch.group, p) for p in params]
+        exp_avgs = state.get('exp_avg', nones)
+        automagic_lrs = state.get('automagic_lr', nones)
+        shifts = state.get('shift', nones)
 
-    # Stage 2: direction
+        if batch.method == 'adam':
+            exp_avg_sqs = state.get('exp_avg_sq', nones)
+            for p, exp_avg, exp_avg_sq, automagic_lr, shift, hp, seed in zip(
+                params, exp_avgs, exp_avg_sqs, automagic_lrs, shifts, hyperparams, batch.seeds
+            ):
+                adam_step_(p, p.grad, exp_avg, exp_avg_sq, automagic_lr, shift, hp, seed)
+        else:
+            for p, exp_avg, automagic_lr, hp, seed in zip(params, exp_avgs, automagic_lrs, hyperparams, batch.seeds):
+                momentum_step_(p.grad, exp_avg, automagic_lr, hp, seed)
+            momentum = torch.stack([p.grad for p in params] if exp_avgs is nones else exp_avgs)
+            directions, scale = self._get_directions(batch, state, momentum, hyperparams)
+            for p, direction, automagic_lr, shift, hp in zip(params, directions, automagic_lrs, shifts, hyperparams):
+                apply_direction_(p, direction, automagic_lr, shift, hp, scale)
 
-    def _get_direction(self, group, p, momentum):
-        method = next((name for name in MATRIX_METHODS if group[name]), None)
-        if method is None or p.ndim not in (2, 3) or min(p.shape[-2:]) < MIN_MATRIX_DIM:
-            return self._adam_direction(group, p, momentum)
+        if automagic_lrs is not nones:
+            # For logging. The L1 norm, because the sign bit stores something else.
+            means = torch._foreach_norm(automagic_lrs, 1, dtype=torch.float32)
+            torch._foreach_div_(means, [float(p.numel()) for p in params])
+            for p, mean in zip(params, means):
+                self.state[p]['avg_lr'] = mean
+
+    def _get_directions(self, batch, state, momentum, hyperparams):
+        """momentum is a stack with one tensor per parameter. Returns a stack of directions, and a factor for all of them."""
+        method = batch.method
+        rows, cols = momentum.shape[-2:]
+        if method == 'factored':
+            grads = torch.stack([p.grad for p in batch.params])
+            momentum = momentum.float().mul_(self._per_param([hp.exp_avg_correction for hp in hyperparams], momentum))
+            return momentum.div_(self._factored_denominator(batch, state, grads, hyperparams)), 1.0
         if method == 'sinkhorn':
-            return sr_sinkhorn(momentum).mul_(MATRIX_UPDATE_RMS)
+            # A 3D parameter counts as one matrix, with its last dimensions flattened.
+            return sr_sinkhorn(momentum.flatten(2)).view(momentum.shape), MATRIX_UPDATE_RMS
 
         orthogonalize = polar_express if self.polar_express else zeropower_via_newtonschulz5
-        direction = orthogonalize(momentum).float()
+        directions = orthogonalize(momentum.view(-1, rows, cols)).view(momentum.shape)
         if method == 'adamuon':
-            direction = direction / self._second_moment_denominator(group, p, direction)
-            rms = direction.square().mean().sqrt()
-            return direction.mul_(MATRIX_UPDATE_RMS / (rms + group['eps']))
+            directions = directions.float()
+            if self.second_moment_type == 'factored':
+                directions.div_(self._factored_denominator(batch, state, directions, hyperparams))
+            else:
+                for direction, exp_avg_sq, hp, seed in zip(directions, state['exp_avg_sq'], hyperparams, batch.seeds):
+                    normalize_by_second_moment_(direction, exp_avg_sq, hp, seed)
+            rms = torch.linalg.vector_norm(directions.flatten(1), dim=1) / math.sqrt(batch.params[0].numel())
+            return directions.div_(self._per_param(rms + batch.group['eps'], directions)), MATRIX_UPDATE_RMS
         if method == 'normuon':
-            direction = self._normuon_direction(group, p, direction)
+            directions = directions.float()
+            second_moments = torch.stack(state['second_momentum_buffer'])
+            mean_sq = self._mean_sq(directions, -1 if rows >= cols else -2, keepdim=True)
+            accumulate_second_moment_(second_moments, mean_sq, batch.group['betas'][1])
+            torch._foreach_copy_(state['second_momentum_buffer'], second_moments.unbind())
+            directions = normuon_scale(directions, second_moments)
         # The RMS of an orthogonal matrix is 1 / sqrt(longer side).
-        return direction * (MATRIX_UPDATE_RMS * math.sqrt(max(p.shape[-2:])))
+        return directions, MATRIX_UPDATE_RMS * math.sqrt(max(rows, cols))
 
-    def _adam_direction(self, group, p, momentum):
-        direction = momentum
-        if self._uses_momentum(group) and group['correct_bias']:
-            direction = direction.float() / (1.0 - group['betas'][0] ** self.state[p]['step'])
-        if self._uses_second_moment(group):
-            direction = direction / self._second_moment_denominator(group, p, p.grad)
-        return direction
+    def _factored_denominator(self, batch, state, x, hyperparams):
+        """Update the row and column means of the second moment with x, and return sqrt(second moment) + eps."""
+        row, col = torch.stack(state['exp_avg_sq_row']), torch.stack(state['exp_avg_sq_col'])
+        accumulate_second_moment_(row, self._mean_sq(x, -1), batch.group['betas'][1])
+        accumulate_second_moment_(col, self._mean_sq(x, -2), batch.group['betas'][1])
+        torch._foreach_copy_(state['exp_avg_sq_row'], row.unbind())
+        torch._foreach_copy_(state['exp_avg_sq_col'], col.unbind())
+        # The mean is 0 if all gradients so far were 0, e.g. for lora_A on the first step, because lora_B starts at 0.
+        row_mean = row.mean(dim=-1, keepdim=True).clamp_min(torch.finfo(row.dtype).tiny)
+        denominator = (row / row_mean).sqrt_().unsqueeze(-1) * col.sqrt().unsqueeze(-2)
+        corrections = [hp.denominator_correction for hp in hyperparams]
+        return denominator.mul_(self._per_param(corrections, denominator)).add_(batch.group['eps'])
 
-    def _normuon_direction(self, group, p, direction):
-        red_dim = -1 if direction.shape[-2] >= direction.shape[-1] else -2
-        mean_sq = direction.square().mean(dim=red_dim, keepdim=True)
-        second_moment = self._load_state(p, 'second_momentum_buffer', mean_sq.shape)
-        accumulate_second_moment_(second_moment, mean_sq, group['betas'][1])
-        self._store_state(p, 'second_momentum_buffer', second_moment)
-        return normuon_scale(direction, second_moment, red_dim)
+    @staticmethod
+    def _mean_sq(x, dim, keepdim=False):
+        """x.float().square().mean(dim), without the large temporary tensors."""
+        norm = torch.linalg.vector_norm(x, dim=dim, keepdim=keepdim, dtype=torch.float32)
+        return norm.square_().div_(x.shape[dim])
 
-    def _uses_second_moment(self, group):
-        return self.second_moment_type != 'none' and group['betas'][1] > 0
-
-    def _second_moment_denominator(self, group, p, x):
-        """Update the second moment with x, and return sqrt(second moment) + eps."""
-        beta2 = group['betas'][1]
-        x_sq = x.float().square()
-
-        if self.second_moment_type == 'factored' and x.ndim >= 2:
-            row = self._load_state(p, 'exp_avg_sq_row', x.shape[:-1])
-            col = self._load_state(p, 'exp_avg_sq_col', x.shape[:-2] + x.shape[-1:])
-            accumulate_second_moment_(row, x_sq.mean(dim=-1), beta2)
-            accumulate_second_moment_(col, x_sq.mean(dim=-2), beta2)
-            self._store_state(p, 'exp_avg_sq_row', row)
-            self._store_state(p, 'exp_avg_sq_col', col)
-            # The mean is 0 if all gradients so far were 0, e.g. for lora_A on the first step, because lora_B starts at 0.
-            row_mean = row.mean(dim=-1, keepdim=True).clamp_min(torch.finfo(row.dtype).tiny)
-            denominator = ((row / row_mean).unsqueeze(-1) * col.unsqueeze(-2)).sqrt_()
-        else:
-            exp_avg_sq = self._load_state(p, 'exp_avg_sq')
-            accumulate_second_moment_(exp_avg_sq, x_sq, beta2)
-            self._store_state(p, 'exp_avg_sq', exp_avg_sq)
-            denominator = exp_avg_sq.sqrt()
-
-        if group['correct_bias'] and beta2 < 1:  # AdaGrad's sum has no bias
-            denominator.div_(math.sqrt(1.0 - beta2 ** self.state[p]['step']))
-        return denominator.add_(group['eps'])
-
-    # Stage 3: apply
-
-    def _apply_update(self, group, p, direction, lr):
-        """lr is a number, or a tensor with a learning rate per element."""
-        # add() is out of place: direction can be the gradient or the momentum buffer.
-        update = direction.float().add(p, alpha=group['weight_decay']).mul_(lr).neg_()
-
-        if p.dtype == torch.bfloat16:
-            # Kahan summation for bfloat16
-            shift = self._load_state(p, 'shift')
-            shift.add_(update)
-            # Use grad as temp buffer
-            p.grad.copy_(p)
-            p.add_(shift)
-            shift.add_(p.grad.sub_(p))
-            self._store_state(p, 'shift', shift)
-        else:
-            p.add_(update)
-
-    def _update_automagic_lr(self, group, p):
-        state = self.state[p]
-        if 'automagic_lr' in state:
-            automagic_lr = self._load_state(p, 'automagic_lr')
-        else:
-            automagic_lr = torch.full_like(p, group['lr_bump'], dtype=torch.float32)
-
-        if 'exp_avg' in state:
-            # Use momentum for last_polarity.
-            exp_avg = self._load_state(p, 'exp_avg')
-            state['exp_avg'] = exp_avg  # if it was offloaded, saves _update_momentum from loading it again
-            last_polarity = exp_avg > 0
-        else:
-            # We use the sign bit as the last polarity because lr must be positive.
-            last_polarity = automagic_lr > 0
-        current_polarity = p.grad > 0
-
-        automagic_lr = automagic_lr.abs()
-        lr_bump = group['lr_bump']
-        new_lr = torch.where(
-            last_polarity == current_polarity,
-            automagic_lr + lr_bump,  # Increase lr
-            automagic_lr - group['lr_decrease_factor']*lr_bump  # Decrease lr
-        ).clamp_(min=group['min_lr'], max=group['max_lr'])
-
-        self._store_state(p, 'avg_lr', new_lr.mean())
-        # Store polarity in sign bit.
-        self._store_state(p, 'automagic_lr', torch.where(current_polarity, new_lr, -new_lr))
-        return new_lr
+    @staticmethod
+    def _per_param(values, stack):
+        """One value per parameter, as something that broadcasts to a stack of tensors."""
+        if isinstance(values, list):
+            if len(set(values)) == 1:  # almost always. Copying a list to the GPU would wait for all work so far to finish.
+                return values[0]
+            values = torch.tensor(values, dtype=torch.float32, device=stack.device)
+        return values.view(-1, *[1] * (stack.ndim - 1))

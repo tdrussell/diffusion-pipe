@@ -194,6 +194,23 @@ def all_reduce_grads(
         flush()
 
 
+def _foreach_norm(tensors):
+    """The L2 norm of each tensor, in one float32 tensor. They must be on the same device."""
+    return torch.stack(torch._foreach_norm([t.detach() for t in tensors], 2, dtype=torch.float32))
+
+
+def get_grad_norms(grads) -> list[float]:
+    """The L2 norm of each gradient. Not finite if the gradient contains Inf or NaN."""
+    by_device = defaultdict(list)
+    for i, g in enumerate(grads):
+        by_device[g.device].append((i, g))
+    norms = [0.0] * len(grads)
+    for dev_grads in by_device.values():
+        for (i, _), norm in zip(dev_grads, _foreach_norm([g for _, g in dev_grads]).tolist()):
+            norms[i] = norm
+    return norms
+
+
 def clip_grad_norm_(
     parameters, max_norm: float, grid: ProcessGrid, device: torch.device, ignore_invalid: bool = False,
 ) -> float:
@@ -212,12 +229,12 @@ def clip_grad_norm_(
 
     sq_norm = torch.zeros((), dtype=torch.float32, device=device)
     for dev, dev_grads in by_device.items():
-        sq_norms = torch.stack([g.detach().float().pow(2).sum() for g in dev_grads])
+        norms = _foreach_norm(dev_grads)
         if ignore_invalid:
-            valid = torch.isfinite(sq_norms).tolist()
-            by_device[dev] = [g for g, v in zip(dev_grads, valid) if v]
-            sq_norms = sq_norms.nan_to_num(nan=0.0, posinf=0.0)
-        sq_norm.add_(sq_norms.sum().to(device))
+            valid = torch.isfinite(norms)
+            by_device[dev] = [g for g, v in zip(dev_grads, valid.tolist()) if v]
+            norms = norms.where(valid, 0.0)
+        sq_norm.add_(norms.square().sum().to(device))
 
     if grid.is_pipe_parallel and grid.pp_group is not None:
         dist.all_reduce(sq_norm, op=dist.ReduceOp.SUM, group=grid.pp_group)
