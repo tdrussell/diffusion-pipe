@@ -18,6 +18,7 @@ from utils.unsloth_utils import unsloth_checkpoint
 _SELECTIVE_SAVE_ATTN_OPS = {
     torch.ops.aten._scaled_dot_product_flash_attention.default,
     torch.ops.aten._scaled_dot_product_efficient_attention.default,
+    torch.ops.aten._scaled_dot_product_cudnn_attention.default,
     torch.ops.higher_order.flex_attention,
 }
 
