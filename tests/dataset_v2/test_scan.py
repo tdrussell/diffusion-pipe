@@ -379,3 +379,26 @@ def test_manifest_uses_large_string_for_captions_and_extra(tmp_path):
     assert m.table.schema.field('raw_captions').type == pa.list_(pa.large_string())
     assert m.table.schema.field('extra_long_caption').type == pa.large_string()
     assert pa.types.is_integer(m.table.schema.field('extra_score').type)
+
+
+def test_tar_walk_progress(tmp_path, monkeypatch):
+    # The bar must end exactly at its total, the size of the tars, and the member lists must keep the order of the files.
+    import tqdm
+    from dataset_v2.scan import walk_containers
+    files = []
+    for k, n in enumerate((250, 0, 3)):
+        _dot_tar(tmp_path / f'{k}.tar', [(f'./{k}_{i}.txt', b'x' * i) for i in range(n)])
+        files.append((str(tmp_path / f'{k}.tar'), os.path.getsize(tmp_path / f'{k}.tar')))
+    bars = []
+
+    class Bar(tqdm.tqdm):
+        def close(self):
+            if self not in bars:
+                bars.append(self)
+            super().close()
+    monkeypatch.setattr(tqdm, 'tqdm', Bar)
+    out = list(walk_containers(SourceReader(str(tmp_path)), files, 2, True))
+    assert [[m.name for m in ms] for ms in out] == [[f'{k}_{i}.txt' for i in range(n)] for k, n in enumerate((250, 0, 3))]
+    [bar] = bars
+    assert bar.n == bar.total == sum(size for _, size in files)
+    assert '3/3 tars' in bar.postfix

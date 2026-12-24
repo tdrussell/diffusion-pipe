@@ -364,7 +364,8 @@ class RankRunner:
                 for path in source_paths:
                     delete_legacy_cache(path, self.spec.model_name, self.storage, log)
             for g in self.groups:
-                ensure_manifest(g.d0, self.storage, rescan=self.opts.rescan, threads=self.opts.scan_threads)
+                ensure_manifest(g.d0, self.storage, rescan=self.opts.rescan, threads=self.opts.scan_threads,
+                                progress=self.opts.progress)
             for s in self.all_stores():
                 if os.path.isdir(s):
                     merge_store(s, self.storage)

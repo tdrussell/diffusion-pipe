@@ -91,11 +91,14 @@ class TarHandler:
     the last entry wins, as when extracting."""
 
     @staticmethod
-    def list_members(fileobj) -> Iterator[MemberInfo]:
+    def list_members(fileobj, on_member=None) -> Iterator[MemberInfo]:
+        """on_member(end offset of the member in the tar) is called as each header is read."""
         members = {}
         try:
             with tarfile.open(fileobj=fileobj, mode='r:') as tf:
                 for ti in tf:
+                    if on_member is not None:
+                        on_member(ti.offset_data + ti.size)
                     if not ti.isreg():
                         continue
                     name = normalize_member_name(ti.name)
@@ -156,11 +159,18 @@ class SourceReader:
                     return prefix, '/'.join(parts[i + 1:])
         return full, None
 
-    def list_container(self, path: str) -> Iterator[MemberInfo]:
+    def list_container(self, path: str, on_member=None) -> Iterator[MemberInfo]:
         full = self.abspath(path)
         handler = CONTAINER_SUFFIXES[container_suffix(full)]
         with self.storage.open_read(full) as f:
-            yield from handler.list_members(f)
+            yield from handler.list_members(f, on_member)
+
+    def index_containers(self, paths: list, threads: int, progress: bool):
+        """Read the member lists of these containers now, in parallel and with a progress bar, instead of one by one
+        when a path in them is first used."""
+        files = [(p, self.storage.stat(p).size) for p in paths]
+        for members, (p, _) in zip(walk_containers(self, files, threads, progress), files):
+            self._members[p] = {mi.name: mi for mi in members}
 
     def _member_map(self, container: str) -> dict:
         with self._lock:
@@ -188,6 +198,63 @@ class SourceReader:
         return self.storage.read_bytes(f, mi.data_offset, mi.size)
 
 
+# ---------------------------------------------------------------- progress
+
+
+def _bar(progress: bool, **kw):
+    """A progress bar that goes away when done, and never shows for work that takes under a second."""
+    from tqdm import tqdm
+    return tqdm(disable=not progress, dynamic_ncols=True, leave=False, delay=1, **kw)
+
+
+def _map_with_bar(fn, items: list, threads: int, desc: str, progress: bool) -> list:
+    """[fn(x) for x in items] in a thread pool. In chunks: a task per item takes long to queue for millions of items."""
+    size = 256
+    chunks = [items[i:i + size] for i in range(0, len(items), size)]
+    out = []
+    with _bar(progress, desc=desc, total=len(items), unit=' items') as bar, ThreadPoolExecutor(threads) as pool:
+        for res in pool.map(lambda chunk: [fn(x) for x in chunk], chunks):
+            out.extend(res)
+            bar.update(len(res))
+    return out
+
+
+def walk_containers(reader: SourceReader, files: list, threads: int, progress: bool) -> Iterator[list[MemberInfo]]:
+    """The member list of each container in files ([(path, size)]), in order.
+
+    How many members there are is only known at the end, so the bar measures the position in the container files."""
+    lock = threading.Lock()
+    n_members = n_done = 0
+    bar = _bar(progress, desc='reading tar headers', total=sum(size for _, size in files), unit='B', unit_scale=True)
+
+    def advance(nbytes, members, done=0):
+        nonlocal n_members, n_done
+        with lock:
+            n_members += members
+            n_done += done
+            rate = n_members / max(bar.format_dict['elapsed'], 1e-3) if progress else 0
+            bar.set_postfix_str(f'{n_members:,} files ({rate:,.0f}/s), {n_done}/{len(files)} tars', refresh=False)
+            bar.update(nbytes)
+
+    def walk(file):
+        path, size = file
+        pos = pending = 0
+
+        def on_member(end):
+            nonlocal pos, pending
+            pending += 1
+            if pending >= 100:
+                advance(end - pos, pending)
+                pos, pending = end, 0
+
+        members = list(reader.list_container(path, on_member))
+        advance(size - pos, pending, done=1)
+        return members
+
+    with bar, ThreadPoolExecutor(threads) as pool:
+        yield from pool.map(walk, files)
+
+
 # ---------------------------------------------------------------- listing a tree (files + container members)
 
 
@@ -200,17 +267,10 @@ class Entry:
     container_size: int = -1
 
 
-def list_tree(root: str, storage, reader: SourceReader, threads: int, exclude=None, progress_desc=None) -> list[Entry]:
+def list_tree(root: str, storage, reader: SourceReader, threads: int, exclude=None, progress: bool = True) -> list[Entry]:
     """Recursively list files under root, expanding containers into their members. Rejects compressed tars."""
-    bar = None
-    if progress_desc:
-        from tqdm import tqdm
-        bar = tqdm(desc=progress_desc, unit=' files', dynamic_ncols=True, leave=False)
-    try:
-        files = list(storage.list_dir_recursive(root, exclude=exclude, on_progress=bar.update if bar is not None else None))
-    finally:
-        if bar is not None:
-            bar.close()
+    with _bar(progress, desc=f'listing {root}', unit=' files') as bar:
+        files = list(storage.list_dir_recursive(root, exclude=exclude, on_progress=bar.update))
     for f in files:
         if f.relpath.lower().endswith(REJECTED_SUFFIXES):
             raise ListingError(f'{os.path.join(root, f.relpath)}: compressed tar files (.tar.gz/.tgz) are not supported; '
@@ -223,17 +283,13 @@ def list_tree(root: str, storage, reader: SourceReader, threads: int, exclude=No
         else:
             entries.append(Entry(f.relpath, f.size, f.mtime_ns))
 
-    def walk(f):
-        return [Entry(f'{f.relpath}/{m.name}', m.size, f.mtime_ns, m.data_offset, m.size)
-                for m in reader.list_container(os.path.join(root, f.relpath))
-                if not posixpath.basename(m.name).startswith('.')]
-
     if containers:
-        with ThreadPoolExecutor(threads) as pool:
-            for es in pool.map(walk, containers):
-                entries.extend(es)
-    if progress_desc:
-        _log(f'{progress_desc}: found {len(entries)} files')
+        _log(f'listing {root}: found {len(files)} files, {len(containers)} of them tars; reading the tar headers')
+        paths = [(os.path.join(root, f.relpath), f.size) for f in containers]
+        for members, f in zip(walk_containers(reader, paths, threads, progress), containers):
+            entries.extend(Entry(f'{f.relpath}/{m.name}', m.size, f.mtime_ns, m.data_offset, m.size)
+                           for m in members if not posixpath.basename(m.name).startswith('.'))
+    _log(f'listing {root}: found {len(entries)} files' + (' (including tar members)' if containers else ''))
     return entries
 
 
@@ -432,7 +488,8 @@ def _check_some_caption(d: DirectoryConfig, m: 'Manifest'):
                            f'caption_fn)')
 
 
-def scan_directory(d: DirectoryConfig, storage=None, threads: int | None = None) -> tuple[pa.Table, dict]:
+def scan_directory(d: DirectoryConfig, storage=None, threads: int | None = None,
+                   progress: bool = True) -> tuple[pa.Table, dict]:
     """List one directory. Returns (manifest table sorted by path, skipped counts). threads=None: chosen per
     source path by scan_threads_for."""
     storage = storage or default_storage()
@@ -455,10 +512,11 @@ def scan_directory(d: DirectoryConfig, storage=None, threads: int | None = None)
     items = {}            # path -> Entry
     sidecars = {}         # stem key -> Entry
     if d.metadata_file:
+        _log(f'{where}: reading {d.metadata_file}')
         meta_rows = _read_metadata_rows(reader, d.metadata_file)
         _check_caption_columns(d, meta_rows, where)
     else:
-        for e in list_tree(d.path, storage, reader, threads, exclude, progress_desc=f'listing {d.path}'):
+        for e in list_tree(d.path, storage, reader, threads, exclude, progress):
             mt = media_type_of(e.path)
             if mt is not None:
                 items[e.path] = e
@@ -497,8 +555,9 @@ def scan_directory(d: DirectoryConfig, storage=None, threads: int | None = None)
         if has_refs and d.control_paths:
             raise ListingError(f'{where}: the metadata refs column cannot be combined with control_path')
         paths = [norm_meta_path(r.get('file'), 'file') for r in meta_rows]
-        with ThreadPoolExecutor(threads) as pool:
-            stats = list(pool.map(stat_path, paths))
+        resolved = [reader.resolve(p) for p in paths if any(f'{s}/' in p.lower() for s in CONTAINER_SUFFIXES)]
+        reader.index_containers(sorted({f for f, member in resolved if member is not None}), threads, progress)
+        stats = _map_with_bar(stat_path, paths, threads, 'checking files', progress)
         for p, r, st in zip(paths, meta_rows, stats):
             if media_type_of(p) is None:
                 raise ListingError(f'{where}: metadata file entry {p!r} is not a supported image/video type')
@@ -518,13 +577,13 @@ def scan_directory(d: DirectoryConfig, storage=None, threads: int | None = None)
     ctrl_maps = []
     for k, cp in enumerate(d.control_paths):
         cr = SourceReader(cp, storage)
-        ents = list_tree(cp, storage, cr, scan_threads_for(cp, path_threads))
+        ents = list_tree(cp, storage, cr, scan_threads_for(cp, path_threads), progress=progress)
         ctrl_maps.append((cp, _stem_map(ents, f'{where} control_path {cp}')))
     mask_map = None
     if d.mask_path:
         mr = SourceReader(d.mask_path, storage)
-        mask_map = _stem_map(list_tree(d.mask_path, storage, mr, scan_threads_for(d.mask_path, path_threads)),
-                             f'{where} mask_path {d.mask_path}')
+        ents = list_tree(d.mask_path, storage, mr, scan_threads_for(d.mask_path, path_threads), progress=progress)
+        mask_map = _stem_map(ents, f'{where} mask_path {d.mask_path}')
 
     # ---- captions (parallel reads)
     def caption_for(p):
@@ -551,13 +610,13 @@ def scan_directory(d: DirectoryConfig, storage=None, threads: int | None = None)
         # By the offset found when listing: read_path would walk the tar's headers again to find the member.
         return [reader.read_item(sc).decode('utf-8', errors='replace').strip()]
 
-    with ThreadPoolExecutor(threads) as pool:
-        captions = list(pool.map(caption_for, paths))
+    captions = _map_with_bar(caption_for, paths, threads, 'reading captions', progress)
 
     # ---- refs, masks, revisions
     cols = {name: [] for name, _ in MANIFEST_BASE_FIELDS}
     extra_cols = {}
-    for p, caps in zip(paths, captions):
+    for p, caps in _bar(progress, iterable=zip(paths, captions), desc='building the manifest', total=len(paths),
+                        unit=' items'):
         e = items[p]
         r = meta_by_path.get(p, {})
         refs, ref_revs = [], []
@@ -681,7 +740,7 @@ def check_cache_writable(d: DirectoryConfig):
 
 
 def ensure_manifest(d: DirectoryConfig, storage=None, rescan: bool = False, threads: int | None = None,
-                    log=_log) -> Manifest:
+                    log=_log, progress: bool = True) -> Manifest:
     """Rank 0: trust an existing manifest, or list (again). Returns the current manifest."""
     storage = storage or default_storage()
     check_cache_writable(d)
@@ -691,7 +750,7 @@ def ensure_manifest(d: DirectoryConfig, storage=None, rescan: bool = False, thre
     if old is not None and not rescan:
         _check_some_caption(d, old)
         return old
-    table, skipped = scan_directory(d, storage, threads)
+    table, skipped = scan_directory(d, storage, threads, progress)
     if old is not None:
         diff = diff_manifests(old.table, table)
         log(f'{d.name()}: rescan: {len(diff["added"])} added, {len(diff["removed"])} removed, {len(diff["changed"])} changed')
