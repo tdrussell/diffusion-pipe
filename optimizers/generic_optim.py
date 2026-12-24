@@ -37,6 +37,13 @@ FULL_SIZE_STATE = {'exp_avg', 'exp_avg_sq', 'automagic_lr', 'shift'}
 MAX_BATCH_NUMEL = 16 * 2**20
 
 
+def get_matrix_shape(p):
+    """The (*stack, rows, cols) that the matrix methods see a parameter with at least 2 dimensions as."""
+    if p.ndim >= 4:  # conv kernel (out, in, height, width): one row per output channel
+        return p.shape[0], p.shape[1:].numel()
+    return tuple(p.shape)
+
+
 def accumulate_second_moment_(second_moment, value, beta2):
     if beta2 < 1:
         second_moment.mul_(beta2).add_(value, alpha=1.0 - beta2)
@@ -82,8 +89,8 @@ class GenericOptim(Optimizer):
             Whole optimizer. "ema" is the standard Adam/RMSprop second moment. "factored" stores only its row and column
             means, like Adafactor. "none" is the same as b2=0.
         muon, adamuon, normuon, sinkhorn (`bool`, defaults to `False`):
-            At most one can be enabled: the method for matrices (or 3D stacks of them) with both sides at least 32.
-            Other parameters, including conv kernels, use Adam.
+            At most one can be enabled: the method for matrices (or 3D stacks of them) with both sides at least 32. Conv
+            kernels count as matrices with a row per output channel. Other parameters use Adam.
         polar_express (`bool`, defaults to `False`):
             Whole optimizer. Orthogonalize with Polar Express instead of Newton-Schulz in the Muon variants.
         automagic (`bool`, defaults to `False`):
@@ -230,7 +237,7 @@ class GenericOptim(Optimizer):
         return batches
 
     def _get_method(self, group, p):
-        if p.ndim in (2, 3) and min(p.shape[-2:]) >= MIN_MATRIX_DIM:
+        if p.ndim >= 2 and min(get_matrix_shape(p)[-2:]) >= MIN_MATRIX_DIM:
             for method in MATRIX_METHODS:
                 if group[method]:
                     return method
@@ -254,7 +261,10 @@ class GenericOptim(Optimizer):
     def _get_state_shapes(self, batch):
         """The state tensors that each parameter in the batch needs."""
         group, method, p = batch.group, batch.method, batch.params[0]
-        *stack, rows, cols = p.shape if p.ndim >= 2 else (1, 1)
+        if method in MATRIX_METHODS:
+            *stack, rows, cols = get_matrix_shape(p)
+        else:
+            *stack, rows, cols = p.shape if p.ndim >= 2 else (1, 1)
         shapes = {}  # None: the parameter's shape
         if self._uses_momentum(group):
             shapes['exp_avg'] = None
@@ -343,12 +353,14 @@ class GenericOptim(Optimizer):
     def _get_hyperparams(self, group, p):
         beta1, beta2 = group['betas']
         step = self.state[p]['step']
+        # Automagic compares the gradient's sign with the previous steps, so all learning rates stay the same in the first.
+        lr_bump = group['lr_bump'] if step > 1 else 0.0
         hp = Hyperparams(
             lr=0.0 if group['automagic'] else group['lr'], weight_decay=group['weight_decay'], eps=group['eps'],
             beta1=beta1, beta1_weight=1.0 - beta1, beta2=beta2, beta2_weight=1.0 - beta2 if beta2 < 1 else 1.0,
-            lr_bump=group['lr_bump'], lr_decrease=group['lr_decrease_factor'] * group['lr_bump'],
+            lr_bump=lr_bump, lr_decrease=group['lr_decrease_factor'] * lr_bump,
             min_lr=group['min_lr'], max_lr=group['max_lr'],
-            polarity_from_exp_avg=self._uses_momentum(group) and step > 1,
+            polarity_from_exp_avg=self._uses_momentum(group),
         )
         if group['correct_bias']:
             if self._uses_momentum(group):
@@ -376,6 +388,7 @@ class GenericOptim(Optimizer):
                 momentum_step_(p.grad, exp_avg, automagic_lr, hp, seed)
             momentum = torch.stack([p.grad for p in params] if exp_avgs is nones else exp_avgs)
             directions, scale = self._get_directions(batch, state, momentum, hyperparams)
+            directions = directions.view(len(params), *params[0].shape)
             for p, direction, automagic_lr, shift, hp in zip(params, directions, automagic_lrs, shifts, hyperparams):
                 apply_direction_(p, direction, automagic_lr, shift, hp, scale)
 
@@ -389,11 +402,13 @@ class GenericOptim(Optimizer):
     def _get_directions(self, batch, state, momentum, hyperparams):
         """momentum is a stack with one tensor per parameter. Returns a stack of directions, and a factor for all of them."""
         method = batch.method
-        rows, cols = momentum.shape[-2:]
         if method == 'factored':
             grads = torch.stack([p.grad for p in batch.params])
             momentum = momentum.float().mul_(self._per_param([hp.exp_avg_correction for hp in hyperparams], momentum))
             return momentum.div_(self._factored_denominator(batch, state, grads, hyperparams)), 1.0
+
+        momentum = momentum.reshape(len(batch.params), *get_matrix_shape(batch.params[0]))
+        rows, cols = momentum.shape[-2:]
         if method == 'sinkhorn':
             # A 3D parameter counts as one matrix, with its last dimensions flattened.
             return sr_sinkhorn(momentum.flatten(2)).view(momentum.shape), MATRIX_UPDATE_RMS
@@ -406,7 +421,7 @@ class GenericOptim(Optimizer):
                 directions.div_(self._factored_denominator(batch, state, directions, hyperparams))
             else:
                 for direction, exp_avg_sq, hp, seed in zip(directions, state['exp_avg_sq'], hyperparams, batch.seeds):
-                    normalize_by_second_moment_(direction, exp_avg_sq, hp, seed)
+                    normalize_by_second_moment_(direction.view(exp_avg_sq.shape), exp_avg_sq, hp, seed)
             rms = torch.linalg.vector_norm(directions.flatten(1), dim=1) / math.sqrt(batch.params[0].numel())
             return directions.div_(self._per_param(rms + batch.group['eps'], directions)), MATRIX_UPDATE_RMS
         if method == 'normuon':

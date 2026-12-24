@@ -80,23 +80,23 @@ def sr_sinkhorn(update: torch.Tensor) -> torch.Tensor:
     and column-wise L2 norm, driving it toward a fixed point that uniformly
     distributes update magnitudes. The result is float32, with an RMS of 1.
 
-    The first version was adapted from https://github.com/Koratahiu/Advanced_Optimizers. This one gives the same result, but
-    instead of rescaling the matrix in each iteration, it keeps track of one scale per row and column. The squared norms of
-    the rescaled matrix are matrix-vector products with the squared matrix.
+    The first version was adapted from https://github.com/Koratahiu/Advanced_Optimizers. This one doesn't have its lower bound
+    on the norms, which left matrices with tiny gradients less normalized. And instead of rescaling the matrix in each
+    iteration, it keeps track of one (squared) scale per row and column: the squared norms of the rescaled matrix are
+    matrix-vector products with the squared matrix.
     """
     m, n = update.shape[-2:]
-    # Gradients can be so small that their squares underflow. Make the largest element 1, and undo it in the row scale.
-    largest = update.abs().amax(dim=(-2, -1), keepdim=True).float().clamp_min_(1e-18)
-    X = update / largest
+    # Gradients can be so small that their squares underflow, so make the largest element 1. The result doesn't depend on it.
+    largest = torch.linalg.vector_norm(update, ord=float('inf'), dim=(-2, -1), keepdim=True, dtype=torch.float32)
+    X = update / largest.clamp_min_(torch.finfo(torch.float32).tiny)
     X_sq = X.square()
-    row_scale_sq = largest.square().repeat(1, m, 1)
+    row_scale_sq = X.new_ones(X.shape[0], m, 1)
     col_scale_sq = X.new_ones(X.shape[0], n, 1)
 
     def rescale_(scale_sq, X_sq, other_scale_sq, size):
-        norm_sq = torch.bmm(X_sq, other_scale_sq).mul_(scale_sq)
-        # Bring norms to sqrt(size). Stability floor: equivalent to a single-element vector norm lower bound. The upper
-        # limit is for rows and columns of zeros, whose scale would overflow otherwise.
-        scale_sq.mul_(size).div_(norm_sq.clamp_min_(1 / size)).clamp_max_(1e30)
+        # Bring norms to sqrt(size). The upper limit is for rows and columns of zeros, whose scale would be infinite.
+        torch.bmm(X_sq, other_scale_sq, out=scale_sq)
+        scale_sq.reciprocal_().mul_(size).clamp_max_(1e36)
 
     for _ in range(SINKHORN_ITERATIONS):
         # Normalizing the longer dimension first aids stability.
@@ -106,4 +106,4 @@ def sr_sinkhorn(update: torch.Tensor) -> torch.Tensor:
             else:
                 rescale_(col_scale_sq, X_sq.mT, row_scale_sq, m)
 
-    return (X * row_scale_sq.sqrt_()).mul_(col_scale_sq.sqrt_().mT)
+    return X.mul_(row_scale_sq.sqrt_()).mul_(col_scale_sq.sqrt_().mT)

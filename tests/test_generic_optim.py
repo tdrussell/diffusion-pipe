@@ -59,7 +59,7 @@ def rms(x):
 
 @all_methods
 @all_dtypes
-@pytest.mark.parametrize('shape', [(48, 64), (64, 48), (3, 40, 64), (8, 64), (64,), (16, 8, 3, 3), (4, 4, 32, 40)], ids=str)
+@pytest.mark.parametrize('shape', [(48, 64), (64, 48), (3, 40, 64), (8, 64), (64,), (16, 8, 3, 3), (40, 8, 3, 3)], ids=str)
 def test_every_method_updates_every_shape(kwargs, dtype, shape):
     p = make_param(*shape, dtype=dtype)
     before = p.detach().clone()
@@ -166,17 +166,17 @@ def test_sinkhorn_normalizes_rows_and_columns():
 
 def test_sinkhorn_matches_rescaling_the_matrix():
     for shape in [(48, 64), (64, 48)]:
-        for scale in (1.0, 1e-6, 1e-12):  # the small ones are affected by the stability floor
+        for scale in (1.0, 1e-6, 1e-25):
             x = make_param(1, *shape).detach() * scale
             x[0, 7] *= 1e-6
             x[0, 3] = 0.0
             x[0, :, 5] = 0.0
-            expected = x[0].clone()
+            expected = x[0].double()
             first = 0 if shape[0] > shape[1] else 1
             for dim in (first, 1 - first) * 5:
                 size = shape[dim]
-                expected *= size**0.5 / expected.norm(dim=dim, keepdim=True).clamp_min(size**-0.5)
-            torch.testing.assert_close(sr_sinkhorn(x)[0], expected, rtol=1e-4, atol=1e-6)
+                expected *= size**0.5 / expected.norm(dim=dim, keepdim=True).clamp_min(1e-100)
+            torch.testing.assert_close(sr_sinkhorn(x)[0], expected.float(), rtol=1e-4, atol=1e-6)
 
 
 @pytest.mark.parametrize('kwargs, state_key', [
@@ -268,7 +268,8 @@ def test_triton_kernels_match_pytorch(monkeypatch, dtype, has_exp_avg, has_exp_a
 def test_batches_do_not_mix_parameters(monkeypatch, kwargs, dtype, max_batch_numel):
     """Each parameter is updated as if it were the only one."""
     monkeypatch.setattr(generic_optim, 'MAX_BATCH_NUMEL', max_batch_numel)
-    shapes = [(48, 64), (64, 48), (48, 64), (64,), (48, 64), (2, 48, 64), (48, 64), (8, 64), (48, 64), (2, 48, 64)]
+    shapes = [(48, 64), (64, 48), (48, 64), (64,), (48, 64), (2, 48, 64), (48, 64), (8, 64), (48, 64), (2, 48, 64),
+              (48, 8, 3, 3), (48, 8, 3, 3)]
     params = [make_param(*shape, dtype=dtype, seed=i) for i, shape in enumerate(shapes)]
     before = [p.detach().float().clone() for p in params]
     grads = [make_grads(p, 3, seed=100 + i, scale=0.5**i) for i, p in enumerate(params)]
@@ -319,6 +320,34 @@ def test_matrix_methods_have_the_same_update_scale(method):
     before = p.detach().clone()
     run_steps(GenericOptim([p], lr=1.0, **{method: True}), p, make_grads(p, 1))
     assert rms(p - before) == pytest.approx(0.2, rel=0.2)
+
+
+@pytest.mark.parametrize('method', MATRIX_METHODS)
+@pytest.mark.parametrize('second_moment_type', ['ema', 'factored'])
+@all_dtypes
+def test_conv_kernels_are_matrices(method, second_moment_type, dtype):
+    """With one row per output channel."""
+    conv = make_param(48, 8, 3, 3, dtype=dtype)
+    matrix = torch.nn.Parameter(conv.detach().clone().flatten(1))
+    before = matrix.detach().clone()
+    grads = make_grads(conv, 3)
+    options = {'lr': 1e-2, 'second_moment_type': second_moment_type, method: True}
+    run_steps(GenericOptim([conv], **options), conv, grads)
+    run_steps(GenericOptim([matrix], **options), matrix, [grad.flatten(1) for grad in grads])
+    assert not torch.equal(matrix, before)
+    assert torch.equal(conv.flatten(1), matrix)
+
+
+@pytest.mark.parametrize('beta1', [0.0, 0.9])
+@all_dtypes
+def test_automagic_starts_the_same_for_both_signs(beta1, dtype):
+    p = make_param(8, 8, dtype=dtype)
+    grad = torch.ones_like(p)
+    grad[:, ::2] = -1
+    optimizer = GenericOptim([p], betas=(beta1, 0.99), automagic=True, lr_bump=2**-20)
+    for step in range(1, 4):
+        run_steps(optimizer, p, [grad])
+        torch.testing.assert_close(optimizer.state[p]['automagic_lr'], (grad * step * 2**-20))
 
 
 @all_dtypes
