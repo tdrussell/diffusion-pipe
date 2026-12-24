@@ -10,7 +10,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import copy
 import json
 import math
 import os.path
@@ -19,6 +18,7 @@ import re
 import torch
 from torch import nn
 import torch.nn.functional as F
+from einops import rearrange
 import safetensors
 import transformers
 from transformers import T5TokenizerFast, T5EncoderModel, AutoTokenizer, AutoModelForCausalLM
@@ -233,6 +233,32 @@ def _param_dtype(name, p, dtype, transformer_dtype):
 
 
 TEXT_SEQ_LEN = 512
+PATCH_SIZE = 2
+
+
+# A micro-batch of differently sized images (aspect-ratio bucketing off) is trained as "strips": the 2x2 patches of each
+# image are laid out in a single row, in the model's token order, and the rows are padded to the same length. The images
+# have about the same area, so there is little padding. To the model a strip is an image of one patch row; only the RoPE
+# positions and the self-attention need the real sizes, which are passed along as (height, width) in patches.
+
+def to_strips(images):
+    """List of [C, 1, H, W] tensors -> [B, C, 1, PATCH_SIZE, PATCH_SIZE * L], zero-padded to the most patches L."""
+    strips = [rearrange(x, 'c t (h p) (w q) -> c t p (h w q)', p=PATCH_SIZE, q=PATCH_SIZE) for x in images]
+    length = max(x.shape[-1] for x in strips)
+    return torch.stack([F.pad(x, (0, length - x.shape[-1])) for x in strips])
+
+
+def from_strips(strips, sizes):
+    """Inverse of to_strips. sizes: [B, 2] tensor of (height, width) in patches."""
+    return [
+        rearrange(x[..., :h * w * PATCH_SIZE], 'c t p (h w q) -> c t (h p) (w q)', h=h, w=w, q=PATCH_SIZE)
+        for x, (h, w) in zip(strips, sizes.tolist(), strict=True)
+    ]
+
+
+def resize_mask(mask, size):
+    """Pixel-space mask [B, img_h, img_w] -> [B, 1, 1, h, w] at the latent size."""
+    return F.interpolate(mask.unsqueeze(1), size=tuple(size), mode='nearest-exact').unsqueeze(2)
 
 
 def _tokenize(tokenizer, prompts):
@@ -627,15 +653,7 @@ class CosmosPredict2Pipeline(BasePipeline):
     # t=0 and t=1, and 0.5 at t=0.5. So, the middle timesteps are downweighted slightly. I left out this weighting because I don't
     # see any justification or point to doing it. As such, everything here aligns with the other rectified flow models.
     def prepare_inputs(self, inputs, timestep_quantile=None):
-        if isinstance(inputs['latents'], list):
-            # dataset_v2 collates differently shaped items into lists, which happens only with aspect-ratio bucketing off.
-            raise ValueError(
-                f'{self.name} needs every item in a micro-batch to have the same size, but got '
-                f'{len(inputs["latents"])} items of different sizes. This happens when aspect-ratio bucketing is off '
-                '(no min_ar / max_ar / num_ar_buckets / ar_buckets at the top level of the dataset config): turn it on, '
-                'or set the micro-batch size to 1 (micro_batch_size_per_gpu, or image_micro_batch_size_per_gpu if set).'
-            )
-        latents = inputs['latents'].float()
+        latents = inputs['latents']
         mask = inputs['mask']
 
         if self.cache_text_embeddings:
@@ -665,12 +683,21 @@ class CosmosPredict2Pipeline(BasePipeline):
                 t5_attn_mask = t5_attn_mask[:, :tgt_len]
         prompt_embeds_or_batch_encoding = (src_tokens, attn_mask, t5_input_ids, t5_attn_mask)
 
-        bs, channels, num_frames, h, w = latents.shape
-
-        if mask is not None:
-            mask = mask.unsqueeze(1)  # make mask (bs, 1, img_h, img_w)
-            mask = F.interpolate(mask, size=(h, w), mode='nearest-exact')  # resize to latent spatial dimension
-            mask = mask.unsqueeze(2)  # make mask same number of dims as target
+        if isinstance(latents, list):
+            # Images of different sizes (aspect-ratio bucketing off).
+            sizes = torch.tensor([[x.shape[-2] // PATCH_SIZE, x.shape[-1] // PATCH_SIZE] for x in latents])
+            if mask is not None:
+                mask = to_strips([resize_mask(m.unsqueeze(0), x.shape[-2:]).squeeze(0) for m, x in zip(mask, latents)])
+            latents = to_strips(latents).float()
+            token_counts = sizes.prod(dim=1).tolist()
+        else:
+            sizes = None
+            latents = latents.float()
+            h, w = latents.shape[-2:]
+            if mask is not None:
+                mask = resize_mask(mask, (h, w))
+            token_counts = [(h // PATCH_SIZE) * (w // PATCH_SIZE)] * len(latents)
+        bs = len(latents)
 
         timestep_sample_method = self.model_config.get('timestep_sample_method', 'logit_normal')
 
@@ -694,8 +721,8 @@ class CosmosPredict2Pipeline(BasePipeline):
         if shift := self.model_config.get('shift', None):
             t = (t * shift) / (1 + (shift - 1) * t)
         elif self.model_config.get('flux_shift', False):
-            mu = get_lin_function(y1=0.5, y2=1.15)((h // 2) * (w // 2))
-            t = time_shift(mu, 1.0, t)
+            get_mu = get_lin_function(y1=0.5, y2=1.15)
+            t = torch.cat([time_shift(get_mu(n), 1.0, t_i) for n, t_i in zip(token_counts, t.split(1), strict=True)])
 
         noise = torch.randn_like(latents)
         t_expanded = t.view(-1, 1, 1, 1, 1)
@@ -703,7 +730,10 @@ class CosmosPredict2Pipeline(BasePipeline):
         target = noise - latents
         t = t.view(-1, 1)
 
-        return (noisy_latents, t, *prompt_embeds_or_batch_encoding), (target, mask)
+        features = (noisy_latents, t, *prompt_embeds_or_batch_encoding)
+        if sizes is None:
+            return features, (target, mask)
+        return (*features, sizes), (target, sizes, mask)
 
     def to_layers(self):
         transformer = self.transformer
@@ -798,7 +828,19 @@ class CosmosPredict2Pipeline(BasePipeline):
 
     def get_loss_fn(self):
         def loss_fn(output, label):
-            target, mask = label
+            target, *sizes, mask = label
+            if not sizes:
+                return same_size_loss_fn(output, target, mask)
+            # Average over images, so that each counts the same whatever its size, as with a same-size batch.
+            outputs, targets = from_strips(output, sizes[0]), from_strips(target, sizes[0])
+            masks = from_strips(mask, sizes[0]) if mask.numel() > 0 else [mask] * len(outputs)
+            losses = [
+                same_size_loss_fn(o.unsqueeze(0), t.unsqueeze(0), m.unsqueeze(0))
+                for o, t, m in zip(outputs, targets, masks, strict=True)
+            ]
+            return torch.stack(losses).mean()
+
+        def same_size_loss_fn(output, target, mask):
             with torch.autocast('cuda', enabled=False):
                 output = output.to(torch.float32)
                 target = target.to(output.device, torch.float32)
@@ -861,7 +903,9 @@ class InitialLayer(nn.Module):
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        x_B_C_T_H_W, timesteps_B_T, *prompt_embeds_or_batch_encoding = inputs
+        # sizes: only with differently sized images, see to_strips.
+        x_B_C_T_H_W, timesteps_B_T, *prompt_embeds_or_batch_encoding = inputs[:6]
+        sizes = inputs[6:]
 
         if torch.is_floating_point(prompt_embeds_or_batch_encoding[0]):
             crossattn_emb, attn_mask, t5_input_ids, t5_attn_mask = prompt_embeds_or_batch_encoding
@@ -885,7 +929,7 @@ class InitialLayer(nn.Module):
 
         # Only pass what later layers use: with pipeline parallelism, every floating-point tensor sent to the next
         # stage must receive a gradient there, or DeepSpeed fails in _exec_send_grads.
-        outputs = make_contiguous(x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, t5_input_ids, attn_mask, t5_attn_mask, adaln_lora_B_T_3D)
+        outputs = make_contiguous(x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, t5_input_ids, attn_mask, t5_attn_mask, adaln_lora_B_T_3D, *sizes)
         return _enable_float_grads(outputs)
 
 
@@ -896,7 +940,7 @@ class LLMAdapterLayer(nn.Module):
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, t5_input_ids, attn_mask, t5_attn_mask, adaln_lora_B_T_3D = inputs
+        x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, t5_input_ids, attn_mask, t5_attn_mask, adaln_lora_B_T_3D, *sizes = inputs
 
         if self.llm_adapter is not None:
             crossattn_emb = self.llm_adapter(
@@ -907,7 +951,7 @@ class LLMAdapterLayer(nn.Module):
             )
             crossattn_emb = torch.where(t5_attn_mask.bool().unsqueeze(-1), crossattn_emb, 0)
 
-        return make_contiguous(x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, adaln_lora_B_T_3D)
+        return make_contiguous(x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, adaln_lora_B_T_3D, *sizes)
 
 
 class TransformerLayer(nn.Module):
@@ -916,18 +960,26 @@ class TransformerLayer(nn.Module):
         self.block = block
         self.block_idx = block_idx
         self.offloader = offloader
-        # Deepcopy non-persistent RoPE buffers (0 params, ~90 KB) so each pipeline stage gets them on its own GPU
-        # without sending RoPE tensors between stages or backpropagating into them.
-        self.pos_embedder = copy.deepcopy(pos_embedder)
+        # Each block computes the RoPE itself, so it isn't sent between pipeline stages or backpropagated into.
+        self.pos_embedder = pos_embedder
         self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, adaln_lora_B_T_3D = inputs
+        x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, adaln_lora_B_T_3D, *sizes = inputs
 
         self.offloader.wait_for_block(self.block_idx)
         _, T, H, W, _ = x_B_T_H_W_D.shape
-        rope_cos_sin = self.pos_embedder.get_cos_sin(T, H, W, x_B_T_H_W_D.dtype)
+        token_idx = torch.arange(T * H * W, device=x_B_T_H_W_D.device).unsqueeze(0)
+        if sizes:
+            # Strips (see to_strips). Positions past an image's last patch are padding, and never used.
+            heights, widths = sizes[0].split(1, dim=1)
+            t_idx, h_idx, w_idx = torch.zeros_like(token_idx).expand(len(widths), -1), token_idx // widths, token_idx % widths
+            seq_lens = (heights * widths).squeeze(1)
+        else:
+            t_idx, h_idx, w_idx = token_idx // (H * W), token_idx // W % H, token_idx % W
+            seq_lens = None
+        rope_cos_sin = self.pos_embedder.get_cos_sin(t_idx, h_idx, w_idx, x_B_T_H_W_D.dtype)
         x_B_T_H_W_D = self.block(
             x_B_T_H_W_D,
             t_embedding_B_T_D,
@@ -935,6 +987,7 @@ class TransformerLayer(nn.Module):
             adaln_lora_B_T_3D=adaln_lora_B_T_3D,
             rope_cos_sin=rope_cos_sin,
             crossattn_full_len=TEXT_SEQ_LEN,
+            seq_lens=seq_lens,
         )
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
@@ -942,7 +995,7 @@ class TransformerLayer(nn.Module):
             # FinalLayer doesn't use crossattn_emb. Don't send it: with a pipeline stage boundary before
             # FinalLayer, it would get no gradient there and DeepSpeed would fail in _exec_send_grads.
             return make_contiguous(x_B_T_H_W_D, t_embedding_B_T_D, adaln_lora_B_T_3D)
-        return make_contiguous(x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, adaln_lora_B_T_3D)
+        return make_contiguous(x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, adaln_lora_B_T_3D, *sizes)
 
 
 class FinalLayer(nn.Module):

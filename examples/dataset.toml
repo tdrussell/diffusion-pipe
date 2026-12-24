@@ -20,7 +20,8 @@ resolutions = [512]
 # Aspect ratio bucketing is on when any of min_ar / max_ar / num_ar_buckets / ar_buckets is set at the top level. For
 # the different AR buckets, the final size will be such that the areas match the resolutions you configured above.
 # Directories can override the values, but not turn it on or off. With it off, every image keeps its own aspect ratio
-# (resized to the resolution's area), which most models can only train with a micro-batch size of 1.
+# (resized to the resolution's area). Most models can only train that with a micro-batch size of 1; Cosmos-Predict2 and
+# Anima support any.
 # (dir) Min and max aspect ratios, given as width/height ratio.
 min_ar = 0.5
 max_ar = 2.0
@@ -31,6 +32,10 @@ num_ar_buckets = 7
 # Each entry can be width/height ratio, or (width, height) pair. But you can't mix them, because of TOML.
 # ar_buckets = [[512, 512], [448, 576]]
 # ar_buckets = [1.0, 1.5]
+
+# (dir) Only with aspect ratio bucketing off: skip images whose longer side is more than this many times the shorter
+# side. Changing it doesn't recompute any latents. Default: 4. Set to inf for no limit.
+# free_ar_max_ratio = 4
 
 # (dir) If you just want to use predetermined (width, height, frames) size buckets, set size_buckets instead of
 # resolutions and the aspect ratio bucket settings. Each image or video goes to the bucket with the closest aspect

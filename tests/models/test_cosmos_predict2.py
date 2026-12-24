@@ -11,6 +11,8 @@ No weight files are needed. Both are image models, so latents always have 1 fram
 - test_spec_pickles: the spec of a freshly built model pickles, as cache_dataset.py needs.
 - test_dataset_path: a two-image dataset cached with the spec, loaded by TrainingDataset and TrainerDataLoader as
   train.py does, then a training step on each micro-batch. Everything but DeepSpeed and the spawned processes.
+- test_free_ar_*: micro-batches of differently sized images (aspect-ratio bucketing off). They must give the same
+  predictions, loss and gradients as training on each image alone.
 - test_adapter_saving / test_full_model_saving: saving through utils.saver.Saver gives the expected keys, values and
   dtype; a saved adapter loads back with load_adapter_weights.
 """
@@ -440,3 +442,167 @@ def test_empty_captions_trimming(cache_text_embeddings):
     }
     loss = run_training_step(model, batch)
     assert loss.ndim == 0 and torch.isfinite(loss)
+
+
+# Latent (H, W) of differently sized images. Different token counts, so that the shorter ones are padded.
+FREE_AR_SIZES = [(8, 6), (4, 14)]
+
+
+def make_free_ar_batch(model, with_mask, sizes=FREE_AR_SIZES):
+    """make_batch with images of different sizes, which dataset_v2 collates into lists."""
+    batch = make_batch(model, with_mask=False)
+    batch['latents'] = [torch.randn(LATENT_CHANNELS, 1, h, w, dtype=torch.bfloat16) for h, w in sizes]
+    if with_mask:
+        batch['mask'] = [torch.ones(h * SPATIAL_COMPRESSION, w * SPATIAL_COMPRESSION) for h, w in sizes]
+        batch['mask'][0][:, : batch['mask'][0].shape[1] // 2] = 0
+    return batch
+
+
+def test_strips_round_trip():
+    images = [torch.randn(3, 1, h, w) for h, w in FREE_AR_SIZES]
+    sizes = torch.tensor(FREE_AR_SIZES) // 2
+    strips = cosmos_predict2.to_strips(images)
+    assert strips.shape == (2, 3, 1, 2, 2 * 14)
+    for image, restored in zip(images, cosmos_predict2.from_strips(strips, sizes), strict=True):
+        assert torch.equal(image, restored)
+    # Tokens are in the same order as the model's own patches: row by row.
+    assert torch.equal(strips[0, :, 0, :, 2:4], images[0][:, 0, 0:2, 2:4])
+    assert torch.equal(strips[0, :, 0, :, 6:8], images[0][:, 0, 2:4, 0:2])
+
+
+@pytest.mark.parametrize('compile_model', [False, True], ids=['eager', 'compiled'])
+@pytest.mark.parametrize('variant', ['cosmos_predict2', 'anima'])
+def test_free_ar_matches_single_images(variant, compile_model, monkeypatch):
+    torch.manual_seed(0)
+    # Low enough for the multiscale loss to apply to these tiny images, as it needs their 2D layout.
+    monkeypatch.setattr(cosmos_predict2, 'MULTISCALE_LOSS_THRESHOLDS', [1])
+    model = make_model(variant, 'full')
+    model.multiscale_loss_weight = 0.5
+    # fp32, so that rounding doesn't hide a wrong result.
+    model.transformer.float()
+    for cls in (cosmos_predict2.InitialLayer, cosmos_predict2.LLMAdapterLayer, cosmos_predict2.TransformerLayer, cosmos_predict2.FinalLayer):
+        monkeypatch.setattr(cls, 'forward', torch.autocast('cuda', dtype=torch.float32)(cls.forward.__wrapped__))
+    features, label = model.prepare_inputs(make_free_ar_batch(model, with_mask=True))
+    features = tuple(x.cuda().float() if x.is_floating_point() else x.cuda() for x in features)
+    label = tuple(x.cuda() for x in label)
+    sizes = features[-1]
+    assert (sizes * 2).tolist() == [list(x) for x in FREE_AR_SIZES]
+    loss_fn = model.get_loss_fn()
+
+    def run(layers, x, label):
+        for layer in layers:
+            x = layer(x)
+        return x, loss_fn(x, label)
+
+    # Reference: each image on its own, on the same-size code path.
+    layers = model.to_layers()
+    split = [cosmos_predict2.from_strips(x, sizes) for x in (features[0], *label[::2])]
+    outputs_ref, losses_ref = [], []
+    for i, (latents, target, mask) in enumerate(zip(*split, strict=True)):
+        x = (latents.unsqueeze(0), *(f[i:i + 1] for f in features[1:-1]))
+        output, loss = run(layers, x, (target.unsqueeze(0), mask.unsqueeze(0)))
+        outputs_ref.append(output)
+        losses_ref.append(loss)
+    loss_ref = torch.stack(losses_ref).mean()
+    loss_ref.backward()
+    grads_ref = {n: p.grad.clone() for n, p in model.transformer.named_parameters()}
+    model.transformer.zero_grad()
+
+    if compile_model:
+        torch._dynamo.reset()
+        for layer in layers:
+            layer.compile(dynamic=True)
+    output, loss = run(layers, features, label)
+    loss.backward()
+
+    for image, image_ref in zip(cosmos_predict2.from_strips(output, sizes), outputs_ref, strict=True):
+        torch.testing.assert_close(image, image_ref[0], atol=1e-4, rtol=1e-3)
+    torch.testing.assert_close(loss, loss_ref, atol=1e-5, rtol=1e-4)
+    for n, p in model.transformer.named_parameters():
+        torch.testing.assert_close(p.grad, grads_ref[n], atol=1e-4, rtol=1e-2, msg=lambda m, n=n: f'{n}: {m}')
+
+
+@pytest.mark.parametrize('checkpointing', [None, *CHECKPOINT_CONFIGS])
+@pytest.mark.parametrize('adapter', ['lora', 'full'])
+def test_free_ar_training_step(adapter, checkpointing):
+    torch.manual_seed(0)
+    model = make_model('anima', adapter)
+    checkpoint_func = get_activation_checkpoint_func(CHECKPOINT_CONFIGS[checkpointing]) if checkpointing else None
+    loss = run_training_step(model, make_free_ar_batch(model, with_mask=True), checkpoint_func=checkpoint_func)
+    assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
+    check_trainable(model, adapter)
+
+
+@pytest.mark.parametrize('variant', ['cosmos_predict2', 'anima'])
+def test_free_ar_pipeline_stage_boundaries(variant):
+    torch.manual_seed(0)
+    model = make_model(variant, 'lora')
+    check_pipeline_stage_boundaries(model, make_free_ar_batch(model, with_mask=False))
+
+
+@pytest.mark.parametrize('compile_model', [False, True], ids=['eager', 'compiled'])
+def test_free_ar_selective_activation_checkpointing(compile_model):
+    torch.manual_seed(0)
+    model = make_model('anima', 'lora')
+    layers = [
+        SelectiveCheckpointLayer(layer) if type(layer).__name__ in model.checkpointable_layers else layer
+        for layer in model.to_layers()
+    ]
+    if compile_model:
+        torch._dynamo.reset()
+        for layer in layers:
+            layer.compile(dynamic=True)
+    # Every micro-batch has other lengths, and some have images of one size only.
+    for sizes in (FREE_AR_SIZES, [(6, 8), (10, 6)], None, [(4, 4), (2, 18)]):
+        batch = make_batch(model, with_mask=False) if sizes is None else make_free_ar_batch(model, with_mask=False, sizes=sizes)
+        features, label = model.prepare_inputs(batch)
+        x = tuple(t.cuda() for t in features)
+        for layer in layers:
+            x = layer(x)
+        *targets, _ = label
+        loss = model.get_loss_fn()(x, (*(t.cuda() for t in targets), torch.tensor([])))
+        loss.backward()
+        assert torch.isfinite(loss)
+    check_trainable(model, 'lora')
+
+
+def test_free_ar_very_long_images():
+    # No limit on the number of patches along one side.
+    torch.manual_seed(0)
+    model = make_model('anima', 'lora')
+    loss = run_training_step(model, make_free_ar_batch(model, with_mask=False, sizes=[(2, 1400), (1204, 2)]))
+    assert torch.isfinite(loss)
+    batch = make_batch(model, with_mask=False)
+    batch['latents'] = torch.randn(BATCH_SIZE, LATENT_CHANNELS, 1, 1204, 2, dtype=torch.bfloat16)
+    assert torch.isfinite(run_training_step(model, batch))
+
+
+def test_free_ar_flux_shift_per_image():
+    # The timestep shift depends on each image's own token count.
+    model = make_model('anima', 'lora')
+    model.model_config['flux_shift'] = True
+    sizes = [(8, 8), (64, 64)]
+    (_, t, *_), _ = model.prepare_inputs(make_free_ar_batch(model, with_mask=False, sizes=sizes), timestep_quantile=0.5)
+    for (h, w), t_i in zip(sizes, t, strict=True):
+        batch = make_batch(model, with_mask=False)
+        batch['latents'] = torch.randn(BATCH_SIZE, LATENT_CHANNELS, 1, h, w)
+        (_, t_ref, *_), _ = model.prepare_inputs(batch, timestep_quantile=0.5)
+        torch.testing.assert_close(t_i, t_ref[0])
+    assert t[0] < t[1]
+
+
+def test_free_ar_dataset_path(tmp_path):
+    torch.manual_seed(0)
+    model = make_model('anima', 'lora')
+    model.init_random_vae(**TINY_VAE)
+    model.init_random_text_encoder(**TINY_QWEN3)
+    directory = write_image_dataset(tmp_path / 'data', [(96, 64), (64, 160)], CAPTIONS)
+    loader = cache_and_load(model, tmp_path, {'resolutions': [64]}, directory, micro_batch_size=2, gradient_accumulation_steps=1)
+    micro_batch = next(loader)
+    features, (target, sizes, mask, _) = micro_batch
+    assert sorted(sizes.tolist()) == [[3, 5], [6, 3]]
+    assert target.shape == features[0].shape == (2, LATENT_CHANNELS, 1, 2, 2 * 18)
+    assert mask.shape == (2, 1, 1, 2, 2 * 18)
+    loss = run_micro_batch(model, micro_batch)
+    assert torch.isfinite(loss)
+    check_trainable(model, 'lora')

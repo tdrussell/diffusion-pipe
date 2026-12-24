@@ -232,6 +232,38 @@ def test_train_and_resume_hybrid_dp_pp_full_compile(tmp_path):
     )
 
 
+def make_free_ar_config(tmp_path, **extra):
+    """Aspect-ratio bucketing off and 2 images per micro-batch: 8 images in 8 shapes, so micro-batches mix sizes."""
+    sizes = [(64, 64), (96, 64), (64, 96), (128, 64), (64, 128), (160, 64), (64, 160), (400, 64), (112, 64)]
+    image_dir, mask_dir = make_image_dir(tmp_path / 'free', sizes, [f'image {i}' for i in range(len(sizes))], masks_for=[0, 2])
+    config = make_config(tmp_path, 'anima', 'lora')
+    write_toml(config['dataset'], {
+        'resolutions': [64], 'directory': [{'path': str(image_dir), 'mask_path': str(mask_dir)}],
+    })
+    config |= {'micro_batch_size_per_gpu': 2, 'gradient_accumulation_steps': 2, **extra}
+    return write_toml(tmp_path / 'config.toml', config), config
+
+
+def check_free_ar(tmp_path, num_gpus=1, **extra):
+    config_path, config = make_free_ar_config(tmp_path, **extra)
+    log = run_cache(config_path, tmp_path / 'cache.log', num_gpus=num_gpus)
+    assert "'extreme_ar': 1" in log   # the 400x64 image
+    run_train(config_path, tmp_path / 'train.log', num_gpus=num_gpus)
+    scalars = read_scalars(only_run_dir(config['output_dir']))
+    check_finite_series(scalars, 'train/loss', range(1, FIRST_RUN_STEPS + 1))
+    check_finite_series(scalars, 'eval/loss', [0, 2])
+
+
+def test_free_ar(tmp_path):
+    check_free_ar(tmp_path)
+
+
+@pytest.mark.slow
+@two_gpus
+def test_free_ar_pipeline_parallel_selective_compile(tmp_path):
+    check_free_ar(tmp_path, num_gpus=2, pipeline_stages=2, activation_checkpointing='selective', compile=True)
+
+
 CAPTION_FN = '''
 import os
 
