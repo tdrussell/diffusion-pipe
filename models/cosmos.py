@@ -214,7 +214,7 @@ class CosmosPipeline(BasePipeline):
     def get_call_text_encoder_fn(self, text_encoder):
         def fn(captions, is_video):
             # args are lists
-            batch_encoding = self.tokenizer.batch_encode_plus(
+            batch_encoding = self.tokenizer(
                 captions,
                 return_tensors="pt",
                 truncation=True,
