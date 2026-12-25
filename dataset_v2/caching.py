@@ -275,11 +275,28 @@ class MediaWorkDataset(torch.utils.data.IterableDataset):
                     yield process_media_item(row, entries, self.spec, reader, t.store)
 
 
-def _loader(dataset, num_workers):
-    kw = dict(batch_size=None, num_workers=num_workers)
-    if num_workers > 0:
-        kw['prefetch_factor'] = 4
-    return torch.utils.data.DataLoader(dataset, **kw)
+def _own_memory(x):
+    """x with its tensors copied out of the shared memory they arrived in from a worker."""
+    if isinstance(x, torch.Tensor):
+        return x.clone()
+    if isinstance(x, (list, tuple)):
+        return type(x)(_own_memory(v) for v in x)
+    if isinstance(x, Prepared):
+        return replace(x, **{k: _own_memory(getattr(x, k)) for k in ('pixels', 'audio', 'mask', 'refs')})
+    return x
+
+
+def _load(dataset, num_workers):
+    """Yield the dataset's items, prepared by DataLoader workers (in this process if num_workers is 0).
+
+    The caller can keep any number of items. A tensor from a worker holds an open file descriptor for as long as it
+    is in shared memory, and items wait for a full batch (thousands of them, when there are many shapes), which would
+    exceed the open files limit (`ulimit -n`, often 1024). So each item is copied into ordinary memory first."""
+    if num_workers == 0:
+        yield from torch.utils.data.DataLoader(dataset, batch_size=None)
+        return
+    for x in torch.utils.data.DataLoader(dataset, batch_size=None, num_workers=num_workers, prefetch_factor=4):
+        yield _own_memory(x)
 
 
 # ---------------------------------------------------------------- the rank
@@ -457,10 +474,9 @@ class RankRunner:
             pending[0] -= sum(qbytes(p) for p in batch)
             self._encode_latents(batch)
 
-        loader = _loader(MediaWorkDataset(tasks, self.spec), o.caching_num_workers)
         # A named iterator: on an error, the traceback keeps it (and its workers) alive, so a failing spawned rank
         # exits at once (_fail_fast) instead of first shutting the workers down, which can take a minute.
-        batches = iter(loader)
+        batches = _load(MediaWorkDataset(tasks, self.spec), o.caching_num_workers)
         for results in batches:
             for r in results:
                 w = self.writer(r.store)
@@ -481,7 +497,7 @@ class RankRunner:
         for qk in list(queues):
             flush(qk)
         bar.close()
-        del batches, loader
+        del batches
 
     @torch.no_grad()
     def _encode_latents(self, batch: list):
@@ -595,7 +611,7 @@ class RankRunner:
                 for w in work:
                     yield w, None, None
                 return
-            yield from _loader(RefWorkDataset(work, te, self.spec), o.caching_num_workers)
+            yield from _load(RefWorkDataset(work, te, self.spec), o.caching_num_workers)
 
         buf = []
         items = prepared()      # named, as in _run_media: on an error, its DataLoader isn't shut down first

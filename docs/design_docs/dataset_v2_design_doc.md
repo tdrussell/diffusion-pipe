@@ -487,6 +487,7 @@ For each rank's items, the missing work is the set of media entries whose latent
    **Pixel-space models**: only probe, or skip the probe when the metadata hints are complete. Yield entries with no tensors; they become probe-only records (`length=0` in the pack, `w/h/frames` filled in the index).
 3. The main loop keeps **shape queues**, keyed by `(pixel shape, ref shapes)`. When a queue reaches its batch size (`video_caching_batch_size` if frames > 1, else `caching_batch_size`), stack it, move it to the device, call `spec.encode_latents(LatentEncodeBatch)`, unbatch, add `mask` (uint8) to each record if present, and append to the store.
    **Memory bound**: if the total bytes queued exceed `max_pending_bytes` (default 4 GiB), flush the queue with the most items, even though it isn't full. In free-AR mode most shapes are unique, so batches are mostly of size 1; that is inherent to models that need per-item shapes.
+   **Open files**: a tensor received from a DataLoader worker holds a file descriptor while it stays in shared memory, and the queues can hold thousands of items. So the main process copies each item into ordinary memory on arrival (`caching._load`, also used for the references of text encoders); only the prefetched items hold descriptors.
    At the end, flush every queue.
 4. Commit, barrier, rank 0 merges, barrier. Unload the VAE (`spec.unload_vae()`).
 

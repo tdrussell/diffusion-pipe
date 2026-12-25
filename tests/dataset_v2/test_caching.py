@@ -9,7 +9,7 @@ import pytest
 import torch
 
 import make_testdata
-from dataset_v2.caching import CachingError
+from dataset_v2.caching import CacheOptions, CachingError, run_caching
 from dataset_v2.config import BatchConfig
 from dataset_v2.media import preprocess_item
 from dataset_v2.legacy import LegacyCacheError
@@ -538,3 +538,28 @@ def test_legacy_cache_two_ranks(testdata, tmp_path):
         cache(ds, spec, nprocs=2)
     cache(ds, spec, nprocs=2, regenerate_cache=True)
     load_plan(ds.directories[0], spec)
+
+
+@pytest.mark.parametrize('te', ['basic', 'ref'])
+def test_queued_items_hold_no_file_descriptors(tmp_path, te):
+    """Items from the workers wait in the main process for a full batch (by shape: with many shapes, thousands can
+    wait at once). A tensor in the shared memory it arrived in holds a file descriptor, so they must be copied out."""
+    import resource
+    limit, n = 1024, 1100       # the usual default limit, and more items than that
+    make_synthetic(str(tmp_path), 'd', n, sizes=[(64, 64)])
+    d = {'path': 'd', 'resolutions': [64]}
+    if te == 'ref':
+        make_synthetic(str(tmp_path), 'refs', n, sizes=[(64, 64)])
+        d['control_path'] = 'refs'
+    log = CallLog(str(tmp_path / 'calls'))
+    # Batches larger than the dataset: every item is queued at once, for the VAE and for the text encoder.
+    opts = CacheOptions(caching_num_workers=4, progress=False, caching_batch_size=2 * n,
+                        text_encoder_caching_batch_size=2 * n)
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
+    try:
+        run_caching([ds_config(tmp_path, {}, [d])], make_spec(log.path, tes=(te,)), opts, num_procs=1,
+                    device_type='cpu')
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    assert log.counts()['latent'] == [1, n]
