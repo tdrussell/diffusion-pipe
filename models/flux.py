@@ -308,6 +308,11 @@ class FluxPipeline(BasePipeline):
     def num_text_encoders(self):
         return 2
 
+    def get_dataset_spec(self):
+        spec = super().get_dataset_spec()
+        spec.ref_sizing_configurable = True     # by default, references are resized to the target's size
+        return spec
+
     def cache_fingerprint_options(self, component):
         return {'weights': self.model_config['diffusers_path']}
 
@@ -331,8 +336,8 @@ class FluxPipeline(BasePipeline):
         return self.get_call_text_encoder_fn(self._text_encoder(i))(batch.captions, batch.is_video)
 
     def _spec_encode_latents(self, batch):
-        # uint8 [B, 3, 1, H, W] -> float [B, 3, H, W] in [0, 1]. References (Flux Kontext; resized to the target size,
-        # the spec's default ref_sizing) are encoded the same way, into a list per item ([] without references).
+        # uint8 [B, 3, 1, H, W] -> float [B, 3, H, W] in [0, 1]. References (Flux Kontext) are encoded the same way,
+        # into a list per item ([] without references).
         # Caching batches items whose references have the same count and sizes.
         vae = self.vae
         latents = vae_encode(vae, batch.pixels.float().squeeze(2) / 255)
@@ -438,6 +443,49 @@ class FluxPipeline(BasePipeline):
         else:
             raise RuntimeError(f'Text encoder {text_encoder.__class__} does not have a function to call it')
 
+    def _pack_refs(self, ref_latents, token_dim):
+        """Reference latents (a list per item), patchified and placed as ComfyUI's default ("offset") method does:
+        position index 1, side by side in a 2D grid of positions that grows along its shorter side.
+
+        The model takes one set of position ids for the whole batch, but an item's positions depend on the sizes of its
+        references. So the token sequence has one slot for each position that any item uses (an item never uses one
+        twice); the slots an item doesn't use are zeros. Items with references of the same sizes use all slots.
+        Returns tokens [B, R, token_dim], position ids [R, 3], and which tokens are the item's own [B, R]."""
+        tokens, positions, items = [], [], []
+        for i, item_refs in enumerate(ref_latents):
+            ref_h, ref_w = 0, 0
+            for ref in item_refs:
+                rh, rw = ref.shape[-2:]
+                h_offset, w_offset = 0, 0
+                if rh + ref_h > rw + ref_w:
+                    w_offset = ref_w
+                else:
+                    h_offset = ref_h
+                ref_h, ref_w = max(ref_h, rh + h_offset), max(ref_w, rw + w_offset)
+                # The offsets are in latent pixels; to patches as ComfyUI rounds.
+                rows = torch.arange(rh // 2) + (h_offset + 1) // 2
+                cols = torch.arange(rw // 2) + (w_offset + 1) // 2
+                positions.append(torch.cartesian_prod(rows, cols))
+                tokens.append(rearrange(ref.float(), "c (h ph) (w pw) -> (h w) (c ph pw)", ph=2, pw=2))
+                items.append(torch.full((len(positions[-1]),), i))
+        bs = len(ref_latents)
+        if not tokens:
+            return torch.zeros((bs, 0, token_dim)), torch.zeros((0, 3)), torch.ones((bs, 0), dtype=torch.bool)
+        tokens, positions, items = torch.cat(tokens), torch.cat(positions), torch.cat(items)
+
+        # Slots in order of first use, so references of the same sizes stay in order, one after another.
+        slot_positions, slots = torch.unique(positions, dim=0, return_inverse=True)
+        num_slots = len(slot_positions)
+        first_use = torch.full((num_slots,), len(slots)).scatter_reduce(0, slots, torch.arange(len(slots)), 'amin')
+        order = first_use.argsort()
+        slots = order.argsort()[slots]
+
+        out = torch.zeros((bs, num_slots, token_dim), device=tokens.device)
+        out[items, slots] = tokens
+        valid = torch.zeros((bs, num_slots), dtype=torch.bool)
+        valid[items, slots] = True
+        return out, F.pad(slot_positions[order].float(), (1, 0), value=1.0), valid
+
     def prepare_inputs(self, inputs, timestep_quantile=None):
         self.check_same_size_latents(inputs)
         latents = inputs['latents'].float()
@@ -497,41 +545,17 @@ class FluxPipeline(BasePipeline):
         target = rearrange(target, "b c (h ph) (w pw) -> b (h w) (c ph pw)", ph=2, pw=2)
         img_seq_len = torch.tensor(x_t.shape[1], device=x_t.device).repeat((bs,))
 
-        # Reference images (Flux Kontext), placed as ComfyUI's default ("offset") method does: position index 1,
-        # side by side in a 2D grid of positions that grows along its shorter side.
-        ref_latents = inputs.get('ref_latents')
-        num_refs = [len(item_refs) for item_refs in ref_latents] if ref_latents is not None else [0] * bs
-        # Items of a micro-batch can have different numbers of references (dataset directories with and without
-        # control_path share buckets). Missing ones are zeros, masked out as attention keys, so each item attends to
-        # exactly its own references. key_mask covers text and image tokens; empty when nothing is masked, so attention
-        # runs without a mask.
-        token_mask = [torch.ones((bs, x_t.shape[1]), dtype=torch.bool)]
-        ref_h, ref_w = 0, 0
-        for j in range(max(num_refs)):
-            template = next(item_refs[j] for item_refs in ref_latents if len(item_refs) > j)
-            ref = torch.stack([item_refs[j] if len(item_refs) > j else torch.zeros_like(template)
-                               for item_refs in ref_latents]).to(latents.device).float()
-            rh, rw = ref.shape[-2:]
-            h_offset, w_offset = 0, 0
-            if rh + ref_h > rw + ref_w:
-                w_offset = ref_w
-            else:
-                h_offset = ref_h
-            ref_h, ref_w = max(ref_h, rh + h_offset), max(ref_w, rw + w_offset)
-            ref_ids = self._prepare_latent_image_ids(bs, rh // 2, rw // 2, ref.device, ref.dtype)
-            ref_ids[..., 0] = 1
-            ref_ids[..., 1] += (h_offset + 1) // 2   # latent pixels -> patches, as ComfyUI rounds
-            ref_ids[..., 2] += (w_offset + 1) // 2
-            if ref_ids.ndim == 2:
-                ref_ids = ref_ids.unsqueeze(0).repeat((bs, 1, 1))
-            img_ids = torch.cat([img_ids, ref_ids], dim=1)
-            ref = rearrange(ref, "b c (h ph) (w pw) -> b (h w) (c ph pw)", ph=2, pw=2)
-            x_t = torch.cat([x_t, ref], dim=1)
-            token_mask.append(torch.tensor([n > j for n in num_refs])[:, None].expand(-1, ref.shape[1]))
-        if len(set(num_refs)) > 1:
-            key_mask = torch.cat([torch.ones((bs, t5_embed.shape[1]), dtype=torch.bool), *token_mask], dim=1)
-        else:
+        # Reference images (Flux Kontext). Items of a micro-batch can have different numbers and sizes of references: the
+        # tokens an item doesn't have are masked out as attention keys, so each item attends to exactly its own
+        # references. key_mask covers text and image tokens; empty when nothing is masked, so attention runs without a
+        # mask.
+        ref_tokens, ref_ids, ref_valid = self._pack_refs(inputs.get('ref_latents') or [[]] * bs, x_t.shape[-1])
+        img_ids = torch.cat([img_ids, ref_ids.to(img_ids).expand(bs, -1, -1)], dim=1)
+        x_t = torch.cat([x_t, ref_tokens.to(x_t)], dim=1)
+        if ref_valid.all():
             key_mask = torch.ones((bs, 0), dtype=torch.bool)
+        else:
+            key_mask = torch.cat([torch.ones((bs, t5_embed.shape[1] + target.shape[1]), dtype=torch.bool), ref_valid], dim=1)
 
         return (x_t, t5_embed, clip_embed, t, img_ids, txt_ids, guidance_vec, img_seq_len, key_mask), (target, mask)
 

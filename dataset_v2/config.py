@@ -11,6 +11,7 @@ import toml
 from .caption_fn import CaptionFnError
 from .caption_fn import resolve as resolve_caption_fn
 from .keys import h128
+from .spec import RefSizing
 
 
 class ConfigError(ValueError):
@@ -26,7 +27,7 @@ DIR_KEYS = {
     'resolutions', 'min_ar', 'max_ar', 'num_ar_buckets', 'ar_buckets', 'skip_ar_above', 'frame_buckets', 'size_buckets',
     'video_clip_mode', 'caption_prefix', 'tag_shuffle_variants', 'tag_shuffle_delimiter', 'skip_empty_caption',
     'caption_dropout', 'caption_fn', 'caption_fn_args', 'num_repeats', 'sampling_weight', 'control_path', 'mask_path',
-    'metadata_file', 'caption_columns',
+    'metadata_file', 'caption_columns', 'ref_sizing', 'ref_resolution',
     'eval_size', 'eval_fraction', 'eval_train_size', 'eval_train_fraction',
     'eval_name', 'eval_train_name', 'eval_resolutions', 'eval_seed',
 }
@@ -54,6 +55,7 @@ TRAINING_LEGACY_KEYS = {
 }
 
 VIDEO_CLIP_MODES = ('single_beginning', 'single_middle')
+REF_SIZINGS = ('match_target', 'own_ar')
 
 
 @dataclass(frozen=True)
@@ -90,6 +92,7 @@ class DirectoryConfig:
     eval_seed: int = 0
     skip_ar_above: float = DEFAULT_SKIP_AR_ABOVE    # skip items whose own longer side / shorter side is above this
     group: str | None = None        # a global batch never mixes groups; None = the default group
+    ref_sizing: RefSizing | None = None     # sizes of the reference images' latents; None = the model's default
 
     @property
     def num_resolutions(self) -> int:
@@ -244,6 +247,21 @@ def _parse_split_amount(top: dict, d: dict, size_key: str, frac_key: str, allow_
             raise ConfigError(f'{where}: {frac_key} must be in {bound}')
         frac = None if frac == 0.0 else frac
     return size, frac
+
+
+def _parse_ref_sizing(top: dict, d: dict, where: str) -> RefSizing | None:
+    mode = d.get('ref_sizing', top.get('ref_sizing'))
+    if mode is not None and mode not in REF_SIZINGS:
+        raise ConfigError(f'{where}: ref_sizing must be one of {REF_SIZINGS}, got {mode!r}')
+    resolution = d.get('ref_resolution', top.get('ref_resolution'))
+    if mode == 'match_target' and 'ref_sizing' in d and 'ref_resolution' not in d:
+        resolution = None       # an inherited ref_resolution belongs to the inherited ref_sizing
+    if resolution is None:
+        return None if mode is None else RefSizing(mode)
+    if mode != 'own_ar':
+        raise ConfigError(f"{where}: ref_resolution needs ref_sizing = 'own_ar'")
+    ((w, h),) = _normalize_resolutions([resolution], f'{where}: ref_resolution')
+    return RefSizing(mode, w * h)
 
 
 def parse_dataset_config(cfg: dict, base_dir: str | None = None, source: str | None = None) -> DatasetConfig:
@@ -454,7 +472,7 @@ def parse_dataset_config(cfg: dict, base_dir: str | None = None, source: str | N
             eval_size=eval_size, eval_fraction=eval_fraction, eval_train_size=eval_train_size,
             eval_train_fraction=eval_train_fraction, eval_name=eval_name, eval_train_name=eval_train_name,
             eval_resolutions=eval_resolutions, eval_seed=eval_seed, skip_ar_above=float(skip_ar_above),
-            group=group,
+            group=group, ref_sizing=_parse_ref_sizing(cfg, d, where),
         ))
 
     modes = {d.mode for d in directories}

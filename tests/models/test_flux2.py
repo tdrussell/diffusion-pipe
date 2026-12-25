@@ -123,6 +123,17 @@ class Flux2Tests(ComfyImageModelTests):
         torch.manual_seed(0)
         check_pipeline_stage_boundaries(self.make_model('lora'), self.make_batch_with_refs(2))
 
+    def test_training_step_with_different_reference_sizes(self):
+        torch.manual_seed(0)
+        model = self.make_model('lora')
+        batch = self.make_batch(with_mask=True)
+        batch['ref_latents'] = [[torch.randn(self.latent_channels, h, w) for h, w in sizes]
+                                for sizes in ([(8, 6), (4, 10)], [(6, 8)])]
+        loss = run_training_step(model, batch)
+        assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
+        self.check_trainable(model, 'lora')
+        check_pipeline_stage_boundaries(model, batch)
+
     @pytest.mark.parametrize('adapter', ['lora', 'full'])
     def test_training_step_with_different_reference_counts(self, adapter):
         # Directories with and without control_path share buckets, so a micro-batch can mix them.
@@ -151,7 +162,27 @@ class Flux2Tests(ComfyImageModelTests):
             outputs.append(run_forward(model, batch)[0][0].float())
         torch.testing.assert_close(outputs[0], outputs[1], atol=self.padding_atol, rtol=2e-2)
 
-    def test_dataset_path_with_references(self, tmp_path):
+    @torch.no_grad()
+    def test_padded_references_are_invisible(self):
+        # An item's prediction doesn't change when another item of its micro-batch has more references, or references
+        # of other sizes (ref_sizing = 'own_ar').
+        torch.manual_seed(0)
+        model = self.make_model('lora')
+        base = self.make_batch(with_mask=True)
+
+        def ref(h, w):
+            return torch.randn(self.latent_channels, h, w)
+
+        own = [ref(8, 6), ref(4, 10)]
+        for theirs in ([ref(6, 8)], [ref(4, 12), ref(10, 4)], [ref(10, 10), ref(4, 4), ref(8, 6)]):
+            outputs = []
+            for refs in ([own, own], [own, theirs]):
+                torch.manual_seed(1)
+                outputs.append(run_forward(model, {**base, 'ref_latents': refs})[0][0].float())
+            torch.testing.assert_close(outputs[0], outputs[1], atol=self.padding_atol, rtol=2e-2)
+
+    @pytest.mark.parametrize('ref_sizing', [None, 'own_ar'])
+    def test_dataset_path_with_references(self, tmp_path, ref_sizing):
         torch.manual_seed(0)
         model = self.make_model('lora', with_encoders=True)
         directory = write_image_dataset(tmp_path / 'data', [(96, 64), (120, 80)], ['a cat', 'a dog'])
@@ -161,12 +192,21 @@ class Flux2Tests(ComfyImageModelTests):
         for i, (w, h) in enumerate([(50, 70), (64, 64)]):   # other sizes and aspect ratios than the targets
             Image.fromarray(rng.integers(0, 256, (h, w, 3), dtype=np.uint8)).save(controls / f'img{i}.png')
         directory['control_path'] = str(controls)
+        if ref_sizing is not None:
+            directory['ref_sizing'] = ref_sizing
         top = {'resolutions': [64], 'min_ar': 0.5, 'max_ar': 2.0, 'num_ar_buckets': 3}
 
         loader = cache_and_load(model, tmp_path, top, directory, micro_batch_size=2, gradient_accumulation_steps=1)
         micro_batch = next(loader)
-        (x, _, _, _, _, *refs), _ = micro_batch
-        assert len(refs) == 1 and refs[0].shape == x.shape   # one reference, resized to the target
+        (x, _, _, _, key_mask, *refs), _ = micro_batch
+        assert len(refs) == 1
+        if ref_sizing is None:
+            assert refs[0].shape == x.shape     # resized to the target
+        else:
+            # Their own aspect ratios at the area of the target (96x48): 64x80 and 64x64 pixels, 16x16 per token, the
+            # smaller padded.
+            assert refs[0].shape[-2:] == (5, 4)
+            assert sorted(key_mask[:, -20:].sum(1).tolist()) == [16, 20]
         loss = run_micro_batch(model, micro_batch)
         assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
 

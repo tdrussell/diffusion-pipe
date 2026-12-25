@@ -76,12 +76,16 @@ class Flux2Pipeline(ComfyPipeline):
 
     # ---------------------------------------------------------------- caching
 
+    def get_dataset_spec(self):
+        spec = super().get_dataset_spec()
+        spec.ref_sizing_configurable = True     # by default, references are resized to the target's size
+        return spec
+
     def num_text_encoders(self):
         return 1
 
     def _spec_encode_latents(self, batch):
-        # References (resized to the target size, the spec's default ref_sizing) are encoded like the target, into a
-        # list per item ([] without references). Caching batches items whose references have the same count and sizes.
+        # References are encoded like the target, into a list per item ([] without references). Caching batches items whose references have the same count and sizes.
         out = super()._spec_encode_latents(batch)
         ref_latents = [[] for _ in batch.refs]
         for j in range(len(batch.refs[0])):
@@ -196,21 +200,25 @@ class Flux2Pipeline(ComfyPipeline):
 
         # Reference images (edit training), placed as ComfyUI's Flux2 default ("index") method does: reference j at
         # position index ref_index_scale * (j + 1), each on its own grid. Items of a micro-batch can have different
-        # numbers of references (dataset directories with and without control_path share buckets): missing ones are
-        # zeros, masked out as attention keys. key_mask covers text, image and reference tokens; empty when nothing is
-        # masked, so attention runs without a mask.
-        ref_latents = inputs.get('ref_latents')
-        num_refs = [len(item_refs) for item_refs in ref_latents] if ref_latents is not None else [0] * bs
+        # numbers and sizes of references: each one is padded at the bottom and right (which doesn't move its own
+        # positions) to the largest reference j, and the padding is masked out as attention keys. key_mask covers text,
+        # image and reference tokens (one per latent pixel); empty when nothing is masked, so attention runs without a
+        # mask.
+        ref_latents = inputs.get('ref_latents') or [[]] * bs
         refs, ref_valid = [], []
-        for j in range(max(num_refs)):
-            template = next(item_refs[j] for item_refs in ref_latents if len(item_refs) > j)
-            ref = torch.stack([item_refs[j] if len(item_refs) > j else torch.zeros_like(template)
-                               for item_refs in ref_latents]).to(device).float()
-            refs.append(ref)   # cached through vae_encode, which applies the latent format already
-            ref_valid.append(torch.tensor([n > j for n in num_refs])[:, None].expand(-1, ref.shape[-2] * ref.shape[-1]))
-        if len(set(num_refs)) > 1 or not txt_valid.all():
-            key_mask = torch.cat([txt_valid, torch.ones((bs, h * w), dtype=torch.bool), *ref_valid], dim=1)
-        else:
+        for j in range(max(len(item_refs) for item_refs in ref_latents)):
+            sizes = [item_refs[j].shape[-2:] if len(item_refs) > j else (0, 0) for item_refs in ref_latents]
+            ref_h, ref_w = max(rh for rh, _ in sizes), max(rw for _, rw in sizes)
+            ref = torch.zeros((bs, c, ref_h, ref_w), device=device)
+            valid = torch.zeros((bs, ref_h, ref_w), dtype=torch.bool)
+            for i, (rh, rw) in enumerate(sizes):
+                if rh > 0:
+                    ref[i, :, :rh, :rw] = ref_latents[i][j]   # cached through vae_encode, which applies the latent format already
+                    valid[i, :rh, :rw] = True
+            refs.append(ref)
+            ref_valid.append(valid.flatten(1))
+        key_mask = torch.cat([txt_valid, torch.ones((bs, h * w), dtype=torch.bool), *ref_valid], dim=1)
+        if key_mask.all():
             key_mask = torch.ones((bs, 0), dtype=torch.bool)
 
         return (noisy_latents, t, txt, guidance, key_mask, *refs), (target, mask)

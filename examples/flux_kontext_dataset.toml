@@ -12,6 +12,9 @@ path = '/home/anon/data/images/kontext/target'
 # The control/context images go in here, with the same name as the corresponding target images.
 # Every target image must have a corresponding control image or it will fail.
 control_path = '/home/anon/data/images/kontext/control'
+# By default, control images are resized and cropped to the size of the target image. If yours have other aspect ratios
+# than the targets, this keeps them (Flux Kontext and Flux 2 only):
+#ref_sizing = 'own_ar'
 
 # You can train on normal t2i datasets at the same time. But they have to be in a different directory.
 

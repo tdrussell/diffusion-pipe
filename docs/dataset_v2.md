@@ -60,6 +60,8 @@ seed = 0
 [[directory]]
 path = '/data/images'
 # control_path = ['/data/ctrlA', '/data/ctrlB']   # reference images, matched by relative path stem
+# ref_sizing = 'own_ar'                           # keep the reference images' own aspect ratios; see below
+# ref_resolution = 768                            # with own_ar: their resolution (default: the target's)
 # mask_path = '/data/masks'                       # masks matched by stem; R channel: 255 = train, 0 = ignore
 # metadata_file = 'metadata.parquet'              # or .jsonl; see below
 # group = 'refs1'                                 # batches never mix groups; see below
@@ -95,6 +97,23 @@ emptied by `caption_dropout` skip it. The function must not import model code (t
 worker). Only models that encode captions at training time can use it: Cosmos-Predict2 and Anima with
 `cache_text_embeddings = false` in `[model]`. With cached text embeddings, training stops with an error. Changing
 `caption_fn` or its arguments needs no re-caching.
+
+## Reference images
+
+`control_path`, or `refs` in a metadata file, gives each item reference images, for the models that take them (see
+[supported models](supported_models.md)). Two settings, at the top level or per directory, determine their size:
+
+- `ref_sizing = 'match_target'`: resized and cropped to the size of the target. For pairs with the same framing, such as
+  before / after.
+- `ref_sizing = 'own_ar'`: the reference keeps its own aspect ratio, so nothing is cropped. For references that show a
+  subject or a style, and can have any shape. They get the resolution of the target, or `ref_resolution` if set.
+
+Without `ref_sizing`, the model's default applies (Flux Kontext and Flux 2: `match_target`). Models that determine the
+sizes themselves, such as Qwen-Image-Edit, stop with an error if it is set. With `own_ar`, a batch can hold references of
+different sizes, which are padded.
+
+Changing these settings encodes the items with references again (also when setting `ref_sizing` to the default
+explicitly). Other items aren't affected, and latents cached with other settings stay in the cache.
 
 ## Groups
 

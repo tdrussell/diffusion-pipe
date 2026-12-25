@@ -114,6 +114,8 @@ seed = 0                                 # (top) all shuffles and samplers deriv
 [[directory]]
 path = '/path/to/images1'
 # control_path = '/path/to/control'      # (dir) str or list[str]: reference images matched by relative path stem (§5.4)
+# ref_sizing = 'own_ar'                  # (dir) sizes of reference latents: 'match_target' or 'own_ar' (§8.3). Default: the model's
+# ref_resolution = 768                   # (dir) own_ar only: side length or [w, h]. Default: the target's resolution
 # mask_path = '/path/to/masks'           # (dir) masks matched by relative path stem
 # metadata_file = 'metadata.parquet'     # (dir) relative to path, or absolute; .parquet or .jsonl (§5.3)
 # caption_columns = ['short', 'long']    # (dir) take captions from these metadata columns (§5.3)
@@ -363,7 +365,7 @@ The only implementation for now handles plain files and uncompressed tar. Which 
 - **Item revision** = `h128('rev', path, size, mtime_ns, container_offset)`. Refs and masks have their own revisions, computed the same way.
 - **Model fingerprints** come from the spec (§10): `spec.latent_fingerprint` and `te.fingerprint` for each text encoder. Each is a string the model builds from its name, every config value that affects that encoding (checkpoint identity, dtype, prompt template and so on), and a `cache_version` integer the model author bumps when the encode code changes. **Namespaces are per model**: encodings are never shared between models, even if they use the same VAE or text encoder.
 - **Latent key** (one per media entry) = `h128('latent', latent_fp, item_rev, ref_revs, mask_rev, target_rule)`.
-  `target_rule` is the bucketing rule for *this resolution*, not the resulting shape, which isn't known until the media is decoded: `('ar', area, ar_list, frame_buckets, clip_mode)`, `('free', area, frame_buckets, clip_mode)` or `('sized', size_buckets, clip_mode)`. Rounding multiples, framerate, audio rate and reference sizing are part of `latent_fp`, because the spec owns them.
+  `target_rule` is the bucketing rule for *this resolution*, not the resulting shape, which isn't known until the media is decoded: `('ar', area, ar_list, frame_buckets, clip_mode)`, `('free', area, frame_buckets, clip_mode)` or `('sized', size_buckets, clip_mode)`. Rounding multiples, framerate, audio rate and the model's reference sizing are part of `latent_fp`, because the spec owns them. If the directory sets `ref_sizing`, its `RefSizing.key()` is added for items with references; other keys don't change.
 - **TE key** = `h128('te', te_fp, processed_caption, is_video, ref_part, res_part)`.
   `ref_part` = `(ref_revs, ref_sizing)` if the text encoder uses references, else `()`. `res_part` = `(w, h, frames)` of the media entry if the text encoder depends on resolution, else `()`.
   Identical captions collapse to a single record. The empty caption `''` (for each `is_video` value that occurs) is always cached, for caption dropout (§12.5), except for text encoders with `depends_on_resolution`: they have no resolution-free empty-caption record, and their uncond records are cached per media entry shape only when `caption_dropout > 0` (§9.5). The empty caption is exactly `''`; `caption_prefix` is not applied to it.
@@ -456,7 +458,7 @@ Inputs: the resolved directory settings, the spec's `round_w`, `round_h` and `ro
   - *Decode*: compute the needed clip window first (`single_beginning`: start 0; `single_middle`: centered), in source time, with a small margin. Decode only that window, using `VideoFromFile(..., start_time=, duration=)` / `as_trimmed`. Then resample frames with `linspace` indices (legacy `convert_framerate`), cut exactly `fb` frames, and crop/resize each frame like an image.
   - Audio (if `spec.audio_sample_rate`): take the waveform from the same components, resample with PyAV's `AudioResampler` if the rate differs, and cut the window that matches the video clip. If it is short, zero-pad and count a warning (legacy behavior).
   - Videos for a model with `supports_video=False`: skip (`video_unsupported`).
-- **References**: decoded like images. Videos as references aren't supported (error). Two files with the same stem key in one control or mask folder: error. Sizing follows `RefSizing` (§10): `match_target` resizes to the item's `(bw, bh)`, and `own_ar(area)` resizes to the reference's own AR at `area`, rounded to the spec's multiples (or to `round`, if set).
+- **References**: decoded like images. Videos as references aren't supported (error). Two files with the same stem key in one control or mask folder: error. Sizing follows `RefSizing` (§10): `match_target` resizes to the item's `(bw, bh)`, and `own_ar(area)` resizes to the reference's own AR at `area` (without one: the area of the target), rounded to the spec's multiples (or to `round`, if set). The spec has the default for latents; a directory can replace it with `ref_sizing` and `ref_resolution` if the spec sets `ref_sizing_configurable`, otherwise setting them is an error. They don't apply to text encoders.
 - **Errors**: any decode exception skips the item, with reason `decode_error: <exception type>: <message>` written to `skipped.jsonl` and a count in the summary. Errors are never fatal for a single file.
 
 `preprocess_item(item_row, target, spec, storage) -> MediaTensors(pixels, audio, mask, refs)` is **the single function** used by both caching and pixel-space training. That guarantees pixel models see exactly what a VAE model would have encoded.
@@ -525,7 +527,7 @@ Models implement `get_dataset_spec() -> DatasetSpec`. This is the **only** coupl
 @dataclass(frozen=True)
 class RefSizing:
     mode: Literal['match_target', 'own_ar']
-    area: int | None = None            # own_ar: target area for each reference
+    area: int | None = None            # own_ar: area of each reference (default: the target's own w * h)
     round: int | None = None           # own_ar: round each side to this multiple (default: the spec's round_w / round_h)
 
 @dataclass
@@ -567,6 +569,7 @@ class DatasetSpec:
     framerate: float | None = None
     audio_sample_rate: int | None = None
     ref_sizing: RefSizing = RefSizing('match_target')
+    ref_sizing_configurable: bool = False   # directories can replace ref_sizing; references then have any sizes
     text_encoders: list[TextEncoderSpec] = field(default_factory=list)
 ```
 

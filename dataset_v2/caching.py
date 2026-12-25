@@ -241,7 +241,8 @@ def process_media_item(row, entries, spec, reader, store) -> list:
                 out.append(Prepared(store, key, a.shape, src_size, is_video=row.is_video,
                                     has_mask=bool(row.mask)))
             else:
-                mt = preprocess_item(row, a.shape, spec, reader, rule.clip_mode, media=sm)
+                mt = preprocess_item(row, a.shape, spec, reader, rule.clip_mode, media=sm,
+                                     ref_sizing=rule.ref_sizing)
                 out.append(Prepared(store, key, a.shape, src_size, mt.pixels, mt.audio, mt.mask, mt.refs,
                                     row.is_video, mt.mask is not None))
         except Exception as e:
@@ -837,7 +838,7 @@ def _run_rank(rank, world, port, datasets, spec, opts, device_type, error_dir=No
         spec = pickle.loads(spec)
     if not isinstance(spec, DatasetSpec):
         spec = spec()       # a spec factory: build the model in this process, on its own GPU
-    validate_spec(spec)
+    validate_spec(spec, datasets)
     RankRunner(rank, world, port, datasets, spec, opts, device_type, error_dir).run()
 
 
@@ -906,7 +907,7 @@ def run_caching(datasets: list, spec, opts: CacheOptions | None = None, num_proc
     If any process fails, every process is stopped at once and CachingError is raised."""
     opts = opts or CacheOptions()
     if isinstance(spec, DatasetSpec):
-        validate_spec(spec)
+        validate_spec(spec, datasets)
     if device_type is None:
         device_type = 'cuda' if torch.cuda.is_available() else 'cpu'
     if num_procs is None:

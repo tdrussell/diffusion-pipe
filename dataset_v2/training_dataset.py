@@ -312,7 +312,7 @@ class TrainingDataset(torch.utils.data.Dataset):
         elif self.spec.is_pixel_space:
             row = x.manifest.row(item_idx)
             mt = preprocess_item(row, (int(x.m_w[m]), int(x.m_h[m]), int(x.m_f[m])), self.spec, self._reader(x),
-                                 x.d.video_clip_mode)
+                                 x.d.video_clip_mode, ref_sizing=x.d.ref_sizing)
             out['pixels'] = mt.pixels
             if mt.mask is not None:
                 out['mask'] = mt.mask

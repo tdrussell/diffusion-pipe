@@ -4,6 +4,7 @@ import pytest
 
 from dataset_v2.config import (BatchConfig, ConfigError, parse_dataset_config, parse_training_config,
                                cache_dir_for, warn_unknown_groups, with_eval_overrides)
+from dataset_v2.spec import RefSizing
 
 
 @pytest.fixture
@@ -58,7 +59,24 @@ def test_explicit_ar_buckets(dirs):
     assert ds.directories[0].ars == (round(832 / 1216, 3), 1.0, 1.5)
 
 
+def test_ref_sizing(dirs):
+    ds = parse({'resolutions': [512], 'directory': [
+        {'path': 'a'}, {'path': 'b', 'ref_sizing': 'own_ar'},
+        {'path': 'ctrl', 'ref_sizing': 'own_ar', 'ref_resolution': 768}, {'path': 'mask', 'ref_sizing': 'match_target'}]}, dirs)
+    assert [d.ref_sizing for d in ds.directories] == \
+        [None, RefSizing('own_ar'), RefSizing('own_ar', 768 ** 2), RefSizing('match_target')]
+    # Inherited from the top level. A directory that goes back to match_target drops the inherited ref_resolution.
+    ds = parse({'resolutions': [512], 'ref_sizing': 'own_ar', 'ref_resolution': [512, 1024], 'directory': [
+        {'path': 'a'}, {'path': 'b', 'ref_resolution': 256}, {'path': 'mask', 'ref_sizing': 'match_target'}]}, dirs)
+    assert [d.ref_sizing for d in ds.directories] == \
+        [RefSizing('own_ar', 512 * 1024), RefSizing('own_ar', 256 ** 2), RefSizing('match_target')]
+
+
 @pytest.mark.parametrize('cfg,msg', [
+    ({'resolutions': [512], 'ref_sizing': 'x', 'directory': [{'path': 'a'}]}, 'ref_sizing'),
+    ({'resolutions': [512], 'directory': [{'path': 'a', 'ref_resolution': 512}]}, 'ref_resolution needs'),
+    ({'resolutions': [512], 'ref_sizing': 'match_target', 'ref_resolution': 512, 'directory': [{'path': 'a'}]}, 'ref_resolution needs'),
+    ({'resolutions': [512], 'ref_sizing': 'own_ar', 'directory': [{'path': 'a', 'ref_resolution': 0}]}, 'ref_resolution'),
     ({'resolutions': [512], 'size_buckets': [[512, 512, 1]], 'directory': [{'path': 'a'}]}, 'size_buckets'),
     ({'resolutions': [512], 'directory': [{'path': 'a', 'size_buckets': [[512, 512, 1]], 'resolutions': [256]}]}, 'size_buckets'),
     ({'resolutions': [512], 'directory': [{'path': 'a', 'min_ar': 0.5}]}, 'per directory'),

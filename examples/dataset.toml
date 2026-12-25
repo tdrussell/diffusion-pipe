@@ -143,6 +143,14 @@ path = '/home/anon/data/images/grayscale'
 # extension) in control_path is the reference for each image. A list gives several references per image, in order (for
 # models that take several). A missing reference is an error.
 #control_path = '/home/anon/data/images/grayscale/control'
+# The size of the reference images (Flux Kontext and Flux 2; Qwen-Image-Edit always sizes them as ComfyUI does):
+# 'match_target' (default): resized and cropped to the size of the target image. For before / after pairs, where the
+#   reference and the target show the same thing with the same framing.
+# 'own_ar': keep the reference's own aspect ratio, so nothing is cropped. For references that show a subject or a style,
+#   and can have any shape.
+#ref_sizing = 'own_ar'
+# Only with ref_sizing = 'own_ar'. A side length, as in resolutions. Default: the resolution of the target.
+#ref_resolution = 768
 
 # Instead of caption files: a .jsonl or .parquet file with a `file` column and optional `caption` (string or list),
 # `weight` (random sampling), `refs` (list of reference images) and `mask` columns.

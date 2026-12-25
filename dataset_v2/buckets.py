@@ -4,6 +4,7 @@ import warnings
 from dataclasses import dataclass
 
 from .config import DirectoryConfig
+from .spec import RefSizing
 
 KIND_EXACT = 0
 KIND_FREE = 1
@@ -74,6 +75,7 @@ class TargetRule:
     size_buckets: tuple
     clip_mode: str
     rounding: Rounding
+    ref_sizing: RefSizing | None = None     # the directory's setting; not in key: see plan.latent_key
 
     @property
     def key(self):
@@ -123,9 +125,9 @@ def target_rules(d: DirectoryConfig, rounding: Rounding) -> list[TargetRule]:
             (round_to_multiple(w, rounding.round_w), round_to_multiple(h, rounding.round_h), align_frames(f, rounding.round_frames, rounding.frames_remainder))
             for w, h, f in d.size_buckets
         ), key=lambda t: (t[2], t[0], t[1])))
-        return [TargetRule('sized', 0, (), (), sbs, d.video_clip_mode, rounding)]
+        return [TargetRule('sized', 0, (), (), sbs, d.video_clip_mode, rounding, d.ref_sizing)]
     fbs = frame_bucket_list(d.frame_buckets, rounding.round_frames, rounding.frames_remainder)
-    return [TargetRule(d.mode, w * h, d.ars, fbs, (), d.video_clip_mode, rounding) for w, h in d.resolutions]
+    return [TargetRule(d.mode, w * h, d.ars, fbs, (), d.video_clip_mode, rounding, d.ref_sizing) for w, h in d.resolutions]
 
 
 def group_suffix(group: str | None) -> tuple:

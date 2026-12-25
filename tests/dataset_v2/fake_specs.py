@@ -156,7 +156,7 @@ def te_spec(te: FakeTE, **kw) -> TextEncoderSpec:
 
 
 def make_spec(log_path, kind='vae', video=False, audio=False, tes=('basic',), model_name='fake', round_=16,
-              ref_sizing=RefSizing('match_target'), te_salt='') -> DatasetSpec:
+              ref_sizing=RefSizing('match_target'), te_salt='', ref_sizing_configurable=False) -> DatasetSpec:
     tspecs = []
     for t in tes:
         if t == 'basic':
@@ -184,7 +184,7 @@ def make_spec(log_path, kind='vae', video=False, audio=False, tes=('basic',), mo
         unload_vae=vae.unload if vae else None,
         round_w=round_, round_h=round_, round_frames=4 if video else 1,
         supports_video=video, framerate=24.0 if video else None, audio_sample_rate=16000 if audio else None,
-        ref_sizing=ref_sizing, text_encoders=tspecs,
+        ref_sizing=ref_sizing, ref_sizing_configurable=ref_sizing_configurable, text_encoders=tspecs,
     )
 
 

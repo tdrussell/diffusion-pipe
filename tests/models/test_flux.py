@@ -149,6 +149,37 @@ class TestFlux(ImageModelTests):
             assert torch.equal(ids[:, 1], rows), j
             assert torch.equal(ids[:, 2], cols + col_offset), j
 
+    def test_reference_positions_with_different_sizes(self):
+        # Each item's own tokens, at the positions they have when its references are alone in a batch.
+        model = self.make_model('lora')
+        batch = self.make_batch(with_mask=True)
+        sizes = [[(8, 6), (4, 10), (6, 6)], [(4, 12), (10, 4)]]
+        ref_latents = [[torch.randn(self.latent_channels, h, w) for h, w in s] for s in sizes]
+
+        def own_tokens(refs, i):
+            """{position: token} of item i's references"""
+            (x, *_, img_ids, _, _, img_seq_len, key_mask), _ = model.prepare_inputs({**batch, 'ref_latents': refs})
+            n = int(img_seq_len[0])
+            valid = key_mask[i, -(x.shape[1] - n):] if key_mask.shape[1] else torch.ones(x.shape[1] - n, dtype=torch.bool)
+            return {tuple(p.tolist()): t for p, t, v in zip(img_ids[i, n:], x[i, n:], valid) if v}
+
+        for i in range(2):
+            alone, mixed = own_tokens([ref_latents[i]] * 2, i), own_tokens(ref_latents, i)
+            assert len(alone) == sum(h * w // 4 for h, w in sizes[i])
+            assert alone.keys() == mixed.keys()
+            assert all(torch.equal(alone[p], mixed[p]) for p in alone)
+
+    def test_training_step_with_different_reference_sizes(self):
+        torch.manual_seed(0)
+        model = self.make_model('lora')
+        batch = self.make_batch(with_mask=True)
+        batch['ref_latents'] = [[torch.randn(self.latent_channels, h, w) for h, w in sizes]
+                                for sizes in ([(8, 6), (4, 10)], [(6, 8)])]
+        loss = run_training_step(model, batch)
+        assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
+        self.check_trainable(model, 'lora')
+        check_pipeline_stage_boundaries(model, batch)
+
     @pytest.mark.parametrize('adapter', ['lora', 'full'])
     def test_training_step_with_different_reference_counts(self, adapter):
         # Directories with and without control_path share buckets, so a micro-batch can mix them.
@@ -177,7 +208,27 @@ class TestFlux(ImageModelTests):
             outputs.append(run_forward(model, batch)[0][0].float())
         torch.testing.assert_close(outputs[0], outputs[1], atol=self.padding_atol, rtol=2e-2)
 
-    def test_dataset_path_with_references(self, tmp_path):
+    @torch.no_grad()
+    def test_padded_references_are_invisible(self):
+        # An item's prediction doesn't change when another item of its micro-batch has more references, or references
+        # of other sizes (ref_sizing = 'own_ar').
+        torch.manual_seed(0)
+        model = self.make_model('lora')
+        base = self.make_batch(with_mask=True)
+
+        def ref(h, w):
+            return torch.randn(self.latent_channels, h, w)
+
+        own = [ref(8, 6), ref(4, 10)]
+        for theirs in ([ref(6, 8)], [ref(4, 12), ref(10, 4)], [ref(10, 10), ref(4, 4), ref(8, 6)]):
+            outputs = []
+            for refs in ([own, own], [own, theirs]):
+                torch.manual_seed(1)
+                outputs.append(run_forward(model, {**base, 'ref_latents': refs})[0][0].float())
+            torch.testing.assert_close(outputs[0], outputs[1], atol=self.padding_atol, rtol=2e-2)
+
+    @pytest.mark.parametrize('ref_sizing', [None, 'own_ar'])
+    def test_dataset_path_with_references(self, tmp_path, ref_sizing):
         torch.manual_seed(0)
         model = self.make_model('lora', with_encoders=True)
         directory = write_image_dataset(tmp_path / 'data', [(96, 64), (120, 80)], ['a cat', 'a dog'])
@@ -187,11 +238,19 @@ class TestFlux(ImageModelTests):
         for i, (w, h) in enumerate([(50, 70), (64, 64)]):   # other sizes and aspect ratios than the targets
             Image.fromarray(rng.integers(0, 256, (h, w, 3), dtype=np.uint8)).save(controls / f'img{i}.png')
         directory['control_path'] = str(controls)
+        if ref_sizing is not None:
+            directory['ref_sizing'] = ref_sizing
         top = {'resolutions': [64], 'min_ar': 0.5, 'max_ar': 2.0, 'num_ar_buckets': 3}
 
         loader = cache_and_load(model, tmp_path, top, directory, micro_batch_size=2, gradient_accumulation_steps=1)
         micro_batch = next(loader)
-        (x, *_, img_seq_len, _), (target, *_) = micro_batch
-        assert x.shape[1] == 2 * img_seq_len[0] == 2 * target.shape[1]   # the target's tokens, then the reference's
+        (x, *_, img_seq_len, key_mask), (target, *_) = micro_batch
+        assert img_seq_len[0] == target.shape[1]     # the target's tokens, then the reference's
+        ref_mask = key_mask[:, -(x.shape[1] - target.shape[1]):]
+        if ref_sizing is None:
+            assert x.shape[1] == 2 * target.shape[1] and key_mask.shape[1] == 0     # resized to the target
+        else:
+            # Their own aspect ratios at the area of the target (96x48): 64x80 and 64x64 pixels, 16x16 per token.
+            assert sorted(ref_mask.sum(1).tolist()) == [16, 20]
         loss = run_micro_batch(model, micro_batch)
         assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'

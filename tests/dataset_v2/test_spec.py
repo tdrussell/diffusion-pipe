@@ -47,6 +47,26 @@ def test_validate_spec(tmp_path):
         validate_spec(bad)
 
 
+def test_ref_sizing_setting(testdata, tmp_path):
+    # Directories can only set ref_sizing for a model that supports it. Caching checks this before it does anything.
+    ds = ds_config(testdata, {'resolutions': [64]}, [{'path': 'edit/target', 'ref_sizing': 'own_ar'}])
+    validate_spec(make_spec(str(tmp_path / 'l'), ref_sizing_configurable=True), [ds])
+    with pytest.raises(SpecError, match='ref_sizing'):
+        validate_spec(make_spec(str(tmp_path / 'l')), [ds])
+    with pytest.raises(SpecError, match='ref_sizing'):
+        cache(ds, make_spec(str(tmp_path / 'l')))
+    # A model can also have it as its default.
+    validate_spec(make_spec(str(tmp_path / 'l'), ref_sizing=RefSizing('own_ar')))
+
+
+def test_ref_sizing_at_target_resolution():
+    from dataset_v2.media import ref_target_size
+    sizing = RefSizing('own_ar')    # own aspect ratio, the target's area
+    assert ref_target_size(832, 1216, sizing, (1216, 832), 16, 16) == (832, 1216)
+    assert ref_target_size(500, 500, sizing, (1216, 832), 16, 16) == (1008, 1008)
+    assert ref_target_size(1216, 832, sizing, (608, 416), 16, 16) == (608, 416)
+
+
 def test_ref_sizing_round():
     from dataset_v2.media import ref_target_size
     # Own aspect ratio at the area, each side rounded to the spec's multiples, or to round if set.

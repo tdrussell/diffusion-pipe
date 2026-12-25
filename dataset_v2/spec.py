@@ -9,7 +9,7 @@ import torch
 @dataclass(frozen=True)
 class RefSizing:
     mode: Literal['match_target', 'own_ar']
-    area: int | None = None            # own_ar: target area for each reference
+    area: int | None = None            # own_ar: area of each reference (default: the target's own w * h)
     round: int | None = None           # own_ar: round each side to this multiple (default: the spec's round_w / round_h)
 
     def key(self):
@@ -64,6 +64,9 @@ class DatasetSpec:
     framerate: float | None = None
     audio_sample_rate: int | None = None
     ref_sizing: RefSizing = RefSizing('match_target')
+    # Whether a directory can replace ref_sizing (its ref_sizing setting). The model must then handle references of any
+    # sizes, which can differ between the items of a batch.
+    ref_sizing_configurable: bool = False
     text_encoders: list = field(default_factory=list)
 
     @property
@@ -108,7 +111,8 @@ class SpecError(ValueError):
 _SAFE_NAME = re.compile(r'[A-Za-z0-9_-][A-Za-z0-9._-]*')
 
 
-def validate_spec(spec: DatasetSpec):
+def validate_spec(spec: DatasetSpec, datasets=()):
+    """Check the spec, and that the directories of datasets (DatasetConfigs) only set what the model supports."""
     if not isinstance(spec.model_name, str) or not _SAFE_NAME.fullmatch(spec.model_name):
         raise SpecError(f'invalid model_name {spec.model_name!r} (allowed: letters, digits, _ - ., not starting with .)')
     if spec.round_w < 1 or spec.round_h < 1 or spec.round_frames < 1 or spec.frames_remainder < 1:
@@ -119,8 +123,6 @@ def validate_spec(spec: DatasetSpec):
         raise SpecError('supports_video requires framerate')
     if spec.audio_sample_rate and not spec.supports_video:
         raise SpecError('audio_sample_rate requires supports_video')
-    if spec.ref_sizing.mode == 'own_ar' and not spec.ref_sizing.area:
-        raise SpecError("RefSizing('own_ar') requires area")
     for sizing in [spec.ref_sizing] + [te.ref_sizing for te in spec.text_encoders if te.ref_sizing is not None]:
         if sizing.round is not None and (sizing.mode != 'own_ar' or sizing.round < 1):
             raise SpecError(f'{sizing}: round is for own_ar sizing, and must be >= 1')
@@ -140,3 +142,8 @@ def validate_spec(spec: DatasetSpec):
                                 'match-target references depend on the target size')
             if te.ref_sizing.mode == 'own_ar' and not te.ref_sizing.area:
                 raise SpecError(f"{where}: RefSizing('own_ar') requires area")
+    if not spec.ref_sizing_configurable:
+        for d in (d for ds in datasets for d in ds.directories):
+            if d.ref_sizing is not None:
+                raise SpecError(f'{d.name()}: {spec.model_name} does not support the ref_sizing setting. Remove it: the '
+                                'model determines the size of reference images')

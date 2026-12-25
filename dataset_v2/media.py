@@ -88,7 +88,7 @@ def ref_target_size(ref_w: int, ref_h: int, sizing: RefSizing, target_wh, round_
         return tuple(target_wh)
     if sizing.round is not None:
         round_w = round_h = sizing.round
-    A = sizing.area
+    A = sizing.area or target_wh[0] * target_wh[1]
     s = math.sqrt(A * ref_w / ref_h)
     return round_to_multiple(s, round_w), round_to_multiple(A / s, round_h)
 
@@ -294,12 +294,14 @@ class SourceMedia:
 
 
 def preprocess_item(row: ManifestRow, target, spec, reader: SourceReader, clip_mode: str = 'single_beginning',
-                    with_refs: bool = True, with_mask: bool = True, media: SourceMedia | None = None) -> MediaTensors:
-    """The single preprocessing function for caching and pixel-space training. target = (w, h, frames)."""
+                    with_refs: bool = True, with_mask: bool = True, media: SourceMedia | None = None,
+                    ref_sizing: RefSizing | None = None) -> MediaTensors:
+    """The single preprocessing function for caching and pixel-space training. target = (w, h, frames).
+    ref_sizing: the directory's setting, None for the spec's."""
     m = media or SourceMedia(row, reader, spec.framerate, spec.audio_sample_rate)
     pixels, audio = m.render(target, clip_mode)
     mask = m.mask(target[:2]) if with_mask else None
-    refs = m.refs(spec.ref_sizing, target[:2], spec.round_w, spec.round_h) if with_refs else []
+    refs = m.refs(ref_sizing or spec.ref_sizing, target[:2], spec.round_w, spec.round_h) if with_refs else []
     return MediaTensors(pixels, audio, mask, refs)
 
 

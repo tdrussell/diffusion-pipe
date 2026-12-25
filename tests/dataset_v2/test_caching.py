@@ -11,10 +11,11 @@ import torch
 import make_testdata
 from dataset_v2.caching import CacheOptions, CachingError, run_caching
 from dataset_v2.config import BatchConfig
-from dataset_v2.media import preprocess_item
+from dataset_v2.media import SourceMedia, preprocess_item
 from dataset_v2.legacy import LegacyCacheError
 from dataset_v2.plan import DatasetNotCachedError, load_plan, latent_store_dir, model_dir, te_store_dir
 from dataset_v2.scan import SourceReader, load_manifest
+from dataset_v2.spec import RefSizing
 from dataset_v2.storage import LocalStorage
 from dataset_v2.store import KeyIndex, StoreLock, StoreLockedError
 from dataset_v2.training_dataset import TrainingDataset
@@ -311,6 +312,55 @@ def test_edit_dataset_ref_and_res_te(testdata, tmp_path):
     # second run computes nothing
     log.reset()
     cache(ds, spec)
+    assert log.counts() == {}
+
+
+def test_ref_sizing_setting(testdata, tmp_path):
+    log = CallLog(str(tmp_path / 'calls'))
+    spec = make_spec(log.path, ref_sizing_configurable=True)
+
+    def config(**settings):     # top-level settings, for a directory with references and one without
+        return ds_config(testdata, {**AR, **settings}, [
+            {'path': 'edit/target', 'control_path': ['edit/ctrl1', 'edit/ctrl2']}, {'path': 'images'}])
+
+    def refs(ds):
+        """{(item, target size): (latents, reference latents)}"""
+        t = tds(ds, spec, tmp_path)
+        out = {}
+        for g in range(t.n_examples):
+            x, e = t.locate(g)
+            m = int(x.e_media[e])
+            if x.d.control_paths:
+                ex = t.load_example(g)
+                row = x.manifest.row(int(x.i_item_idx[int(x.m_item_row[m])]))
+                out[row.path, (int(x.m_w[m]), int(x.m_h[m]))] = (row, ex['latents'], ex['ref_latents'])
+        return out, SourceReader(ds.directories[0].path, LocalStorage())
+
+    cache(config(), spec)
+    n = log.items('latent')
+    default, _ = refs(config())
+    assert len(default) == 4
+    for settings, sizing in [({'ref_sizing': 'own_ar'}, RefSizing('own_ar')),
+                             ({'ref_sizing': 'own_ar', 'ref_resolution': 48}, RefSizing('own_ar', 48 * 48))]:
+        # Only the items with references are encoded again.
+        log.reset()
+        cache(config(**settings), spec)
+        assert log.items('latent') == len(default) < n
+        out, reader = refs(config(**settings))
+        assert out.keys() == default.keys()
+        for (path, size), (row, latents, ref_latents) in out.items():
+            assert torch.equal(latents, default[path, size][1])
+            expected = SourceMedia(row, reader).refs(sizing, size, 16, 16)
+            assert len(ref_latents) == len(expected) == 2
+            for a, b in zip(ref_latents, expected):
+                assert torch.equal(a, fake_latents(b))
+        # ctrl1/e2 is portrait and ctrl2/e2 square, whatever the target.
+        shapes = {tuple(r.shape) for (path, _), (_, _, rs) in out.items() if path == 'e2.jpg' for r in rs}
+        assert len(shapes) > 1
+    # Every setting's latents stay cached.
+    log.reset()
+    cache(config(), spec)
+    cache(config(ref_sizing='own_ar'), spec)
     assert log.counts() == {}
 
 

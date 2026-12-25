@@ -222,7 +222,7 @@ See the [Flux Kontext example dataset config](../examples/flux_kontext_dataset.t
 
 With several `control_path` directories, each target image gets one reference image from each, placed as ComfyUI places chained ReferenceLatent references (its default "offset" method).
 
-**IMPORTANT**: The control/context images should be approximately the same aspect ratio as the target images. All of the aspect ratio and size bucketing is done with respect to the target images. Then, the control image is resized and cropped to match the target image size. If the aspect ratio of the control image is very different from the target image, it will be cropping away a lot of the control image.
+**IMPORTANT**: By default, the control/context images should be approximately the same aspect ratio as the target images. All of the aspect ratio and size bucketing is done with respect to the target images. Then, the control image is resized and cropped to match the target image size. If the aspect ratio of the control image is very different from the target image, it will be cropping away a lot of the control image. If your control images have other aspect ratios than the targets (e.g. they show a subject or a style), set `ref_sizing = 'own_ar'` in the dataset config: they then keep their own aspect ratio, at the resolution of the target or at `ref_resolution`.
 
 Flux Kontext LoRAs are saved in Diffusers format, which will work in ComfyUI.
 
@@ -297,7 +297,7 @@ dtype = 'bfloat16'
 diffusion_model_dtype = 'float8'
 timestep_sample_method = 'logit_normal'
 ```
-Configure an edit dataset as for Flux-Kontext, see the [example dataset config](../examples/flux_kontext_dataset.toml): reference images with `control_path`, or several per item with a `refs` column in a metadata file (`edit_plus` only). `edit_mode` is required when the dataset has reference images. Reference images are encoded as ComfyUI's edit nodes encode them: `edit` as Text Encode Qwen Image Edit (one reference, at about 1024x1024 pixels for both the text encoder and the reference latent), `edit_plus` as Text Encode Qwen Image Edit Plus (references at about 384x384 for the text encoder and 1024x1024 for the latents, "Picture 1: ..." before the caption). References keep their own aspect ratio, independent of the target's size bucket. Qwen-Image-Edit-2511's reference method (references modulated as at timestep 0) is detected from its model file, as in ComfyUI. A dataset can mix directories with and without references.
+Configure an edit dataset as for Flux-Kontext, see the [example dataset config](../examples/flux_kontext_dataset.toml): reference images with `control_path`, or several per item with a `refs` column in a metadata file (`edit_plus` only). `edit_mode` is required when the dataset has reference images. Reference images are encoded as ComfyUI's edit nodes encode them: `edit` as Text Encode Qwen Image Edit (one reference, at about 1024x1024 pixels for both the text encoder and the reference latent), `edit_plus` as Text Encode Qwen Image Edit Plus (references at about 384x384 for the text encoder and 1024x1024 for the latents, "Picture 1: ..." before the caption). References keep their own aspect ratio, independent of the target's size bucket (so the dataset settings `ref_sizing` and `ref_resolution` aren't supported). Qwen-Image-Edit-2511's reference method (references modulated as at timestep 0) is detected from its model file, as in ComfyUI. A dataset can mix directories with and without references.
 
 The references are about 1024x1024 pixels whatever the training resolution, so edit training is slower and uses more VRAM than text-to-image training, more so at low resolutions.
 
@@ -410,7 +410,7 @@ shift = 3
 Notes:
 - Use ComfyUI-compatible weights for all models.
 - For Klein, **use the base model**. Klein is step-distilled, and so the distilled version will not work well.
-- Edit training also works, see the [example dataset config](../examples/flux_kontext_dataset.toml) for how to configure an edit dataset.
+- Edit training also works, see the [example dataset config](../examples/flux_kontext_dataset.toml) for how to configure an edit dataset. Reference images are resized and cropped to the size of the target; with `ref_sizing = 'own_ar'` in the dataset config they keep their own aspect ratio, at the resolution of the target or at `ref_resolution`.
 - Without block swapping, Dev needs at least 48GB VRAM for LoRA training and probably a lot of system RAM also.
 - The Flux2 VAE has more channels, so a timestep shift value above 1 is useful. I don't know the best value but 3 seems to work well.
 - Make sure you're using the right text encoder. Each version uses a different TE. If you use the wrong one, the caching will still run but you will get shape mismatch errors when it tries to train.

@@ -52,7 +52,11 @@ def item_captions(row: ManifestRow, d: DirectoryConfig) -> list[str] | None:
 
 
 def latent_key(latent_fp: str, row: ManifestRow, rule) -> bytes:
-    return h128('latent', latent_fp, row.revision, list(row.ref_revisions), row.mask_revision, rule.key)
+    key = ['latent', latent_fp, row.revision, list(row.ref_revisions), row.mask_revision, rule.key]
+    # Added only when it applies, so that other latents keep their key.
+    if rule.ref_sizing is not None and row.ref_revisions:
+        key.append(rule.ref_sizing.key())
+    return h128(*key)
 
 
 def te_key(te, caption: str, is_video: bool, ref_revisions=(), size=None) -> bytes:
@@ -86,7 +90,11 @@ def dir_plan_settings(d: DirectoryConfig):
     s = (d.mode, [list(r) for r in d.resolutions], list(d.ars), list(d.frame_buckets), [list(b) for b in d.size_buckets],
             d.video_clip_mode, list(d.caption_settings()), d.caption_dropout > 0)
     # Added only when it applies, so that other plans keep their fingerprint.
-    return s if math.isinf(d.skip_ar_above) else s + (d.skip_ar_above,)
+    if not math.isinf(d.skip_ar_above):
+        s += (d.skip_ar_above,)
+    if d.ref_sizing is not None:
+        s += (('ref_sizing', d.ref_sizing.key()),)
+    return s
 
 
 def plan_fingerprint(d: DirectoryConfig, manifest_id: str, spec) -> str:

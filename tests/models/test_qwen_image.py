@@ -97,6 +97,7 @@ class TestQwenImage(QwenImageTests):
             model._check_refs([[torch.zeros(3, 1, 8, 8, dtype=torch.uint8)], []])
         spec = model.get_dataset_spec()
         assert not spec.text_encoders[0].uses_refs and spec.ref_sizing.mode == 'match_target'
+        assert not spec.ref_sizing_configurable     # sized as ComfyUI's edit nodes size them, so not a dataset setting
 
 
 class EditTests(QwenImageTests):
