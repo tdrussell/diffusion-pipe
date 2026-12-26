@@ -181,6 +181,26 @@ eps = 1e-8
 # weight_decay = 0.01
 # stabilize = false
 
+# Muon and similar optimizers, with Kahan summation when training bfloat16 weights. Set one of: muon, adamuon, normuon,
+# sinkhorn, dion2, dion3. They are for the matrices inside the transformer blocks. Everything else (biases, norms, embeddings,
+# the projections into and out of the model, timestep embedders) uses Adam, with the same lr and betas.
+# See optimizers/generic_optim.py for all options.
+# [optimizer]
+# type = 'GenericOptim'
+# dion3 = true
+# # Dion2 and Dion3 are Muon and NorMuon on only this fraction of each matrix's rows per step, which is several times faster.
+# # The default is 0.25.
+# dion_fraction = 0.25
+# # A more accurate orthogonalization than the default, Newton-Schulz. Recommended with Dion.
+# polar_express = true
+# lr = 2e-5
+# # Don't use a large second value (like 0.999) with Dion3.
+# betas = [0.9, 0.95]
+# weight_decay = 0.01
+# eps = 1e-8
+# # Keeps the optimizer state in RAM.
+# #cpu_offload = true
+
 # Automagic optimizer from AI-Toolkit.
 # In my experience, this gives slightly worse results than AdamW with a properly tuned LR, but you can try it.
 

@@ -43,6 +43,7 @@ class HunyuanVideoPipeline(ComfyPipeline):
     framerate = 24
     checkpointable_layers = ['DoubleBlock', 'SingleBlock']
     adapter_target_modules = ['DoubleStreamBlock', 'SingleStreamBlock']
+    matrix_optimizer_modules = [*adapter_target_modules, 'TokenRefinerBlock']
     keep_in_high_precision = ['img_in', 'time_in', 'vector_in', 'guidance_in', 'txt_in']
 
     def __init__(self, config):

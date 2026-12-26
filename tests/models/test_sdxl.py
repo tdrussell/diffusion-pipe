@@ -17,7 +17,7 @@ from tests.models.dataset_path import cache_and_load, check_spec_pickles, encode
 from tests.models.image_model_tests import BATCH_SIZE, CAPTIONS, NOT_LOADED  # noqa: E402
 from tests.models.saving import _save, save_full_model  # noqa: E402
 from tests.models.training_step import (  # noqa: E402
-    CHECKPOINT_CONFIGS, check_gradients, check_pipeline_stage_boundaries, run_forward, run_micro_batch, run_training_step,
+    CHECKPOINT_CONFIGS, check_block_params, check_gradients, check_pipeline_stage_boundaries, run_forward, run_micro_batch, run_training_step,
 )
 from utils.pipeline import get_activation_checkpoint_func  # noqa: E402
 
@@ -110,6 +110,17 @@ def test_training_step(adapter, with_mask):
     loss = run_training_step(model, make_batch(with_mask, captions=[CAPTIONS[0], LONG_CAPTION]))
     assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
     check_trainable(model, adapter)
+
+
+def test_block_params():
+    model = make_model('full', with_vae=False)
+    assert check_block_params(model, model.unet) == [
+        'conv_in.weight', 'time_embedding.linear_1.weight', 'time_embedding.linear_2.weight',
+        'add_embedding.linear_1.weight', 'add_embedding.linear_2.weight', 'conv_out.weight',
+    ]
+    for text_encoder in (model.text_encoder, model.text_encoder_2):
+        others = check_block_params(model, text_encoder)
+        assert all('embedding' in name or name == 'text_projection.weight' for name in others)
 
 
 @pytest.mark.parametrize('checkpointing', list(CHECKPOINT_CONFIGS))

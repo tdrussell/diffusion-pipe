@@ -4,14 +4,16 @@ They run on the GPU if there is one, otherwise on the CPU. The offloading tests 
 """
 
 import copy
+import math
 
 import pytest
 import torch
 
 from optimizers import elementwise, generic_optim
 from optimizers.elementwise import Hyperparams
-from optimizers.generic_optim import MATRIX_METHODS, GenericOptim
+from optimizers.generic_optim import DION_METHODS, MATRIX_METHODS, GenericOptim
 from optimizers.matrix_transforms import polar_express, sr_sinkhorn, zeropower_via_newtonschulz5
+from optimizers.param_groups import get_block_params, split_param_groups
 from utils.distributed import clip_grad_norm_
 
 
@@ -29,9 +31,13 @@ METHODS = {
     'adamuon': {'adamuon': True},
     'normuon': {'normuon': True},
     'sinkhorn': {'sinkhorn': True},
+    'dion2': {'dion2': True},
+    'dion3': {'dion3': True},
+    'dion3_polar': {'dion3': True, 'polar_express': True, 'dion_fraction': 0.5},
     'automagic': {'automagic': True},
     'automagic_no_momentum': {'automagic': True, 'betas': (0.0, 0.999)},
     'automagic_muon': {'automagic': True, 'muon': True},
+    'automagic_dion2': {'automagic': True, 'dion2': True},
 }
 all_methods = pytest.mark.parametrize('kwargs', METHODS.values(), ids=METHODS.keys())
 all_dtypes = pytest.mark.parametrize('dtype', DTYPES, ids=['float32', 'bfloat16'])
@@ -129,6 +135,8 @@ def test_momentum_is_the_ema_of_the_gradient(kwargs, dtype):
     if kwargs.get('momentum_type') == 'none' or kwargs.get('betas', (0.9,))[0] == 0:
         assert 'exp_avg' not in optimizer.state[p]
         return
+    if any(method in kwargs for method in DION_METHODS):
+        return  # a sum with its own decay: test_dion_matches_reference
     expected = torch.zeros_like(p)
     for grad in grads:
         expected.copy_(expected.float() * 0.9 + grad.float() * 0.1)
@@ -318,7 +326,8 @@ def test_stochastic_rounding_is_the_same_on_every_rank(kwargs):
 def test_matrix_methods_have_the_same_update_scale(method):
     p = make_param(256, 512)
     before = p.detach().clone()
-    run_steps(GenericOptim([p], lr=1.0, **{method: True}), p, make_grads(p, 1))
+    # Newton-Schulz makes the singular values of the very wide matrices that Dion orthogonalizes about 0.8 instead of 1.
+    run_steps(GenericOptim([p], lr=1.0, polar_express=method in DION_METHODS, **{method: True}), p, make_grads(p, 1))
     assert rms(p - before) == pytest.approx(0.2, rel=0.2)
 
 
@@ -375,6 +384,120 @@ def test_kahan_summation():
     assert p.float().mean().item() == pytest.approx(0.99, abs=0.004)
 
 
+def dion_reference_step(p, grad, momentum, second_moment, *, fraction, lr, weight_decay, decay, beta2, per_row):
+    """Algorithm 4 of https://arxiv.org/abs/2608.11612 for one matrix, with this optimizer's learning rate scale."""
+    rows, cols = p.shape
+    if not per_row and rows > cols:
+        return dion_reference_step(
+            p.T, grad.T, momentum.T, None, fraction=fraction, lr=lr, weight_decay=weight_decay, decay=decay, beta2=beta2,
+            per_row=False,
+        )
+    momentum += grad
+    selected = momentum.float().abs().sum(dim=1).topk(math.ceil(fraction * rows), sorted=False).indices
+    direction = polar_express(momentum[selected][None])[0].float()
+    if per_row:
+        norm = direction.norm()
+        second_moment[selected] = beta2 * second_moment[selected] + (1 - beta2) * direction.square().mean(dim=1)
+        direction = direction / second_moment[selected].sqrt()[:, None]
+        direction *= norm / direction.norm()
+    p *= 1 - lr * weight_decay
+    p[selected] -= lr * 0.2 * (rows * cols / min(len(selected), cols))**0.5 * direction
+    momentum[selected] *= decay
+
+
+@pytest.mark.parametrize('method', DION_METHODS)
+@pytest.mark.parametrize('fraction', [0.125, 0.5, 1.0])
+@pytest.mark.parametrize('shape', [(48, 64), (96, 48), (200, 40), (3, 48, 64), (48, 8, 3, 3)], ids=str)
+@all_dtypes
+def test_dion_matches_reference(method, fraction, shape, dtype):
+    p = make_param(*shape, dtype=dtype)
+    before = p.detach().float().clone()
+    # Rows with very different gradients, so that some are selected more often than others.
+    grads = [g * torch.linspace(0.3, 1, shape[-2], device=DEVICE, dtype=dtype)[:, None] for g in make_grads(p, 12)]
+    options = dict(lr=1e-2, weight_decay=0.1)
+    optimizer = GenericOptim(
+        [p], betas=(0.9, 0.95), dion_fraction=fraction, polar_express=True, **{method: True}, **options)
+    run_steps(optimizer, p, grads)
+
+    def matrices(x):
+        return x.flatten(1)[None] if x.ndim == 4 else x.reshape(-1, *x.shape[-2:])
+
+    expected = before.clone()
+    # In the parameter's dtype, because a rounding difference could change which rows are selected.
+    momentum = torch.zeros_like(p.detach())
+    second_moment = torch.zeros(matrices(expected).shape[:2], device=DEVICE)
+    for grad in grads:
+        for args in zip(matrices(expected), matrices(grad), matrices(momentum), second_moment):
+            dion_reference_step(*args, fraction=fraction, decay=0.9, beta2=0.95, per_row=method == 'dion3', **options)
+
+    state = optimizer.state[p]
+    total = p.detach().float() + (state['shift'].float() if dtype == torch.bfloat16 else 0)
+    assert (total - expected).norm() < 0.02 * (expected - before).norm()
+    assert (state['exp_avg'].float() - momentum.float()).norm() < 1e-3 * momentum.float().norm()
+    if method == 'dion3':
+        torch.testing.assert_close(state['second_momentum_buffer'].view(second_moment.shape), second_moment, rtol=0.05, atol=0)
+
+
+@pytest.mark.parametrize('method, reference', [('dion2', 'muon'), ('dion3', 'normuon')])
+def test_dion_with_all_rows_is_muon(method, reference):
+    results = []
+    for name in (method, reference):
+        # At least as many rows as columns, because NorMuon normalizes the columns of other matrices.
+        p = make_param(64, 48)
+        before = p.detach().clone()
+        run_steps(GenericOptim([p], lr=1e-2, dion_fraction=1.0, **{name: True}), p, make_grads(p, 10))
+        results.append(p.detach() - before)
+    assert (results[0] - results[1]).norm() < 0.02 * results[1].norm()
+
+
+@pytest.mark.parametrize('method', DION_METHODS)
+def test_dion_updates_every_row_eventually(method):
+    p = make_param(64, 96)
+    optimizer = GenericOptim([p], dion_fraction=0.125, **{method: True})
+    grad = make_grads(p, 1)[0] * torch.linspace(0.3, 1, 64, device=DEVICE)[:, None]
+    updated = torch.zeros(64, dtype=torch.bool, device=DEVICE)
+    for _ in range(400):
+        before = p.detach().clone()
+        run_steps(optimizer, p, [grad])
+        rows = (p != before).any(dim=1)
+        assert rows.sum() == 8
+        updated |= rows
+    assert updated.all()
+
+
+class Block(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.proj = torch.nn.Linear(48, 48)
+        self.table = torch.nn.Embedding(48, 48)
+
+
+def test_matrix_methods_only_in_blocks():
+    model = torch.nn.ModuleDict({
+        'x_embedder': torch.nn.Linear(48, 48), 'blocks': torch.nn.ModuleList([Block(), Block()]), 'out': torch.nn.Linear(48, 48),
+    }).to(DEVICE)
+    params = dict(model.named_parameters())
+    for name, p in params.items():
+        p.original_name = name
+        p.grad = torch.ones_like(p)
+    block_params = get_block_params(model, ['Block'])
+    groups = split_param_groups([{'params': list(params.values()), 'lr': 0.5}], block_params)
+    assert [len(group['params']) for group in groups] == [2, 4, 4]
+    assert [group.get('weight_decay') for group in groups] == [None, None, 0]
+    assert all(group['lr'] == 0.5 for group in groups)
+
+    optimizer = GenericOptim(groups, dion3=True, weight_decay=0.1)
+    optimizer.step()
+    uses_matrix_method = [name for name, p in params.items() if 'second_momentum_buffer' in optimizer.state[p]]
+    assert uses_matrix_method == ['blocks.0.proj.weight', 'blocks.1.proj.weight']
+    assert all('exp_avg_sq' in optimizer.state[p] for name, p in params.items() if name not in uses_matrix_method)
+
+    # Without matrix methods: only by weight decay, and without options that other optimizers don't have.
+    groups = split_param_groups([{'params': list(params.values())}])
+    assert [len(group['params']) for group in groups] == [6, 4]
+    assert [set(group) for group in groups] == [{'params'}, {'params', 'weight_decay'}]
+
+
 def test_param_group_options():
     a, b = make_param(48, 48), make_param(48, 48)
     optimizer = GenericOptim([{'params': [a]}, {'params': [b], 'muon': False}], muon=True)
@@ -391,6 +514,11 @@ def test_param_group_options():
     {'momentum_type': 'sm'},
     {'second_moment_type': 'sn'},
     {'betas': (1.0, 0.999)},
+    {'dion2': True, 'dion3': True},
+    {'dion2': True, 'dion_fraction': 0.0},
+    {'dion3': True, 'dion_fraction': 1.5},
+    {'dion2': True, 'betas': (0.0, 0.999)},
+    {'dion3': True, 'momentum_type': 'none'},
 ])
 def test_invalid_options(kwargs):
     with pytest.raises(ValueError):

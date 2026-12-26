@@ -59,6 +59,9 @@ class CommonPipeline:
     round_frames = 4          # video models: frame counts are 1 + a multiple of this (the VAE's temporal compression)
     pixels_round_to_multiple = 16
     keep_in_high_precision = []
+    # Classes of the transformer blocks and similar, whose matrices Muon and similar optimizers may update. All matrices
+    # outside of them use Adam (see optimizers/param_groups.py). None: adapter_target_modules.
+    matrix_optimizer_modules = None
     spatial_compression = 8
     channels = 16
     is_video_vae = False

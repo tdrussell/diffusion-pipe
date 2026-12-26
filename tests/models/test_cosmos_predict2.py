@@ -36,7 +36,7 @@ from tests.models.dataset_path import (  # noqa: E402
 )
 from tests.models.saving import check_adapter_saving, check_full_model_saving  # noqa: E402
 from tests.models.training_step import (  # noqa: E402
-    CHECKPOINT_CONFIGS, check_gradients, check_pipeline_stage_boundaries, run_micro_batch, run_training_step,
+    CHECKPOINT_CONFIGS, check_block_params, check_gradients, check_pipeline_stage_boundaries, run_micro_batch, run_training_step,
 )
 from utils.pipeline import SelectiveCheckpointLayer, get_activation_checkpoint_func  # noqa: E402
 
@@ -142,6 +142,18 @@ def test_training_step(variant, adapter, with_mask):
     # Training from cached inputs must not load the VAE or text encoder.
     assert model._vae is None
     assert model._text_encoder is None
+
+
+@pytest.mark.parametrize('variant', ['cosmos_predict2', 'anima'])
+def test_block_params(variant):
+    model = make_model(variant, 'full')
+    expected = [
+        'x_embedder.proj.1.weight', 't_embedder.1.linear_1.weight', 't_embedder.1.linear_2.weight',
+        'final_layer.linear.weight', 'final_layer.adaln_modulation.1.weight', 'final_layer.adaln_modulation.2.weight',
+    ]
+    if variant == 'anima':
+        expected += ['llm_adapter.embed.weight', 'llm_adapter.out_proj.weight']
+    assert sorted(check_block_params(model, model.transformer)) == sorted(expected)
 
 
 @pytest.mark.parametrize('checkpointing', list(CHECKPOINT_CONFIGS))

@@ -21,6 +21,7 @@ from dataset_v2.plan import load_plan
 from dataset_v2.spec import without_callables
 from dataset_v2.training_dataset import TrainingDataset
 from models.registry import get_model_class
+from optimizers.param_groups import get_block_params, split_param_groups
 from utils.common import barrier, broadcast_object, empty_cuda_cache, get_rank, is_main_process
 from utils.config import load_config
 from utils.dataloader import TrainerDataLoader
@@ -465,32 +466,15 @@ if __name__ == '__main__':
 
         param_groups = model.get_param_groups(model_parameters)
 
-        # split weight decay and no weight decay params
-        new_param_groups = []
-        for pg in param_groups:
-            params_no_wd = []
-            params_wd = []
-            params = pg.pop('params')
-            for p in params:
-                if p.ndim == 1 or p.original_name.startswith('llm_adapter.embed'):
-                    params_no_wd.append(p)
-                else:
-                    params_wd.append(p)
-            pg_no_wd = pg.copy()
-            pg['params'] = params_wd
-            pg_no_wd['params'] = params_no_wd
-            pg_no_wd['weight_decay'] = 0
-            if optim_type_lower == 'genericoptim':
-                # If we aren't using weight decay, don't use Muon etc. either (handles LLM adapter embed properly)
-                pg_no_wd['muon'] = False
-                pg_no_wd['adamuon'] = False
-                pg_no_wd['normuon'] = False
-                pg_no_wd['sinkhorn'] = False
-            if len(params_wd) > 0:
-                new_param_groups.append(pg)
-            if len(params_no_wd) > 0:
-                new_param_groups.append(pg_no_wd)
-        param_groups = new_param_groups
+        block_params = None
+        if optim_type_lower == 'genericoptim' and any(optim_config.get(method) for method in generic_optim.MATRIX_METHODS):
+            block_classes = model.matrix_optimizer_modules or model.adapter_target_modules
+            block_params = get_block_params(stage_module, block_classes)
+            others = [p.original_name for p in model_parameters if p.ndim >= 2 and p not in block_params]
+            if grid.dp_rank == 0 and others:  # every pipeline stage has different ones
+                print(f'{len(others)} matrices use Adam, because they are outside of the blocks ({", ".join(block_classes)}): '
+                      + ', '.join(others))
+        param_groups = split_param_groups(param_groups, block_params)
 
         return klass(param_groups, *opt_args, **kwargs)
 

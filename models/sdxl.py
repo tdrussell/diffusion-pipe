@@ -391,6 +391,8 @@ class SDXLPipeline(BasePipeline):
         'UpBlockInnerLayer',
         'FinalLayer',
     ]
+    # Those of the UNet, and the text encoders' layers.
+    matrix_optimizer_modules = ['ResnetBlock2D', 'Transformer2DModel', 'Downsample2D', 'Upsample2D', 'CLIPEncoderLayer']
 
     def __init__(self, config):
         # Nothing is loaded here: the dataset spec's callables are methods of this object, which is pickled into the

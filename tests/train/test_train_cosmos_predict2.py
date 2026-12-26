@@ -151,7 +151,8 @@ def test_train_and_resume(tmp_path, variant, adapter):
     ('lora', {'second_moment_type': 'factored'}),
     ('full', {'muon': True, 'cpu_offload': True}),
     ('full', {'sinkhorn': True, 'automagic': True}),
-], ids=['factored', 'muon_offload', 'sinkhorn_automagic'])
+    ('full', {'dion3': True, 'polar_express': True, 'cpu_offload': True}),
+], ids=['factored', 'muon_offload', 'sinkhorn_automagic', 'dion3_offload'])
 def test_train_and_resume_generic_optim(tmp_path, adapter, options):
     optimizer = {'type': 'GenericOptim', 'lr': 1e-4, 'weight_decay': 0.01} | options
     train_and_resume(tmp_path, 'anima', adapter, extra_config={'optimizer': optimizer, 'gradient_clipping': 0})

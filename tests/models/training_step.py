@@ -2,6 +2,7 @@
 
 import torch
 
+from optimizers.param_groups import get_block_params
 from utils.pipeline import scale_gradient, split_pipeline_batch
 
 # The activation checkpointing modes train.py offers: activation_checkpointing = true (optionally with
@@ -151,6 +152,21 @@ def check_pipeline_stage_boundaries(model, batch, device='cuda'):
             problems.append(f'{where}: received floating-point tensors {without_grad} get no gradient')
 
     assert not problems, 'pipeline parallelism would fail:\n' + '\n'.join(problems)
+
+
+def check_block_params(model, root):
+    """Check which matrices Muon and similar optimizers get (optimizers/param_groups.py). root: the diffusion model."""
+    classes = model.matrix_optimizer_modules or model.adapter_target_modules
+    selected = get_block_params(root, classes)
+    # train.py looks for the blocks in the pipeline's layers instead, which could contain only parts of them.
+    layers = torch.nn.ModuleList(layer for layer in model.to_layers() if isinstance(layer, torch.nn.Module))
+    assert get_block_params(layers, classes) >= selected
+    names = [name for name, p in root.named_parameters() if p.ndim >= 2 and p in selected]
+    assert len(names) > 0
+    others = [name for name, p in root.named_parameters() if p.ndim >= 2 and p not in selected]
+    # The projections of the latents and of the output, at least.
+    assert len(others) >= 2
+    return others
 
 
 def check_gradients(params, unused=()):

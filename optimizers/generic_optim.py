@@ -5,7 +5,7 @@ bfloat16 parameters are automatically updated with Kahan summation.
 """
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Iterable, Tuple
 import math
 
@@ -21,7 +21,8 @@ from utils.common import is_main_process
 from utils.distributed import get_grad_norms
 
 
-MATRIX_METHODS = ('muon', 'adamuon', 'normuon', 'sinkhorn')
+MATRIX_METHODS = ('muon', 'adamuon', 'normuon', 'sinkhorn', 'dion2', 'dion3')
+DION_METHODS = ('dion2', 'dion3')
 # Matrices with a side smaller than this use Adam instead of the matrix methods.
 MIN_MATRIX_DIM = 32
 # The matrix methods scale their directions to about this RMS, so that they work with Adam-like learning rates.
@@ -88,9 +89,21 @@ class GenericOptim(Optimizer):
         second_moment_type (`Literal["ema", "factored", "none"]`, defaults to "ema"):
             Whole optimizer. "ema" is the standard Adam/RMSprop second moment. "factored" stores only its row and column
             means, like Adafactor. "none" is the same as b2=0.
-        muon, adamuon, normuon, sinkhorn (`bool`, defaults to `False`):
+        muon, adamuon, normuon, sinkhorn, dion2, dion3 (`bool`, defaults to `False`):
             At most one can be enabled: the method for matrices (or 3D stacks of them) with both sides at least 32. Conv
             kernels count as matrices with a row per output channel. Other parameters use Adam.
+            Dion2 and Dion3 (https://arxiv.org/abs/2608.11612, https://github.com/microsoft/dion) are Muon and NorMuon on
+            only the dion_fraction of rows with the largest momentum. The others keep accumulating gradients until it's
+            their turn. b1 is the decay of the momentum of rows that were just used, and b2 is Dion3's second moment decay,
+            per time that a row is used. Microsoft's code has b2 = 0.95 there. Rows that weren't used often yet get larger
+            updates than others (there is no bias correction), for longer with a larger b2.
+        dion_fraction (`float`, defaults to 0.25):
+            The fraction of rows that Dion2 and Dion3 update in each step. Dion2 uses columns if there are fewer of them. The
+            updates are scaled by about 1 / sqrt(dion_fraction), so the learning rate doesn't have to change with it.
+            Microsoft's code doesn't do that.
+        use_matrix_method (`bool`, defaults to `True`):
+            False: use Adam for all parameters. To be set per group, for matrices that the methods above aren't meant for, such
+            as embeddings.
         polar_express (`bool`, defaults to `False`):
             Whole optimizer. Orthogonalize with Polar Express instead of Newton-Schulz in the Muon variants.
         automagic (`bool`, defaults to `False`):
@@ -121,6 +134,10 @@ class GenericOptim(Optimizer):
             adamuon=False,
             normuon=False,
             sinkhorn=False,
+            dion2=False,
+            dion3=False,
+            dion_fraction=0.25,
+            use_matrix_method=True,
             polar_express=False,
             automagic=False,
             min_lr=1e-7,
@@ -143,7 +160,8 @@ class GenericOptim(Optimizer):
 
         defaults = dict(
             lr=lr, betas=betas, eps=eps, weight_decay=weight_decay, correct_bias=correct_bias,
-            muon=muon, adamuon=adamuon, normuon=normuon, sinkhorn=sinkhorn,
+            muon=muon, adamuon=adamuon, normuon=normuon, sinkhorn=sinkhorn, dion2=dion2, dion3=dion3,
+            dion_fraction=dion_fraction, use_matrix_method=use_matrix_method,
             automagic=automagic, min_lr=min_lr, max_lr=max_lr, lr_bump=lr_bump, lr_decrease_factor=lr_decrease_factor,
         )
         super().__init__(params, defaults)
@@ -172,6 +190,10 @@ class GenericOptim(Optimizer):
             raise ValueError(f"Only one of {', '.join(MATRIX_METHODS)} can be enabled, but got {', '.join(enabled)}")
         if group['adamuon'] and not self._uses_second_moment(group):
             raise ValueError('adamuon needs a second moment: second_moment_type must not be none, and beta2 must not be 0')
+        if not 0.0 < group['dion_fraction'] <= 1.0:
+            raise ValueError(f"Invalid dion_fraction: {group['dion_fraction']} - should be in (0.0, 1.0]")
+        if any(group[name] for name in DION_METHODS) and not self._uses_momentum(group):
+            raise ValueError('dion2 and dion3 need momentum: momentum_type must not be none, and beta1 must not be 0')
 
     @torch.no_grad()
     def step(self, closure: Callable = None):
@@ -237,7 +259,7 @@ class GenericOptim(Optimizer):
         return batches
 
     def _get_method(self, group, p):
-        if p.ndim >= 2 and min(get_matrix_shape(p)[-2:]) >= MIN_MATRIX_DIM:
+        if group['use_matrix_method'] and p.ndim >= 2 and min(get_matrix_shape(p)[-2:]) >= MIN_MATRIX_DIM:
             for method in MATRIX_METHODS:
                 if group[method]:
                     return method
@@ -279,6 +301,8 @@ class GenericOptim(Optimizer):
             shapes['exp_avg_sq'] = None
         elif method == 'normuon':
             shapes['second_momentum_buffer'] = (*stack, rows, 1) if rows >= cols else (*stack, 1, cols)
+        elif method == 'dion3':
+            shapes['second_momentum_buffer'] = (*stack, rows, 1)
         return shapes
 
     def _start_load(self, batch):
@@ -385,6 +409,9 @@ class GenericOptim(Optimizer):
                 adam_step_(p, p.grad, exp_avg, exp_avg_sq, automagic_lr, shift, hp, seed)
         else:
             for p, exp_avg, automagic_lr, hp, seed in zip(params, exp_avgs, automagic_lrs, hyperparams, batch.seeds):
+                if batch.method in DION_METHODS:
+                    # A sum, not an average. _get_dion_directions decays it.
+                    hp = replace(hp, beta1=1.0, beta1_weight=1.0)
                 momentum_step_(p.grad, exp_avg, automagic_lr, hp, seed)
             momentum = torch.stack([p.grad for p in params] if exp_avgs is nones else exp_avgs)
             directions, scale = self._get_directions(batch, state, momentum, hyperparams)
@@ -413,8 +440,10 @@ class GenericOptim(Optimizer):
             # A 3D parameter counts as one matrix, with its last dimensions flattened.
             return sr_sinkhorn(momentum.flatten(2)).view(momentum.shape), MATRIX_UPDATE_RMS
 
-        orthogonalize = polar_express if self.polar_express else zeropower_via_newtonschulz5
-        directions = orthogonalize(momentum.view(-1, rows, cols)).view(momentum.shape)
+        if method in DION_METHODS:
+            return self._get_dion_directions(batch, state, momentum)
+
+        directions = self._orthogonalize(momentum)
         if method == 'adamuon':
             directions = directions.float()
             if self.second_moment_type == 'factored':
@@ -433,6 +462,44 @@ class GenericOptim(Optimizer):
             directions = normuon_scale(directions, second_moments)
         # The RMS of an orthogonal matrix is 1 / sqrt(longer side).
         return directions, MATRIX_UPDATE_RMS * math.sqrt(max(rows, cols))
+
+    def _orthogonalize(self, x):
+        transform = polar_express if self.polar_express else zeropower_via_newtonschulz5
+        return transform(x.reshape(-1, *x.shape[-2:])).view(x.shape)
+
+    def _get_dion_directions(self, batch, state, momentum):
+        rows, cols = momentum.shape[-2:]
+        # Dion3's second moment is per row, so it always selects rows.
+        select_rows = batch.method == 'dion3' or rows <= cols
+        select_dim, other_dim = (-2, -1) if select_rows else (-1, -2)
+        size = momentum.shape[select_dim]
+        num_selected = math.ceil(batch.group['dion_fraction'] * size)
+        l1_norms = torch.linalg.vector_norm(momentum, ord=1, dim=other_dim, dtype=torch.float32)
+        selected = l1_norms.topk(num_selected, dim=-1, sorted=False).indices
+
+        index = selected.unsqueeze(other_dim)
+        full_index = index.expand(*momentum.shape[:-2], *((num_selected, cols) if select_rows else (rows, num_selected)))
+        directions = self._orthogonalize(momentum.gather(select_dim, full_index))
+        # Its Frobenius norm is sqrt(shorter side). Without the selection, this would be the same scale as in Muon.
+        scale = MATRIX_UPDATE_RMS * math.sqrt(rows * cols / min(directions.shape[-2:]))
+
+        if batch.method == 'dion3':
+            directions = directions.float()
+            all_second_moments = torch.stack(state['second_momentum_buffer'])
+            second_moments = all_second_moments.gather(-2, index)
+            accumulate_second_moment_(second_moments, self._mean_sq(directions, -1, keepdim=True), batch.group['betas'][1])
+            all_second_moments.scatter_(-2, index, second_moments)
+            torch._foreach_copy_(state['second_momentum_buffer'], all_second_moments.unbind())
+            directions = normuon_scale(directions, second_moments)
+
+        # Error feedback: only what was used of the momentum decays.
+        decay = torch.ones_like(l1_norms).scatter_(-1, selected, batch.group['betas'][0]).unsqueeze(other_dim)
+        for exp_avg, d in zip(state['exp_avg'], decay):
+            exp_avg.view(momentum.shape[1:]).mul_(d)
+
+        # Weight decay is for all rows, so the parameters are updated as a whole.
+        all_directions = torch.zeros(momentum.shape, dtype=directions.dtype, device=directions.device)
+        return all_directions.scatter_(select_dim, full_index, directions), scale
 
     def _factored_denominator(self, batch, state, x, hyperparams):
         """Update the row and column means of the second moment with x, and return sqrt(second moment) + eps."""

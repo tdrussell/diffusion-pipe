@@ -12,7 +12,7 @@ import torch
 from tests.models.dataset_path import cache_and_load, check_spec_pickles, encode_like_dataset_v2, write_image_dataset
 from tests.models.saving import check_adapter_saving, check_full_model_saving
 from tests.models.training_step import (
-    CHECKPOINT_CONFIGS, check_gradients, check_pipeline_stage_boundaries, run_forward, run_micro_batch,
+    CHECKPOINT_CONFIGS, check_block_params, check_gradients, check_pipeline_stage_boundaries, run_forward, run_micro_batch,
     run_training_step,
 )
 from utils import common
@@ -182,6 +182,10 @@ class ImageModelTests:
         self.check_trainable(model, adapter)
         # Training from cached inputs must not load the VAE or text encoder.
         assert not self.encoders_loaded(model)
+
+    def test_block_params(self):
+        model = self.make_model('full')
+        check_block_params(model, self.diffusion_model(model))
 
     @pytest.mark.parametrize('checkpointing', list(CHECKPOINT_CONFIGS))
     @pytest.mark.parametrize('adapter', ['lora', 'full'])
