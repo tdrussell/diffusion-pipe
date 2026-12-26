@@ -62,6 +62,9 @@ class CommonPipeline:
     # Classes of the transformer blocks and similar, whose matrices Muon and similar optimizers may update. All matrices
     # outside of them use Adam (see optimizers/param_groups.py). None: adapter_target_modules.
     matrix_optimizer_modules = None
+    # The matrices in them that are several in one, for optimizer.split_fused_matrices (see mark_fused_matrices in
+    # optimizers/param_groups.py). Empty: there are none, or they haven't been listed yet.
+    fused_matrices = {}
     spatial_compression = 8
     channels = 16
     is_video_vae = False

@@ -203,6 +203,9 @@ eps = 1e-8
 # # Then use adam_lr_multiplier to lower it again for everything that uses Adam.
 # #matrix_lr_scaling = 'spectral'
 # #adam_lr_multiplier = 0.1
+# # Treat matrices that are several in one (like Q, K and V, or the two halves of a gated MLP) as separate ones. Only for full
+# # fine-tuning, and so far only for MOSS-Image.
+# #split_fused_matrices = true
 # # Keeps the optimizer state in RAM.
 # #cpu_offload = true
 

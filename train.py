@@ -21,7 +21,7 @@ from dataset_v2.plan import load_plan
 from dataset_v2.spec import without_callables
 from dataset_v2.training_dataset import TrainingDataset
 from models.registry import get_model_class
-from optimizers.param_groups import get_block_params, split_param_groups
+from optimizers.param_groups import get_block_params, mark_fused_matrices, split_param_groups
 from utils.common import barrier, broadcast_object, empty_cuda_cache, get_rank, is_main_process
 from utils.config import load_config
 from utils.dataloader import TrainerDataLoader
@@ -474,6 +474,15 @@ if __name__ == '__main__':
             if grid.dp_rank == 0 and others:  # every pipeline stage has different ones
                 print(f'{len(others)} matrices use Adam, because they are outside of the blocks ({", ".join(block_classes)}): '
                       + ', '.join(others))
+            if optim_config.get('split_fused_matrices'):
+                if 'adapter' in config:
+                    raise ValueError('optimizer.split_fused_matrices is only for full fine-tuning, not for adapters')
+                if not model.fused_matrices:
+                    raise ValueError(f"optimizer.split_fused_matrices: {config['model']['type']} has no fused matrices, "
+                                     'or they are not listed in its fused_matrices yet')
+                fused = mark_fused_matrices(stage_module, model.fused_matrices)
+                if grid.dp_rank == 0:
+                    print(f'split_fused_matrices: splitting {len(fused)} matrices')
         param_groups = split_param_groups(param_groups, block_params)
 
         return klass(param_groups, *opt_args, **kwargs)

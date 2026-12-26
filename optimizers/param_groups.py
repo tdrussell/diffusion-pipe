@@ -20,6 +20,25 @@ def get_block_params(root, block_classes):
     return params
 
 
+def mark_fused_matrices(root, fused_matrices):
+    """Set num_fused_matrices, which GenericOptim's split_fused_matrices uses, on the parameters of root that are several
+    matrices in one, and return them.
+
+    Such a matrix is the weight of a Linear whose output is split into parts with different roles, like Q, K and V, to do it
+    with one matrix multiplication. Orthogonalized as a whole, the parts affect each other's updates.
+
+    fused_matrices: {module class name: {parameter name in the module: number of equal parts of the output}}
+    """
+    marked = []
+    for module in root.modules():
+        for name, p in module.named_parameters():
+            if num_fused := fused_matrices.get(module.__class__.__name__, {}).get(name):
+                assert p.ndim == 2 and p.shape[0] % num_fused == 0, (name, p.shape, num_fused)
+                p.num_fused_matrices = num_fused
+                marked.append(p)
+    return marked
+
+
 def split_param_groups(param_groups, matrix_method_params=None):
     """Split each group into up to three, leaving out empty ones: with weight decay, with weight decay but without matrix
     methods, and without either.

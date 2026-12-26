@@ -185,6 +185,17 @@ def test_removed_gradient_release_errors(tmp_path):
     assert 'gradient_release has been removed' in log, log[-3000:]
 
 
+@pytest.mark.parametrize('adapter, message', [('lora', 'only for full fine-tuning'), ('full', 'has no fused matrices')])
+def test_split_fused_matrices_errors_when_unsupported(tmp_path, adapter, message):
+    config = make_config(tmp_path, 'anima', adapter)
+    config['optimizer'] = {'type': 'GenericOptim', 'lr': 1e-4, 'muon': True, 'split_fused_matrices': True}
+    config_path = write_toml(tmp_path / 'config.toml', config)
+    run_cache(config_path, tmp_path / 'cache.log')
+    returncode, log = launch_train(config_path, tmp_path / 'train.log')
+    assert returncode != 0, 'train.py accepted split_fused_matrices'
+    assert message in log, log[-3000:]
+
+
 def test_single_gpu_torchrun(tmp_path):
     # Verify torchrun --nproc_per_node=1 works in addition to plain python train.py.
     config = make_config(tmp_path, 'anima', 'lora')

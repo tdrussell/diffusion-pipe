@@ -39,8 +39,16 @@ FULL_SIZE_STATE = {'exp_avg', 'exp_avg_sq', 'automagic_lr', 'shift'}
 MAX_BATCH_NUMEL = 16 * 2**20
 
 
-def get_matrix_shape(p):
+def get_num_fused(group, p):
+    """How many separate matrices, one below the other, the matrix methods see a parameter as (see param_groups.py)."""
+    return getattr(p, 'num_fused_matrices', 1) if group['split_fused_matrices'] else 1
+
+
+def get_matrix_shape(group, p):
     """The (*stack, rows, cols) that the matrix methods see a parameter with at least 2 dimensions as."""
+    if (num_fused := get_num_fused(group, p)) > 1:
+        rows, cols = p.shape
+        return num_fused, rows // num_fused, cols
     if p.ndim >= 4:  # conv kernel (out, in, height, width): one row per output channel
         return p.shape[0], p.shape[1:].numel()
     return tuple(p.shape)
@@ -66,7 +74,7 @@ class Batch:
     """Parameters to update together. For methods other than 'adam', they have the same shape."""
     group: dict
     method: str  # 'adam', 'factored', or one of MATRIX_METHODS
-    params: list
+    params: list  # also with the same number of fused matrices
     seeds: list  # for stochastic rounding, one per parameter
 
 
@@ -119,6 +127,10 @@ class GenericOptim(Optimizer):
         adam_lr_multiplier (`float`, defaults to 1.0):
             Multiplies the learning rate of the parameters that don't use a matrix method. Meant for "spectral". Not used with
             automagic.
+        split_fused_matrices (`bool`, defaults to `False`):
+            Treat a matrix that is several in one, such as Q, K and V, as separate matrices in the matrix methods. These are
+            the parameters with an attribute num_fused_matrices (see optimizers/param_groups.py). It must be a divisor of
+            their number of rows.
         use_matrix_method (`bool`, defaults to `True`):
             False: use Adam for all parameters. To be set per group, for matrices that the methods above aren't meant for, such
             as embeddings.
@@ -157,6 +169,7 @@ class GenericOptim(Optimizer):
             dion_fraction=0.25,
             matrix_lr_scaling='rms',
             adam_lr_multiplier=1.0,
+            split_fused_matrices=False,
             use_matrix_method=True,
             polar_express=False,
             automagic=False,
@@ -182,7 +195,7 @@ class GenericOptim(Optimizer):
             lr=lr, betas=betas, eps=eps, weight_decay=weight_decay, correct_bias=correct_bias,
             muon=muon, adamuon=adamuon, normuon=normuon, sinkhorn=sinkhorn, dion2=dion2, dion3=dion3,
             dion_fraction=dion_fraction, matrix_lr_scaling=matrix_lr_scaling, adam_lr_multiplier=adam_lr_multiplier,
-            use_matrix_method=use_matrix_method,
+            split_fused_matrices=split_fused_matrices, use_matrix_method=use_matrix_method,
             automagic=automagic, min_lr=min_lr, max_lr=max_lr, lr_bump=lr_bump, lr_decrease_factor=lr_decrease_factor,
         )
         super().__init__(params, defaults)
@@ -273,7 +286,7 @@ class GenericOptim(Optimizer):
             seed = (step * 0x9e3779b1 + param_index * 0x27d4eb2f) & 0xffffffff
 
             method = self._get_method(group, p)
-            key = (id(group), method, p.device, p.dtype, None if method == 'adam' else p.shape)
+            key = (id(group), method, p.device, p.dtype, *(() if method == 'adam' else (p.shape, get_num_fused(group, p))))
             if key not in open_batches or numels[key] + p.numel() > MAX_BATCH_NUMEL:
                 open_batches[key] = Batch(group, method, [], [])
                 batches.append(open_batches[key])
@@ -284,7 +297,7 @@ class GenericOptim(Optimizer):
         return batches
 
     def _get_method(self, group, p):
-        if group['use_matrix_method'] and p.ndim >= 2 and min(get_matrix_shape(p)[-2:]) >= MIN_MATRIX_DIM:
+        if group['use_matrix_method'] and p.ndim >= 2 and min(get_matrix_shape(group, p)[-2:]) >= MIN_MATRIX_DIM:
             for method in MATRIX_METHODS:
                 if group[method]:
                     return method
@@ -309,7 +322,7 @@ class GenericOptim(Optimizer):
         """The state tensors that each parameter in the batch needs."""
         group, method, p = batch.group, batch.method, batch.params[0]
         if method in MATRIX_METHODS:
-            *stack, rows, cols = get_matrix_shape(p)
+            *stack, rows, cols = get_matrix_shape(group, p)
         else:
             *stack, rows, cols = p.shape if p.ndim >= 2 else (1, 1)
         shapes = {}  # None: the parameter's shape
@@ -335,7 +348,7 @@ class GenericOptim(Optimizer):
         for key, shape in self._get_state_shapes(batch).items():
             for p in batch.params:
                 state = self.state[p]
-                if key not in state:
+                if key not in state or shape is not None and state[key].shape != shape:  # split_fused_matrices was changed
                     dtype = p.dtype if key in FULL_SIZE_STATE else torch.float32
                     fill = batch.group['lr_bump'] if key == 'automagic_lr' else 0.0
                     if self._is_offloaded(p, key):
@@ -462,12 +475,14 @@ class GenericOptim(Optimizer):
             momentum = momentum.float().mul_(self._per_param([hp.exp_avg_correction for hp in hyperparams], momentum))
             return momentum.div_(self._factored_denominator(batch, state, grads, hyperparams)), 1.0
 
-        momentum = momentum.reshape(len(batch.params), *get_matrix_shape(batch.params[0]))
+        momentum = momentum.reshape(len(batch.params), *get_matrix_shape(batch.group, batch.params[0]))
         rows, cols = momentum.shape[-2:]
+        num_fused = get_num_fused(batch.group, batch.params[0])
         update_rms = get_matrix_update_rms(batch.group, rows, cols)
         if method == 'sinkhorn':
             # A 3D parameter counts as one matrix, with its last dimensions flattened.
-            return sr_sinkhorn(momentum.flatten(2)).view(momentum.shape), update_rms
+            matrices = momentum.flatten(0, 1) if num_fused > 1 else momentum.flatten(2)
+            return sr_sinkhorn(matrices).view(momentum.shape), update_rms
 
         if method in DION_METHODS:
             return self._get_dion_directions(batch, state, momentum, update_rms)
@@ -480,8 +495,11 @@ class GenericOptim(Optimizer):
             else:
                 for direction, exp_avg_sq, hp, seed in zip(directions, state['exp_avg_sq'], hyperparams, batch.seeds):
                     normalize_by_second_moment_(direction.view(exp_avg_sq.shape), exp_avg_sq, hp, seed)
-            rms = torch.linalg.vector_norm(directions.flatten(1), dim=1) / math.sqrt(batch.params[0].numel())
-            return directions.div_(self._per_param(rms + batch.group['eps'], directions)), update_rms
+            # Of the whole parameter, unless it is several matrices.
+            dims = (-2, -1) if num_fused > 1 else tuple(range(1, directions.ndim))
+            norm = torch.linalg.vector_norm(directions, dim=dims, keepdim=True)
+            rms = norm / math.sqrt(directions.numel() / norm.numel())
+            return directions.div_(rms + batch.group['eps']), update_rms
         if method == 'normuon':
             directions = directions.float()
             second_moments = torch.stack(state['second_momentum_buffer'])

@@ -121,6 +121,10 @@ class MossImagePipeline(ComfyPipeline):
     channels = 128
     checkpointable_layers = ['TransformerLayer']
     adapter_target_modules = ['Block', 'TextBlock']
+    fused_matrices = {
+        'Block': {'proj.qkv.weight': 3, 'proj.ffn_up_gate.weight': 2},   # qkv only in repacked checkpoints
+        'TextBlock': {'qkv.weight': 3},
+    }
     keep_in_high_precision = ['shared_block_modulation', 'text_embedder', 'time_embedding', 'video_embedder', 'final_linear_video', 'final_norm_video', 'rope.bands', 'video_head_modulation']
 
     def __init__(self, *args, **kwargs):

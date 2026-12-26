@@ -13,7 +13,7 @@ from optimizers import elementwise, generic_optim
 from optimizers.elementwise import Hyperparams
 from optimizers.generic_optim import DION_METHODS, MATRIX_METHODS, GenericOptim
 from optimizers.matrix_transforms import polar_express, sr_sinkhorn, zeropower_via_newtonschulz5
-from optimizers.param_groups import get_block_params, split_param_groups
+from optimizers.param_groups import get_block_params, mark_fused_matrices, split_param_groups
 from utils.distributed import clip_grad_norm_
 
 
@@ -533,6 +533,73 @@ def test_matrix_methods_only_in_blocks():
     groups = split_param_groups([{'params': list(params.values())}])
     assert [len(group['params']) for group in groups] == [6, 4]
     assert [set(group) for group in groups] == [{'params'}, {'params', 'weight_decay'}]
+
+
+@pytest.mark.parametrize('method', MATRIX_METHODS)
+@pytest.mark.parametrize('second_moment_type', ['ema', 'factored'])
+@pytest.mark.parametrize('shape', [(48, 64), (64, 48)], ids=str)
+@pytest.mark.parametrize('scaling', ['rms', 'spectral'])
+def test_split_fused_matrices(method, second_moment_type, shape, scaling):
+    """The same as separate parameters."""
+    n = 3
+    options = {
+        'lr': 1e-2, 'weight_decay': 0.1, 'betas': (0.9, 0.95), 'matrix_lr_scaling': scaling, method: True,
+        'second_moment_type': second_moment_type,
+    }
+    parts = [make_param(*shape, seed=i) for i in range(n)]
+    fused = torch.nn.Parameter(torch.cat([p.detach() for p in parts]))
+    fused.num_fused_matrices = n
+    # The same shape, but not fused: it must not be updated together with the other one.
+    other = torch.nn.Parameter(fused.detach().clone())
+    before = fused.detach().clone()
+    # Of very different sizes, which would change the update if they were treated as one matrix.
+    grads = [make_grads(p, 5, seed=10 + i, scale=4.0**i) for i, p in enumerate(parts)]
+    optimizers = [GenericOptim(parts, **options), GenericOptim([fused, other], split_fused_matrices=True, **options)]
+    for step in range(5):
+        for p, g in zip(parts, grads):
+            p.grad = g[step].clone()
+        fused.grad = torch.cat([g[step] for g in grads])
+        other.grad = fused.grad.clone()
+        for optimizer in optimizers:
+            optimizer.step()
+    update = fused.detach() - before
+    assert (torch.cat([p.detach() for p in parts]) - fused).norm() < 0.01 * update.norm()
+    # Splitting changes little for sinkhorn, which normalizes each row anyway.
+    assert (other - fused).norm() > (0.03 if method == 'sinkhorn' else 0.1) * update.norm()
+
+
+@pytest.mark.parametrize('method', MATRIX_METHODS)
+@all_dtypes
+def test_fused_matrices_resume(method, dtype):
+    """Also with split_fused_matrices changed, which changes the shape of some of the state."""
+    def make(split, source):
+        p = torch.nn.Parameter(source.detach().clone())
+        p.num_fused_matrices = 2
+        return p, GenericOptim([p], split_fused_matrices=split, **{method: True})
+
+    p, optimizer = make(True, make_param(96, 64, dtype=dtype))
+    grads = make_grads(p, 6)
+    run_steps(optimizer, p, grads[:3])
+    checkpoint, saved_p = copy.deepcopy(optimizer.state_dict()), p.detach().clone()
+    run_steps(optimizer, p, grads[3:])
+
+    resumed_p, resumed = make(True, saved_p)
+    resumed.load_state_dict(checkpoint)
+    run_steps(resumed, resumed_p, grads[3:])
+    assert torch.equal(p, resumed_p)
+
+    changed_p, changed = make(True, saved_p)
+    changed.load_state_dict(checkpoint)
+    changed.param_groups[0]['split_fused_matrices'] = False  # as train.py --reset_optimizer_params does
+    run_steps(changed, changed_p, grads[3:])
+    assert changed_p.isfinite().all() and not torch.equal(p, changed_p)
+
+
+def test_mark_fused_matrices():
+    model = torch.nn.ModuleList([Block(), torch.nn.Linear(48, 48)])
+    assert mark_fused_matrices(model, {'Block': {'proj.weight': 3}}) == [model[0].proj.weight]
+    assert model[0].proj.weight.num_fused_matrices == 3
+    assert not hasattr(model[0].table.weight, 'num_fused_matrices') and not hasattr(model[1].weight, 'num_fused_matrices')
 
 
 def test_param_group_options():
