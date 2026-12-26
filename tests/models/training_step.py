@@ -1,5 +1,7 @@
 """Model-agnostic helper: one training forward + backward pass without DeepSpeed."""
 
+import contextlib
+
 import torch
 
 from optimizers.param_groups import get_block_params
@@ -70,6 +72,27 @@ def run_forward(model, batch, device='cuda'):
     for layer in model.to_layers():
         x = layer(x)
     return x, label
+
+
+@contextlib.contextmanager
+def autocast_to_float32():
+    """Make every torch.autocast on the GPU cast to float32. Layers' forward() methods are decorated with
+    torch.autocast(dtype=AUTOCAST_DTYPE), which captured bfloat16 at import, so their autocast dtype can only be changed
+    as they enter it. For tests that compare two predictions: convert the diffusion model and the inputs to float32 too,
+    so that rounding, which depends on the GPU (it selects different kernels), is far below any real difference."""
+    enter = torch.autocast.__enter__
+
+    def enter_float32(self):
+        result = enter(self)
+        # torch.autocast.__exit__ restores the dtype from before __enter__.
+        torch.set_autocast_dtype('cuda', torch.float32)
+        return result
+
+    torch.autocast.__enter__ = enter_float32
+    try:
+        yield
+    finally:
+        torch.autocast.__enter__ = enter
 
 
 def run_micro_batch(model, micro_batch, device='cuda', checkpoint_func=None):

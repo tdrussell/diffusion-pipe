@@ -12,8 +12,8 @@ import torch
 from tests.models.dataset_path import cache_and_load, check_spec_pickles, encode_like_dataset_v2, write_image_dataset
 from tests.models.saving import check_adapter_saving, check_full_model_saving
 from tests.models.training_step import (
-    CHECKPOINT_CONFIGS, check_block_params, check_gradients, check_pipeline_stage_boundaries, run_forward, run_micro_batch,
-    run_training_step,
+    CHECKPOINT_CONFIGS, autocast_to_float32, check_block_params, check_gradients, check_pipeline_stage_boundaries,
+    run_forward, run_micro_batch, run_training_step,
 )
 from utils import common
 from utils.pipeline import get_activation_checkpoint_func
@@ -48,8 +48,9 @@ class ImageModelTests:
     text_encoder_index = 0            # the text encoder whose output has text_embeds_key
     supports_full_fine_tune_saving = True
     unused_params = set()             # diffusion model parameters the model knowingly never uses in training
-    # test_text_padding_is_invisible_to_diffusion_model's tolerance. bfloat16 rounding differs between sequence
-    # lengths, more so for tiny random models with large activations.
+    # Tolerance of the model-specific tests that compare bfloat16 predictions with different padding. bfloat16 rounding
+    # differs between sequence lengths, more so for tiny random models with large activations. It also differs between
+    # GPUs, so prefer comparing in float32, as test_text_padding_is_invisible_to_diffusion_model does.
     padding_atol = 2e-2
     # Saved key prefixes. The defaults are ComfyUI's format.
     adapter_key_prefix = 'diffusion_model.'
@@ -264,16 +265,22 @@ class ImageModelTests:
         # Batch A: item 0's caption is padded to item 1's length (or to text_seq_len). Batch B: every caption is cut to
         # item 0's length (item 1 keeps its first tokens), so item 0 has no padding, as at inference. Same latents and
         # seed, so the same noise and timesteps.
+        # In float32: one bfloat16 rounding step of these outputs is up to 0.03, and how many elements are off by one
+        # depends on the GPU. In float32 the differences are at most ~1e-4 (Qwen-Image; ~1e-6 for most models), while
+        # padding that isn't masked changes the prediction by ~1 (Ernie-Image).
         if self.text_mask_key is None:
             pytest.skip('no text mask: the padding is part of the input, as at inference')
         torch.manual_seed(0)
         model = self.make_model('lora')
+        self.diffusion_model(model).to(torch.float32)
         padded = self.make_batch(with_mask=False)
         n = int(padded[self.text_mask_key][0].sum())
         if self.text_seq_len is None:
+            padded[self.text_embeds_key] = [t.float() for t in padded[self.text_embeds_key]]
             text = {self.text_embeds_key: [t[:n] for t in padded[self.text_embeds_key]],
                     self.text_mask_key: [m[:n] for m in padded[self.text_mask_key]]}
         else:
+            padded[self.text_embeds_key] = padded[self.text_embeds_key].float()
             text = {self.text_embeds_key: padded[self.text_embeds_key][:, :n],
                     self.text_mask_key: padded[self.text_mask_key][:, :n]}
         unpadded = {**padded, **text}
@@ -281,10 +288,11 @@ class ImageModelTests:
         outputs = []
         for batch in (padded, unpadded):
             torch.manual_seed(1)
-            output = run_forward(model, batch)[0]
+            with autocast_to_float32():
+                output = run_forward(model, batch)[0]
             prediction = output[0] if isinstance(output, tuple) else output   # a tuple starts with the prediction
             outputs.append(prediction[0].float())
-        torch.testing.assert_close(outputs[0], outputs[1], atol=self.padding_atol, rtol=2e-2)
+        torch.testing.assert_close(outputs[0], outputs[1], atol=1e-3, rtol=0)
 
     def test_spec_pickles(self):
         # Built as cache_dataset.py builds it: no diffusion model, VAE or text encoder loaded.

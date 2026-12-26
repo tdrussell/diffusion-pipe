@@ -24,9 +24,6 @@ class TestKrea2(ComfyImageModelTests):
     spatial_compression = 8
     latent_frames = 1
     text_dim = TEXT_DIM
-    # Its tiny random text fusion has large activations (outputs ~7): the largest difference is ~0.13 with the padding
-    # masked, ~1.4 without.
-    padding_atol = 0.3
 
     def init_random_diffusion_model(self, model):
         # Head size features / heads = 128.

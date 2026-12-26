@@ -102,8 +102,7 @@ tolerance-sensitive tests (`-k "padding or alone or attends or 1024 or 512 or re
 GPU nondeterminism (attention kernels) taking a near-tolerance comparison over its limit, but that's unconfirmed. If a
 `tests/models` test fails without an obvious cause, save the output and rerun it alone before suspecting the change.
 
-## ERNIE-Image: the text padding test fails
-
-Found 2026-12-23. `tests/models/test_ernie_image.py::TestErnieImage::test_text_padding_is_invisible_to_diffusion_model`
-fails every time on an RTX 4090, also at `abd3077`: 6 of 1536 values differ, by up to 0.032 (0.02 allowed). Not
-investigated: it may be only the tolerance (`padding_atol`), or padding that slightly affects the prediction.
+Since 2026-12-26 the shared `test_text_padding_is_invisible_to_diffusion_model` compares in float32: in bfloat16,
+Ernie-Image's failed every time on an RTX 4090 but not on another machine, from rounding alone. The model-specific tests
+that use `padding_atol` still compare in bfloat16, so they can still fail this way. If one does, convert it to float32
+too (`training_step.py:autocast_to_float32`) instead of raising its tolerance.

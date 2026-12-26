@@ -43,8 +43,6 @@ class TestHunyuanVideo(ComfyImageModelTests):
     spatial_compression = 8
     latent_frames = 1
     text_dim = TEXT_DIM
-    # bfloat16 rounding: one element of 768 differs by ~0.027 (~0.26 when the text refiner averaged over the padding).
-    padding_atol = 4e-2
 
     def init_random_diffusion_model(self, model):
         model.init_random_diffusion_model(**TINY_UNET)
