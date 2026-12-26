@@ -13,15 +13,17 @@ import torch
 from torch.optim import Optimizer
 
 from optimizers.elementwise import (
-    Hyperparams, adam_step_, apply_direction_, momentum_step_, normalize_by_second_moment_,
+    Hyperparams, adam_step_, anvil_momentum_step_, apply_direction_, momentum_step_, normalize_by_second_moment_,
 )
-from optimizers.matrix_transforms import normuon_scale, polar_express, sr_sinkhorn, zeropower_via_newtonschulz5
+from optimizers.matrix_transforms import (
+    anvil_orthogonalize, normuon_scale, polar_express, sr_sinkhorn, zeropower_via_newtonschulz5,
+)
 from optimizers.state_offload import StateOffloader, to_pinned_cpu
 from utils.common import is_main_process
 from utils.distributed import get_grad_norms
 
 
-MATRIX_METHODS = ('muon', 'adamuon', 'normuon', 'sinkhorn', 'dion2', 'dion3')
+MATRIX_METHODS = ('muon', 'adamuon', 'normuon', 'sinkhorn', 'dion2', 'dion3', 'anvil')
 DION_METHODS = ('dion2', 'dion3')
 # Matrices with a side smaller than this use Adam instead of the matrix methods.
 MIN_MATRIX_DIM = 32
@@ -31,7 +33,7 @@ MATRIX_UPDATE_RMS = 0.2
 
 # State with the parameter's shape and dtype. cpu_offload moves it to the CPU. (See elementwise.py for how the second moment
 # and the learning rates work in bfloat16.)
-FULL_SIZE_STATE = {'exp_avg', 'exp_avg_sq', 'automagic_lr', 'shift'}
+FULL_SIZE_STATE = {'exp_avg', 'exp_avg_slow', 'exp_avg_sq', 'automagic_lr', 'shift'}
 # The rest of the tensors are small. They are always float32 and on the parameter's device.
 
 # Parameters are updated in batches of at most this many elements in total (or a single parameter). More is faster with many
@@ -106,7 +108,7 @@ class GenericOptim(Optimizer):
         second_moment_type (`Literal["ema", "factored", "none"]`, defaults to "ema"):
             Whole optimizer. "ema" is the standard Adam/RMSprop second moment. "factored" stores only its row and column
             means, like Adafactor. "none" is the same as b2=0.
-        muon, adamuon, normuon, sinkhorn, dion2, dion3 (`bool`, defaults to `False`):
+        muon, adamuon, normuon, sinkhorn, dion2, dion3, anvil (`bool`, defaults to `False`):
             At most one can be enabled: the method for matrices (or 3D stacks of them) with both sides at least 32. Conv
             kernels count as matrices with a row per output channel. Other parameters use Adam.
             Dion2 and Dion3 (https://arxiv.org/abs/2608.11612, https://github.com/microsoft/dion) are Muon and NorMuon on
@@ -114,6 +116,18 @@ class GenericOptim(Optimizer):
             their turn. b1 is the decay of the momentum of rows that were just used, and b2 is Dion3's second moment decay,
             per time that a row is used. Microsoft's code has b2 = 0.95 there. Rows that weren't used often yet get larger
             updates than others (there is no bias correction), for longer with a larger b2.
+            ANVIL (from modded-nanogpt PR #360) is NorMuon with twin-rail Nesterov momentum (fast + slow EMAs blended
+            into a Nesterov lookahead controlled by b1), a 6-step quintic orthogonalization cascade, and cautious weight
+            decay gated on the slow rail's sign. b2 is the per-lane energy EMA decay (0.9 in modded-nanogpt; don't use
+            0.999). Uses one extra full-size momentum buffer (exp_avg_slow) per matrix compared to NorMuon.
+        anvil_fast_beta (`float`, defaults to 0.85):
+            Decay of ANVIL's fast momentum rail after anvil_engage_step (before it, b1 is used).
+        anvil_slow_beta (`float`, defaults to 0.98):
+            Decay of ANVIL's slow momentum rail (accumulates from step 1 and gates cautious weight decay).
+        anvil_fast_weight (`float`, defaults to 0.45):
+            Weight of the fast rail in the twin-rail blend after anvil_engage_step: w * fast + (1 - w) * slow.
+        anvil_engage_step (`int`, defaults to 0):
+            Number of initial steps that use only the fast rail before blending in the slow rail.
         dion_fraction (`float`, defaults to 0.25):
             The fraction of rows that Dion2 and Dion3 update in each step. Dion2 uses columns if there are fewer of them. The
             updates are scaled by about 1 / sqrt(dion_fraction), so the learning rate doesn't have to change with it.
@@ -167,6 +181,11 @@ class GenericOptim(Optimizer):
             dion2=False,
             dion3=False,
             dion_fraction=0.25,
+            anvil=False,
+            anvil_fast_beta=0.85,
+            anvil_slow_beta=0.98,
+            anvil_fast_weight=0.45,
+            anvil_engage_step=0,
             matrix_lr_scaling='rms',
             adam_lr_multiplier=1.0,
             split_fused_matrices=False,
@@ -194,7 +213,9 @@ class GenericOptim(Optimizer):
         defaults = dict(
             lr=lr, betas=betas, eps=eps, weight_decay=weight_decay, correct_bias=correct_bias,
             muon=muon, adamuon=adamuon, normuon=normuon, sinkhorn=sinkhorn, dion2=dion2, dion3=dion3,
-            dion_fraction=dion_fraction, matrix_lr_scaling=matrix_lr_scaling, adam_lr_multiplier=adam_lr_multiplier,
+            dion_fraction=dion_fraction, anvil=anvil, anvil_fast_beta=anvil_fast_beta, anvil_slow_beta=anvil_slow_beta,
+            anvil_fast_weight=anvil_fast_weight, anvil_engage_step=anvil_engage_step,
+            matrix_lr_scaling=matrix_lr_scaling, adam_lr_multiplier=adam_lr_multiplier,
             split_fused_matrices=split_fused_matrices, use_matrix_method=use_matrix_method,
             automagic=automagic, min_lr=min_lr, max_lr=max_lr, lr_bump=lr_bump, lr_decrease_factor=lr_decrease_factor,
         )
@@ -232,6 +253,16 @@ class GenericOptim(Optimizer):
             raise ValueError(f"Invalid adam_lr_multiplier: {group['adam_lr_multiplier']} - should be >= 0.0")
         if any(group[name] for name in DION_METHODS) and not self._uses_momentum(group):
             raise ValueError('dion2 and dion3 need momentum: momentum_type must not be none, and beta1 must not be 0')
+        if not 0.0 <= group['anvil_fast_beta'] < 1.0:
+            raise ValueError(f"Invalid anvil_fast_beta: {group['anvil_fast_beta']} - should be in [0.0, 1.0)")
+        if not 0.0 <= group['anvil_slow_beta'] < 1.0:
+            raise ValueError(f"Invalid anvil_slow_beta: {group['anvil_slow_beta']} - should be in [0.0, 1.0)")
+        if not 0.0 <= group['anvil_fast_weight'] <= 1.0:
+            raise ValueError(f"Invalid anvil_fast_weight: {group['anvil_fast_weight']} - should be in [0.0, 1.0]")
+        if group['anvil_engage_step'] < 0:
+            raise ValueError(f"Invalid anvil_engage_step: {group['anvil_engage_step']} - should be >= 0")
+        if group['anvil'] and not self._uses_momentum(group):
+            raise ValueError('anvil needs momentum: momentum_type must not be none, and beta1 must not be 0')
 
     @torch.no_grad()
     def step(self, closure: Callable = None):
@@ -328,6 +359,8 @@ class GenericOptim(Optimizer):
         shapes = {}  # None: the parameter's shape
         if self._uses_momentum(group):
             shapes['exp_avg'] = None
+        if method == 'anvil':
+            shapes['exp_avg_slow'] = None
         if group['automagic']:
             shapes['automagic_lr'] = None
         if p.dtype == torch.bfloat16:
@@ -337,7 +370,7 @@ class GenericOptim(Optimizer):
             shapes['exp_avg_sq_col'] = (*stack, cols)
         elif method in ('adam', 'adamuon') and self._uses_second_moment(group):
             shapes['exp_avg_sq'] = None
-        elif method == 'normuon':
+        elif method in ('normuon', 'anvil'):
             shapes['second_momentum_buffer'] = (*stack, rows, 1) if rows >= cols else (*stack, 1, cols)
         elif method == 'dion3':
             shapes['second_momentum_buffer'] = (*stack, rows, 1)
@@ -448,6 +481,26 @@ class GenericOptim(Optimizer):
                 params, exp_avgs, exp_avg_sqs, automagic_lrs, shifts, hyperparams, batch.seeds
             ):
                 adam_step_(p, p.grad, exp_avg, exp_avg_sq, automagic_lr, shift, hp, seed)
+        elif batch.method == 'anvil':
+            group = batch.group
+            exp_avg_slows = state['exp_avg_slow']
+            momentum = torch.empty((len(params), *params[0].shape), dtype=params[0].dtype, device=params[0].device)
+            for i, (p, exp_avg, exp_avg_slow, automagic_lr, hp, seed) in enumerate(zip(
+                params, exp_avgs, exp_avg_slows, automagic_lrs, hyperparams, batch.seeds
+            )):
+                engaged = self.state[p]['step'] > group['anvil_engage_step']
+                fast_beta = group['anvil_fast_beta'] if engaged else hp.beta1
+                fast_weight = group['anvil_fast_weight'] if engaged else 1.0
+                anvil_momentum_step_(
+                    p.grad, exp_avg, exp_avg_slow, momentum[i], automagic_lr, hp,
+                    fast_beta, group['anvil_slow_beta'], fast_weight, seed,
+                )
+            directions, scale = self._get_directions(batch, state, momentum, hyperparams)
+            directions = directions.view(len(params), *params[0].shape)
+            for p, direction, exp_avg_slow, automagic_lr, shift, hp in zip(
+                params, directions, exp_avg_slows, automagic_lrs, shifts, hyperparams
+            ):
+                apply_direction_(p, direction, automagic_lr, shift, hp, scale, wd_gate=exp_avg_slow)
         else:
             for p, exp_avg, automagic_lr, hp, seed in zip(params, exp_avgs, automagic_lrs, hyperparams, batch.seeds):
                 if batch.method in DION_METHODS:
@@ -487,7 +540,7 @@ class GenericOptim(Optimizer):
         if method in DION_METHODS:
             return self._get_dion_directions(batch, state, momentum, update_rms)
 
-        directions = self._orthogonalize(momentum)
+        directions = self._orthogonalize(momentum, method)
         if method == 'adamuon':
             directions = directions.float()
             if self.second_moment_type == 'factored':
@@ -500,7 +553,7 @@ class GenericOptim(Optimizer):
             norm = torch.linalg.vector_norm(directions, dim=dims, keepdim=True)
             rms = norm / math.sqrt(directions.numel() / norm.numel())
             return directions.div_(rms + batch.group['eps']), update_rms
-        if method == 'normuon':
+        if method in ('normuon', 'anvil'):
             directions = directions.float()
             second_moments = torch.stack(state['second_momentum_buffer'])
             mean_sq = self._mean_sq(directions, -1 if rows >= cols else -2, keepdim=True)
@@ -510,8 +563,11 @@ class GenericOptim(Optimizer):
         # The RMS of an orthogonal matrix is 1 / sqrt(longer side).
         return directions, update_rms * math.sqrt(max(rows, cols))
 
-    def _orthogonalize(self, x):
-        transform = polar_express if self.polar_express else zeropower_via_newtonschulz5
+    def _orthogonalize(self, x, method=None):
+        if method == 'anvil':
+            transform = anvil_orthogonalize
+        else:
+            transform = polar_express if self.polar_express else zeropower_via_newtonschulz5
         return transform(x.reshape(-1, *x.shape[-2:])).view(x.shape)
 
     def _get_dion_directions(self, batch, state, momentum, update_rms):

@@ -86,6 +86,28 @@ def momentum_step_(grad, exp_avg, automagic_lr, hp: Hyperparams, seed: int):
         exp_avg.copy_(exp_avg.float() * hp.beta1 + grad.float() * hp.beta1_weight)
 
 
+def anvil_momentum_step_(grad, exp_avg, exp_avg_slow, out, automagic_lr, hp: Hyperparams,
+                         fast_beta: float, slow_beta: float, fast_weight: float, seed: int):
+    """Update ANVIL's fast and slow momentum rails and write their Nesterov blend to out."""
+    if _use_triton(grad, exp_avg, exp_avg_slow, out, automagic_lr):
+        _launch(
+            _anvil_momentum_kernel, grad.numel(), grad, exp_avg, exp_avg_slow, out, _or(automagic_lr, grad),
+            grad.numel(), fast_beta, 1.0 - fast_beta, slow_beta, 1.0 - slow_beta, fast_weight, hp.beta1,
+            hp.lr_bump, hp.lr_decrease, hp.min_lr, hp.max_lr, seed,
+            HAS_AUTOMAGIC=automagic_lr is not None, POLARITY_FROM_EXP_AVG=hp.polarity_from_exp_avg,
+        )
+        return
+    if automagic_lr is not None:
+        _update_automagic_lr_(grad, exp_avg, automagic_lr, hp, seed)
+    g = grad.float()
+    fast = exp_avg.float() * fast_beta + g * (1.0 - fast_beta)
+    exp_avg.copy_(fast)
+    slow = exp_avg_slow.float() * slow_beta + g * (1.0 - slow_beta)
+    store_(exp_avg_slow, slow, seed ^ ANVIL_SLOW_SEED)
+    blend = fast * fast_weight + slow * (1.0 - fast_weight)
+    out.copy_(g * (1.0 - hp.beta1) + blend * hp.beta1)
+
+
 def normalize_by_second_moment_(direction, exp_avg_sq, hp: Hyperparams, seed: int):
     """Update exp_avg_sq with the direction, and divide the direction (float32) by its root."""
     if _use_triton(direction, exp_avg_sq):
@@ -97,16 +119,24 @@ def normalize_by_second_moment_(direction, exp_avg_sq, hp: Hyperparams, seed: in
     direction.div_(_update_second_moment_(direction, exp_avg_sq, hp, seed))
 
 
-def apply_direction_(p, direction, automagic_lr, shift, hp: Hyperparams, scale: float = 1.0):
-    """p -= lr * (scale * direction + weight_decay * p). The learning rate is automagic_lr if given, otherwise hp.lr."""
-    if _use_triton(p, direction, automagic_lr, shift):
+def apply_direction_(p, direction, automagic_lr, shift, hp: Hyperparams, scale: float = 1.0, wd_gate=None):
+    """p -= lr * (scale * direction + weight_decay * p). The learning rate is automagic_lr if given, otherwise hp.lr.
+    If wd_gate is given, weight decay is applied only where wd_gate and p agree in sign (cautious weight decay)."""
+    if _use_triton(p, direction, automagic_lr, shift, wd_gate):
         _launch(
-            _apply_kernel, p.numel(), p, direction, _or(automagic_lr, p), _or(shift, p), p.numel(),
+            _apply_kernel, p.numel(), p, direction, _or(automagic_lr, p), _or(shift, p), _or(wd_gate, p), p.numel(),
             scale, hp.lr, hp.weight_decay, HAS_AUTOMAGIC=automagic_lr is not None, KAHAN=shift is not None,
+            HAS_WD_GATE=wd_gate is not None,
         )
         return
     lr = hp.lr if automagic_lr is None else automagic_lr.float().abs()
-    update = (direction.float() * scale).add_(p, alpha=hp.weight_decay).mul_(lr).neg_()
+    update = direction.float() * scale
+    if wd_gate is None:
+        update.add_(p, alpha=hp.weight_decay)
+    elif hp.weight_decay != 0.0:
+        p_float = p.float()
+        update.add_(torch.where((wd_gate.float() * p_float) >= 0, p_float, 0.0), alpha=hp.weight_decay)
+    update.mul_(lr).neg_()
     if shift is None:
         p.add_(update)
         return
@@ -158,6 +188,7 @@ def _update_automagic_lr_(grad, exp_avg, automagic_lr, hp, seed):
 
 
 AUTOMAGIC_SEED = 0x5bd1e995  # so that it isn't rounded in the same direction as exp_avg_sq
+ANVIL_SLOW_SEED = 0x3c6ef372  # distinct seed for ANVIL's slow momentum rail
 
 
 # Triton implementation
@@ -220,12 +251,15 @@ if triton is not None:
         _store(lr_ptr, tl.where(polarity, lr, -lr), index, mask, seed ^ 0x5bd1e995)
 
     @triton.jit
-    def _apply(p_ptr, p, direction, lr_ptr, shift_ptr, index, mask, lr, weight_decay,
-               HAS_AUTOMAGIC: tl.constexpr, KAHAN: tl.constexpr):
+    def _apply(p_ptr, p, direction, lr_ptr, shift_ptr, wd_gate_ptr, index, mask, lr, weight_decay,
+               HAS_AUTOMAGIC: tl.constexpr, KAHAN: tl.constexpr, HAS_WD_GATE: tl.constexpr):
+        decay_p = p
+        if HAS_WD_GATE:
+            decay_p = tl.where(_load(wd_gate_ptr, index, mask) * p >= 0.0, p, 0.0)
         if HAS_AUTOMAGIC:
-            update = -(direction + weight_decay * p) * tl.abs(_load(lr_ptr, index, mask))
+            update = -(direction + weight_decay * decay_p) * tl.abs(_load(lr_ptr, index, mask))
         else:
-            update = -(direction + weight_decay * p) * lr
+            update = -(direction + weight_decay * decay_p) * lr
         if KAHAN:
             shift = (_load(shift_ptr, index, mask) + update).to(tl.bfloat16).to(tl.float32)
             new_p = (p + shift).to(tl.bfloat16)
@@ -262,7 +296,7 @@ if triton is not None:
             _store(exp_avg_sq_ptr, exp_avg_sq, index, mask, seed)
             # The elements past the end are 0 / 0 without eps, but they aren't stored.
             direction = direction / (tl.sqrt(exp_avg_sq) * denominator_correction + eps)
-        _apply(p_ptr, p, direction, lr_ptr, shift_ptr, index, mask, lr, weight_decay, HAS_AUTOMAGIC, KAHAN)
+        _apply(p_ptr, p, direction, lr_ptr, shift_ptr, p_ptr, index, mask, lr, weight_decay, HAS_AUTOMAGIC, KAHAN, False)
 
     @triton.jit
     def _momentum_kernel(
@@ -282,6 +316,27 @@ if triton is not None:
             tl.store(exp_avg_ptr + index, exp_avg.to(exp_avg_ptr.dtype.element_ty), mask)
 
     @triton.jit
+    def _anvil_momentum_kernel(
+        grad_ptr, exp_avg_ptr, exp_avg_slow_ptr, out_ptr, lr_ptr, numel,
+        fast_beta, fast_weight_g, slow_beta, slow_weight_g, fast_weight, nesterov,
+        lr_bump, lr_decrease, min_lr, max_lr, seed: tl.uint32,
+        HAS_AUTOMAGIC: tl.constexpr, POLARITY_FROM_EXP_AVG: tl.constexpr, BLOCK: tl.constexpr,
+    ):
+        index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        mask = index < numel
+        grad = _load(grad_ptr, index, mask)
+        fast = _load(exp_avg_ptr, index, mask)
+        if HAS_AUTOMAGIC:
+            _automagic(grad, fast, lr_ptr, index, mask, lr_bump, lr_decrease, min_lr, max_lr, seed, POLARITY_FROM_EXP_AVG)
+        fast = fast * fast_beta + grad * fast_weight_g
+        tl.store(exp_avg_ptr + index, fast.to(exp_avg_ptr.dtype.element_ty), mask)
+        slow = _load(exp_avg_slow_ptr, index, mask) * slow_beta + grad * slow_weight_g
+        _store(exp_avg_slow_ptr, slow, index, mask, seed ^ 0x3c6ef372)
+        blend = fast * fast_weight + slow * (1.0 - fast_weight)
+        out = grad * (1.0 - nesterov) + blend * nesterov
+        tl.store(out_ptr + index, out.to(out_ptr.dtype.element_ty), mask)
+
+    @triton.jit
     def _normalize_kernel(
         direction_ptr, exp_avg_sq_ptr, numel, eps, beta2, beta2_weight, denominator_correction, seed: tl.uint32,
         BLOCK: tl.constexpr,
@@ -295,11 +350,12 @@ if triton is not None:
 
     @triton.jit
     def _apply_kernel(
-        p_ptr, direction_ptr, lr_ptr, shift_ptr, numel, scale, lr, weight_decay,
-        HAS_AUTOMAGIC: tl.constexpr, KAHAN: tl.constexpr, BLOCK: tl.constexpr,
+        p_ptr, direction_ptr, lr_ptr, shift_ptr, wd_gate_ptr, numel, scale, lr, weight_decay,
+        HAS_AUTOMAGIC: tl.constexpr, KAHAN: tl.constexpr, HAS_WD_GATE: tl.constexpr, BLOCK: tl.constexpr,
     ):
         index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
         mask = index < numel
         p = _load(p_ptr, index, mask)
         direction = _load(direction_ptr, index, mask) * scale
-        _apply(p_ptr, p, direction, lr_ptr, shift_ptr, index, mask, lr, weight_decay, HAS_AUTOMAGIC, KAHAN)
+        _apply(p_ptr, p, direction, lr_ptr, shift_ptr, wd_gate_ptr, index, mask, lr, weight_decay,
+               HAS_AUTOMAGIC, KAHAN, HAS_WD_GATE)

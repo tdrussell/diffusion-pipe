@@ -182,7 +182,7 @@ eps = 1e-8
 # stabilize = false
 
 # Muon and similar optimizers, with Kahan summation when training bfloat16 weights. Set one of: muon, adamuon, normuon,
-# sinkhorn, dion2, dion3. They are for the hidden weight matrices. Everything else (biases, norms, embeddings,
+# sinkhorn, dion2, dion3, anvil. They are for the hidden weight matrices. Everything else (biases, norms, embeddings,
 # the projections into and out of the model, timestep embedders) uses Adam, with the same lr and betas.
 # See optimizers/generic_optim.py for all options.
 # [optimizer]
@@ -194,7 +194,7 @@ eps = 1e-8
 # # A more accurate orthogonalization than the default, Newton-Schulz. Recommended with Dion.
 # polar_express = true
 # lr = 2e-5
-# # Don't use a large second value (like 0.999) with Dion3.
+# # Don't use a large second value (like 0.999) with Normuon, Dion3, or ANVIL.
 # betas = [0.9, 0.95]
 # weight_decay = 0.01
 # eps = 1e-8

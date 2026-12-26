@@ -19,6 +19,16 @@ POLAR_EXPRESS_COEFFS = [
     (2.3465413258596377, -1.7097828382687081, 0.42323551169305323)
 ]
 
+# Six quintic spectral maps from ANVIL (modded-nanogpt PR #360).
+ANVIL_COEFFS = [
+    (3.923798038567, -6.095026865488, 3.905234618423),
+    (3.278126713798, -3.328923386476, 0.989127286973),
+    (3.505298394150, -5.137358782410, 1.968325560615),
+    (2.815058591845, -3.685181239622, 1.417196497642),
+    (2.245503932403, -2.443826979899, 0.963091710461),
+    (2.256537145403, -2.166840097229, 0.929501253245),
+]
+
 
 def zeropower_via_newtonschulz5(G: torch.Tensor) -> torch.Tensor:
     """
@@ -41,6 +51,12 @@ def polar_express(G: torch.Tensor) -> torch.Tensor:
     by Noah Amsel, David Persson, Christopher Musco, Robert M. Gower.
     """
     return _odd_polynomial_iteration(G, 1 + 2e-2, 1e-6, POLAR_EXPRESS_COEFFS)
+
+
+def anvil_orthogonalize(G: torch.Tensor) -> torch.Tensor:
+    """Six-step quintic orthogonalization from ANVIL (modded-nanogpt PR #360)."""
+    # ANVIL_COEFFS diverges just above 1 / 1.05 (~0.9524), so 1.07 adds margin for bfloat16 rounding on rank-1 matrices.
+    return _odd_polynomial_iteration(G, 1.07, 1e-6, ANVIL_COEFFS)
 
 
 def _odd_polynomial_iteration(G, safety_factor, eps, coeffs):
