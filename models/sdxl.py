@@ -391,8 +391,10 @@ class SDXLPipeline(BasePipeline):
         'UpBlockInnerLayer',
         'FinalLayer',
     ]
-    # Those of the UNet, and the text encoders' layers.
-    matrix_optimizer_modules = ['ResnetBlock2D', 'Transformer2DModel', 'Downsample2D', 'Upsample2D', 'CLIPEncoderLayer']
+    # Text encoder token / position embeddings are nn.Embedding and excluded automatically.
+    matrix_optimizer_exclude = [
+        'unet.conv_in', 'unet.conv_out', 'unet.time_embedding', 'unet.add_embedding', 'text_encoder_2.text_projection',
+    ]
 
     def __init__(self, config):
         # Nothing is loaded here: the dataset spec's callables are methods of this object, which is pickled into the

@@ -12,8 +12,8 @@ import torch
 from tests.models.dataset_path import cache_and_load, check_spec_pickles, encode_like_dataset_v2, write_image_dataset
 from tests.models.saving import check_adapter_saving, check_full_model_saving
 from tests.models.training_step import (
-    CHECKPOINT_CONFIGS, autocast_to_float32, check_block_params, check_gradients, check_pipeline_stage_boundaries,
-    run_forward, run_micro_batch, run_training_step,
+    CHECKPOINT_CONFIGS, autocast_to_float32, check_gradients, check_matrix_optimizer_params,
+    check_pipeline_stage_boundaries, run_forward, run_micro_batch, run_training_step,
 )
 from utils import common
 from utils.pipeline import get_activation_checkpoint_func
@@ -48,6 +48,7 @@ class ImageModelTests:
     text_encoder_index = 0            # the text encoder whose output has text_embeds_key
     supports_full_fine_tune_saving = True
     unused_params = set()             # diffusion model parameters the model knowingly never uses in training
+    matrix_optimizer_exclude_optional = ()  # prefixes in matrix_optimizer_exclude that only exist in other variants
     # Tolerance of the model-specific tests that compare bfloat16 predictions with different padding. bfloat16 rounding
     # differs between sequence lengths, more so for tiny random models with large activations. It also differs between
     # GPUs, so prefer comparing in float32, as test_text_padding_is_invisible_to_diffusion_model does.
@@ -184,9 +185,10 @@ class ImageModelTests:
         # Training from cached inputs must not load the VAE or text encoder.
         assert not self.encoders_loaded(model)
 
-    def test_block_params(self):
+    def test_matrix_optimizer_exclude(self):
         model = self.make_model('full')
-        check_block_params(model, self.diffusion_model(model))
+        check_matrix_optimizer_params(
+            model, self.diffusion_model(model), allow_unmatched=self.matrix_optimizer_exclude_optional)
 
     @pytest.mark.parametrize('checkpointing', list(CHECKPOINT_CONFIGS))
     @pytest.mark.parametrize('adapter', ['lora', 'full'])

@@ -119,6 +119,7 @@ class WanTests(ComfyImageModelTests):
 
 class TestWanT2V(WanTests):
     """Text-to-video (Wan 2.1 1.3B / 14B, Wan 2.2 A14B T2V), on images: the shared tests."""
+    matrix_optimizer_exclude_optional = ('img_emb',)
 
     def test_removed_config_keys_rejected(self):
         config = self.make_config('lora')
@@ -249,6 +250,7 @@ class TestWanFLF2V(I2VTests):
 class TestWan22I2V(I2VTests):
     """Wan 2.2 A14B I2V: no CLIP vision."""
     variant = 'wan2.2_i2v'
+    matrix_optimizer_exclude_optional = ('img_emb',)
 
 
 class TestWan22_5B:

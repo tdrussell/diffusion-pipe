@@ -182,7 +182,7 @@ eps = 1e-8
 # stabilize = false
 
 # Muon and similar optimizers, with Kahan summation when training bfloat16 weights. Set one of: muon, adamuon, normuon,
-# sinkhorn, dion2, dion3. They are for the matrices inside the transformer blocks. Everything else (biases, norms, embeddings,
+# sinkhorn, dion2, dion3. They are for the hidden weight matrices. Everything else (biases, norms, embeddings,
 # the projections into and out of the model, timestep embedders) uses Adam, with the same lr and betas.
 # See optimizers/generic_optim.py for all options.
 # [optimizer]

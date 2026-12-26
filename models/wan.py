@@ -97,6 +97,7 @@ class WanPipeline(ComfyPipeline):
     name = 'wan'
     checkpointable_layers = ['TransformerLayer']
     adapter_target_modules = ['WanAttentionBlock']
+    matrix_optimizer_exclude = ['patch_embedding', 'text_embedding', 'time_embedding', 'time_projection', 'head', 'img_emb']
     keep_in_high_precision = ['patch_embedding', 'text_embedding', 'time_embedding', 'time_projection', 'head',
                               'modulation', 'img_emb']
 

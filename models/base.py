@@ -59,9 +59,11 @@ class CommonPipeline:
     round_frames = 4          # video models: frame counts are 1 + a multiple of this (the VAE's temporal compression)
     pixels_round_to_multiple = 16
     keep_in_high_precision = []
-    # Classes of the transformer blocks and similar, whose matrices Muon and similar optimizers may update. All matrices
-    # outside of them use Adam (see optimizers/param_groups.py). None: adapter_target_modules.
-    matrix_optimizer_modules = None
+    # Dot-separated parameter name prefixes (in p.original_name) that matrix optimizer methods (Muon, Dion etc.) must
+    # not update; they use Adam instead (see optimizers/param_groups.py). nn.Embedding parameters are excluded
+    # automatically (and get zero weight decay). Every model must set this ([] if none); None fails when a matrix
+    # method is enabled.
+    matrix_optimizer_exclude = None
     # The matrices in them that are several in one, for optimizer.split_fused_matrices (see mark_fused_matrices in
     # optimizers/param_groups.py). Empty: there are none, or they haven't been listed yet.
     fused_matrices = {}

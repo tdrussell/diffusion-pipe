@@ -29,6 +29,7 @@ class ErnieImagePipeline(ComfyPipeline):
     name = 'ernie_image'
     checkpointable_layers = ['InitialLayer', 'TransformerLayer']
     adapter_target_modules = ['ErnieImageSharedAdaLNBlock']
+    matrix_optimizer_exclude = ['x_embedder', 'text_proj', 'time_embedding', 'adaLN_modulation', 'final_norm', 'final_linear']
     keep_in_high_precision = ['x_embedder', 'text_proj', 'time_proj', 'time_embedding', 'adaLN_modulation', 'final_norm', 'final_linear']
 
     def __init__(self, *args, **kwargs):

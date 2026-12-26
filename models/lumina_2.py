@@ -39,6 +39,7 @@ REMOVED_CONFIG_KEYS = {
 class Lumina2Pipeline(ZImagePipeline):
     name = 'lumina_2'
     keep_in_high_precision = ['x_embedder', 't_embedder', 'cap_embedder', 'final_layer']
+    matrix_optimizer_exclude = ['x_embedder', 't_embedder', 'cap_embedder', 'final_layer']
     resolution_shift_option = 'lumina_shift'
 
     def __init__(self, config):

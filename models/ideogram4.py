@@ -25,6 +25,8 @@ class Ideogram4Pipeline(ComfyPipeline):
     name = 'ideogram4'
     checkpointable_layers = ['TransformerLayer']
     adapter_target_modules = ['Ideogram4TransformerBlock']
+    # embed_image_indicator is an nn.Embedding and excluded automatically.
+    matrix_optimizer_exclude = ['input_proj', 'llm_cond_proj', 't_embedding', 'adaln_proj', 'final_layer']
     keep_in_high_precision = ['input_proj', 'llm_cond_norm', 'llm_cond_proj', 't_embedding', 'adaln_proj', 'embed_image_indicator', 'final_layer', 'mlp_in']
     spatial_compression = 16
     channels = 128

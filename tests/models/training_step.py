@@ -4,7 +4,7 @@ import contextlib
 
 import torch
 
-from optimizers.param_groups import get_block_params
+from optimizers.param_groups import get_embedding_params, get_excluded_matrix_params, matches_prefix
 from utils.pipeline import scale_gradient, split_pipeline_batch
 
 # The activation checkpointing modes train.py offers: activation_checkpointing = true (optionally with
@@ -177,19 +177,36 @@ def check_pipeline_stage_boundaries(model, batch, device='cuda'):
     assert not problems, 'pipeline parallelism would fail:\n' + '\n'.join(problems)
 
 
-def check_block_params(model, root):
-    """Check which matrices Muon and similar optimizers get (optimizers/param_groups.py). root: the diffusion model."""
-    classes = model.matrix_optimizer_modules or model.adapter_target_modules
-    selected = get_block_params(root, classes)
-    # train.py looks for the blocks in the pipeline's layers instead, which could contain only parts of them.
+def check_matrix_optimizer_params(model, roots, allow_unmatched=()):
+    """Check which matrices Muon and similar optimizers exclude (optimizers/param_groups.py).
+
+    roots: the diffusion model (or a sequence of trained top-level modules, e.g. UNet + text encoders).
+    allow_unmatched: prefixes in model.matrix_optimizer_exclude that only exist in other variants of this model class.
+    """
+    assert model.matrix_optimizer_exclude is not None, f'{type(model).__name__} must define matrix_optimizer_exclude'
+    roots = (roots,) if isinstance(roots, torch.nn.Module) else tuple(roots)
+    params = [p for root in roots for p in root.parameters()]
+    assert all(hasattr(p, 'original_name') for p in params)
+
+    embeddings = set().union(*(get_embedding_params(root) for root in roots))
+    # train.py looks for nn.Embedding in the pipeline's layers instead.
     layers = torch.nn.ModuleList(layer for layer in model.to_layers() if isinstance(layer, torch.nn.Module))
-    assert get_block_params(layers, classes) >= selected
-    names = [name for name, p in root.named_parameters() if p.ndim >= 2 and p in selected]
-    assert len(names) > 0
-    others = [name for name, p in root.named_parameters() if p.ndim >= 2 and p not in selected]
+    assert get_embedding_params(layers) >= embeddings
+
+    names = [p.original_name for p in params]
+    unmatched = [
+        prefix for prefix in model.matrix_optimizer_exclude
+        if prefix not in allow_unmatched and not any(matches_prefix(name, (prefix,)) for name in names)
+    ]
+    assert not unmatched, f'matrix_optimizer_exclude entries matched no parameters: {unmatched}'
+
+    excluded = get_excluded_matrix_params(params, model.matrix_optimizer_exclude, embeddings)
+    included_names = [p.original_name for p in params if p.ndim >= 2 and p not in excluded]
+    assert len(included_names) > 0
+    excluded_names = [p.original_name for p in params if p.ndim >= 2 and p in excluded]
     # The projections of the latents and of the output, at least.
-    assert len(others) >= 2
-    return others
+    assert len(excluded_names) >= 2
+    return excluded_names
 
 
 def check_gradients(params, unused=()):

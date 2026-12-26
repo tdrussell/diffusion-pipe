@@ -3,21 +3,38 @@
 from torch import nn
 
 
-def get_block_params(root, block_classes):
-    """The parameters inside root's modules of these classes (by name), except those of embeddings.
+def get_embedding_params(root):
+    """Parameters directly owned by nn.Embedding modules in root.
 
-    These are the ones that Muon and similar methods are for. They aren't for matrices that map from or to something with a
-    fixed meaning instead of hidden features: embeddings, and the projections of the latents, text embeddings and timestep
-    into the model, and of its output. Those have the same shape as any other matrix, but are outside of the blocks. So this
-    selects what is inside, instead of listing the exceptions, where a forgotten one would go unnoticed.
+    They always get zero weight decay and never use GenericOptim's matrix methods (Muon, Dion etc.).
     """
     params = set()
     for module in root.modules():
-        if module.__class__.__name__ in block_classes:
-            for submodule in module.modules():
-                if not isinstance(submodule, nn.Embedding):
-                    params.update(submodule.parameters(recurse=False))
+        if isinstance(module, nn.Embedding):
+            params.update(module.parameters(recurse=False))
     return params
+
+
+def matches_prefix(name, prefixes):
+    """Whether dot-separated parameter name equals one of prefixes or is inside it."""
+    return any(name == prefix or name.startswith(prefix + '.') for prefix in prefixes)
+
+
+def get_excluded_matrix_params(parameters, exclude_prefixes, embedding_params=()):
+    """Parameters that GenericOptim's matrix methods (Muon, Dion etc.) must not update; they use Adam instead.
+
+    Matrix methods aren't for matrices that map from or to something with a fixed meaning instead of hidden features:
+    embeddings, input / output projections, timestep / guidance embedders, and output-head / shared modulations.
+    Every model must specify exclude_prefixes (dot-separated prefixes in p.original_name; [] if there are none);
+    nn.Embedding parameters (embedding_params) are always excluded too.
+    """
+    if exclude_prefixes is None:
+        raise ValueError('Model must define matrix_optimizer_exclude to use a matrix optimizer method')
+    excluded = set(embedding_params)
+    for p in parameters:
+        if matches_prefix(p.original_name, exclude_prefixes):
+            excluded.add(p)
+    return excluded
 
 
 def mark_fused_matrices(root, fused_matrices):
@@ -39,11 +56,12 @@ def mark_fused_matrices(root, fused_matrices):
     return marked
 
 
-def split_param_groups(param_groups, matrix_method_params=None):
+def split_param_groups(param_groups, no_decay_params=(), no_matrix_params=None):
     """Split each group into up to three, leaving out empty ones: with weight decay, with weight decay but without matrix
     methods, and without either.
 
-    matrix_method_params: the parameters that may use GenericOptim's matrix methods. None: no such method is enabled, so split
+    no_decay_params: parameters that get weight_decay=0 (in addition to all 1D parameters), e.g. nn.Embedding weights.
+    no_matrix_params: parameters that must not use GenericOptim's matrix methods. None: no such method is enabled, so split
     only by weight decay.
     """
     result = []
@@ -51,13 +69,13 @@ def split_param_groups(param_groups, matrix_method_params=None):
         options = {k: v for k, v in group.items() if k != 'params'}
         decay, decay_no_matrix, no_decay = [], [], []
         for p in group['params']:
-            if p.ndim == 1 or p.original_name.startswith('llm_adapter.embed'):
+            if p.ndim == 1 or p in no_decay_params:
                 no_decay.append(p)
-            elif matrix_method_params is None or p in matrix_method_params:
-                decay.append(p)
-            else:
+            elif no_matrix_params is not None and p in no_matrix_params:
                 decay_no_matrix.append(p)
-        no_matrix = {} if matrix_method_params is None else {'use_matrix_method': False}
+            else:
+                decay.append(p)
+        no_matrix = {} if no_matrix_params is None else {'use_matrix_method': False}
         for params, extra in [(decay, {}), (decay_no_matrix, no_matrix), (no_decay, {'weight_decay': 0} | no_matrix)]:
             if params:
                 result.append(options | {'params': params} | extra)

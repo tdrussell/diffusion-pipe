@@ -21,6 +21,7 @@ class Krea2Pipeline(ComfyPipeline):
     name = 'krea2'
     checkpointable_layers = ['InitialLayer', 'TransformerLayer']
     adapter_target_modules = ['SingleStreamBlock', 'TextFusionTransformer']
+    matrix_optimizer_exclude = ['first', 'tmlp', 'txtmlp', 'tproj', 'last', 'txtfusion.projector']
     keep_in_high_precision = ['first', 'last', 'tmlp', 'tproj', 'txtfusion', 'txtmlp']
     spatial_compression = 8
     channels = 16

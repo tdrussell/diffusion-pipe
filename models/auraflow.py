@@ -20,6 +20,7 @@ class AuraFlowPipeline(BasePipeline):
     name = 'auraflow'
     checkpointable_layers = ['DoubleTransformerLayer', 'SingleTransformerLayer']
     adapter_target_modules = ['AuraFlowJointTransformerBlock', 'AuraFlowSingleTransformerBlock']
+    matrix_optimizer_exclude = ['register_tokens', 'pos_embed', 'context_embedder', 'time_step_proj', 'norm_out', 'proj_out']
 
     def __init__(self, config):
         self.config = config
@@ -142,6 +143,8 @@ class AuraFlowPipeline(BasePipeline):
 
     def _setup_transformer(self, transformer):
         transformer.train()
+        for name, p in transformer.named_parameters():
+            p.original_name = name
         self.diffusers_pipeline.transformer = transformer
 
     def get_vae(self):

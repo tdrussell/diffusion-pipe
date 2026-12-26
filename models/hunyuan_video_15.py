@@ -25,7 +25,11 @@ class HunyuanVideo15Pipeline(ComfyPipeline):
     framerate = 24
     checkpointable_layers = ['TransformerLayer']
     adapter_target_modules = ['DoubleStreamBlock']
-    matrix_optimizer_modules = [*adapter_target_modules, 'TokenRefinerBlock']
+    # cond_type_embedding is an nn.Embedding and excluded automatically.
+    matrix_optimizer_exclude = [
+        'img_in', 'time_in', 'txt_in.input_embedder', 'txt_in.t_embedder', 'txt_in.c_embedder',
+        'byt5_in', 'vision_in', 'final_layer',
+    ]
     keep_in_high_precision = ['img_in', 'time_in', 'txt_in', 'byt5_in', 'final_layer', 'vision_in', 'cond_type_embedding']
 
     def __init__(self, *args, **kwargs):

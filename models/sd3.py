@@ -43,6 +43,7 @@ class SD3Pipeline(BasePipeline):
     name = 'sd3'
     checkpointable_layers = ['TransformerLayer']
     adapter_target_modules = ['JointTransformerBlock']
+    matrix_optimizer_exclude = ['pos_embed', 'context_embedder', 'time_text_embed', 'norm_out', 'proj_out']
 
     def __init__(self, config):
         self.config = config
@@ -169,6 +170,8 @@ class SD3Pipeline(BasePipeline):
         self._setup_transformer(transformer)
 
     def _setup_transformer(self, transformer):
+        for name, p in transformer.named_parameters():
+            p.original_name = name
         self.diffusers_pipeline.transformer = transformer
 
     def get_vae(self):

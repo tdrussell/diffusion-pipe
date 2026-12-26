@@ -13,7 +13,9 @@ from optimizers import elementwise, generic_optim
 from optimizers.elementwise import Hyperparams
 from optimizers.generic_optim import DION_METHODS, MATRIX_METHODS, GenericOptim
 from optimizers.matrix_transforms import polar_express, sr_sinkhorn, zeropower_via_newtonschulz5
-from optimizers.param_groups import get_block_params, mark_fused_matrices, split_param_groups
+from optimizers.param_groups import (
+    get_embedding_params, get_excluded_matrix_params, mark_fused_matrices, split_param_groups,
+)
 from utils.distributed import clip_grad_norm_
 
 
@@ -509,29 +511,44 @@ class Block(torch.nn.Module):
         self.table = torch.nn.Embedding(48, 48)
 
 
-def test_matrix_methods_only_in_blocks():
+def test_matrix_optimizer_exclude_and_embeddings():
     model = torch.nn.ModuleDict({
-        'x_embedder': torch.nn.Linear(48, 48), 'blocks': torch.nn.ModuleList([Block(), Block()]), 'out': torch.nn.Linear(48, 48),
+        'x_embedder': torch.nn.Linear(48, 48),
+        'blocks': torch.nn.ModuleList([Block(), Block()]),
+        'out': torch.nn.Linear(48, 48),
+        # Shares prefix text with 'out', but not at a dot boundary: must NOT be excluded.
+        'output_proj': torch.nn.Linear(48, 48),
     }).to(DEVICE)
     params = dict(model.named_parameters())
     for name, p in params.items():
         p.original_name = name
         p.grad = torch.ones_like(p)
-    block_params = get_block_params(model, ['Block'])
-    groups = split_param_groups([{'params': list(params.values()), 'lr': 0.5}], block_params)
-    assert [len(group['params']) for group in groups] == [2, 4, 4]
+
+    with pytest.raises(ValueError, match='matrix_optimizer_exclude'):
+        get_excluded_matrix_params(list(params.values()), None)
+
+    embeddings = get_embedding_params(model)
+    assert {p.original_name for p in embeddings} == {'blocks.0.table.weight', 'blocks.1.table.weight'}
+
+    excluded = get_excluded_matrix_params(list(params.values()), ['x_embedder', 'out'], embeddings)
+    groups = split_param_groups([{'params': list(params.values()), 'lr': 0.5}], embeddings, excluded)
+    # 3 hidden matrices (blocks.0.proj, blocks.1.proj, output_proj), 2 excluded matrices (x_embedder, out),
+    # 7 no-decay params (5 biases + 2 nn.Embedding weights).
+    assert [len(group['params']) for group in groups] == [3, 2, 7]
     assert [group.get('weight_decay') for group in groups] == [None, None, 0]
+    assert [group.get('use_matrix_method') for group in groups] == [None, False, False]
     assert all(group['lr'] == 0.5 for group in groups)
 
     optimizer = GenericOptim(groups, dion3=True, weight_decay=0.1)
     optimizer.step()
     uses_matrix_method = [name for name, p in params.items() if 'second_momentum_buffer' in optimizer.state[p]]
-    assert uses_matrix_method == ['blocks.0.proj.weight', 'blocks.1.proj.weight']
+    assert uses_matrix_method == ['blocks.0.proj.weight', 'blocks.1.proj.weight', 'output_proj.weight']
     assert all('exp_avg_sq' in optimizer.state[p] for name, p in params.items() if name not in uses_matrix_method)
 
-    # Without matrix methods: only by weight decay, and without options that other optimizers don't have.
-    groups = split_param_groups([{'params': list(params.values())}])
-    assert [len(group['params']) for group in groups] == [6, 4]
+    # Without matrix methods: split only by weight decay (nn.Embedding still gets weight_decay=0), and without
+    # GenericOptim-only options that other optimizers don't accept.
+    groups = split_param_groups([{'params': list(params.values())}], embeddings)
+    assert [len(group['params']) for group in groups] == [5, 7]
     assert [set(group) for group in groups] == [{'params'}, {'params', 'weight_decay'}]
 
 

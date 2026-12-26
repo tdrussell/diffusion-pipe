@@ -41,6 +41,10 @@ class Flux2Pipeline(ComfyPipeline):
     name = 'flux2'
     checkpointable_layers = ['DoubleTransformerLayer', 'SingleTransformerLayer']
     adapter_target_modules = ['DoubleStreamBlock', 'SingleStreamBlock']
+    matrix_optimizer_exclude = [
+        'img_in', 'txt_in', 'time_in', 'guidance_in',
+        'double_stream_modulation_img', 'double_stream_modulation_txt', 'single_stream_modulation', 'final_layer',
+    ]
     keep_in_high_precision = ['img_in', 'time_in', 'guidance_in', 'txt_in', 'final_layer', 'double_stream_modulation_img', 'double_stream_modulation_txt', 'single_stream_modulation']
     spatial_compression = 16
     channels = 128

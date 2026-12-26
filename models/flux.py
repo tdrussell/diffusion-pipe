@@ -164,6 +164,7 @@ class FluxPipeline(BasePipeline):
     ]
 
     adapter_target_modules = ['FluxTransformerBlock', 'FluxSingleTransformerBlock']
+    matrix_optimizer_exclude = ['x_embedder', 'context_embedder', 'time_text_embed', 'norm_out', 'proj_out']
 
     def __init__(self, config):
         self.config = config

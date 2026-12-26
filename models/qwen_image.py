@@ -69,6 +69,7 @@ class QwenImagePipeline(ComfyPipeline):
     channels = 16
     checkpointable_layers = ['TransformerLayer']
     adapter_target_modules = ['QwenImageTransformerBlock']
+    matrix_optimizer_exclude = ['img_in', 'txt_in', 'time_text_embed', 'norm_out', 'proj_out']
     keep_in_high_precision = ['time_text_embed', 'img_in', 'txt_norm', 'txt_in', 'norm_out', 'proj_out']
 
     def __init__(self, config):

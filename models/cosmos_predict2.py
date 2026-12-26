@@ -292,6 +292,8 @@ class CosmosPredict2Pipeline(BasePipeline):
         'Block',
         'TransformerBlock',  # LLM adapter
     ]
+    # llm_adapter.embed is an nn.Embedding and excluded automatically.
+    matrix_optimizer_exclude = ['x_embedder', 't_embedder', 'final_layer', 'llm_adapter.out_proj']
 
     def __init__(self, config):
         self.config = config

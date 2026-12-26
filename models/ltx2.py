@@ -256,7 +256,14 @@ class LTX2Pipeline(ComfyPipeline):
     pixels_round_to_multiple = 32
     checkpointable_layers = ['TransformerLayer']
     adapter_target_modules = ['BasicAVTransformerBlock']
-    matrix_optimizer_modules = [*adapter_target_modules, 'BasicTransformerBlock1D']   # the embeddings connectors
+    matrix_optimizer_exclude = [
+        'patchify_proj', 'audio_patchify_proj', 'proj_out', 'audio_proj_out',
+        'scale_shift_table', 'audio_scale_shift_table',
+        'adaln_single', 'prompt_adaln_single', 'audio_adaln_single', 'audio_prompt_adaln_single',
+        'av_ca_video_scale_shift_adaln_single', 'av_ca_a2v_gate_adaln_single',
+        'av_ca_audio_scale_shift_adaln_single', 'av_ca_v2a_gate_adaln_single',
+        'video_embeddings_connector.learnable_registers', 'audio_embeddings_connector.learnable_registers',
+    ]
     # TODO: first 2 and last 2 layers like in fp8 checkpoint?
     keep_in_high_precision = [
         'audio_embeddings_connector',

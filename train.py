@@ -21,7 +21,9 @@ from dataset_v2.plan import load_plan
 from dataset_v2.spec import without_callables
 from dataset_v2.training_dataset import TrainingDataset
 from models.registry import get_model_class
-from optimizers.param_groups import get_block_params, mark_fused_matrices, split_param_groups
+from optimizers.param_groups import (
+    get_embedding_params, get_excluded_matrix_params, mark_fused_matrices, split_param_groups,
+)
 from utils.common import barrier, broadcast_object, empty_cuda_cache, get_rank, is_main_process
 from utils.config import load_config
 from utils.dataloader import TrainerDataLoader
@@ -465,15 +467,18 @@ if __name__ == '__main__':
             klass = getattr(pytorch_optimizer, optim_type)
 
         param_groups = model.get_param_groups(model_parameters)
+        embedding_params = get_embedding_params(stage_module)
 
-        block_params = None
+        no_matrix_params = None
         if optim_type_lower == 'genericoptim' and any(optim_config.get(method) for method in generic_optim.MATRIX_METHODS):
-            block_classes = model.matrix_optimizer_modules or model.adapter_target_modules
-            block_params = get_block_params(stage_module, block_classes)
-            others = [p.original_name for p in model_parameters if p.ndim >= 2 and p not in block_params]
-            if grid.dp_rank == 0 and others:  # every pipeline stage has different ones
-                print(f'{len(others)} matrices use Adam, because they are outside of the blocks ({", ".join(block_classes)}): '
-                      + ', '.join(others))
+            if model.matrix_optimizer_exclude is None:
+                raise ValueError(f"{config['model']['type']} ({type(model).__name__}) must define "
+                                 'matrix_optimizer_exclude to use a matrix optimizer method')
+            no_matrix_params = get_excluded_matrix_params(
+                model_parameters, model.matrix_optimizer_exclude, embedding_params)
+            excluded = [p.original_name for p in model_parameters if p.ndim >= 2 and p in no_matrix_params]
+            if grid.dp_rank == 0 and excluded:  # every pipeline stage has different ones
+                print(f'{len(excluded)} matrices use Adam instead of the matrix method: ' + ', '.join(excluded))
             if optim_config.get('split_fused_matrices'):
                 if 'adapter' in config:
                     raise ValueError('optimizer.split_fused_matrices is only for full fine-tuning, not for adapters')
@@ -483,7 +488,7 @@ if __name__ == '__main__':
                 fused = mark_fused_matrices(stage_module, model.fused_matrices)
                 if grid.dp_rank == 0:
                     print(f'split_fused_matrices: splitting {len(fused)} matrices')
-        param_groups = split_param_groups(param_groups, block_params)
+        param_groups = split_param_groups(param_groups, embedding_params, no_matrix_params)
 
         return klass(param_groups, *opt_args, **kwargs)
 

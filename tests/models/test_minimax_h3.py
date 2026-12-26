@@ -257,6 +257,7 @@ class TestMinimaxH3(MinimaxTests):
 class TestMinimaxH3Curve(TestMinimaxH3):
     """The pruned checkpoints: adaLN over a time-embedding curve table (float32), no time embedder."""
     dit_overrides = {'adaln_curve_grid': 16}
+    matrix_optimizer_exclude_optional = ('time_embedder',)
     # The random curve table (no SiLU before the adaLN) makes larger activations: bfloat16 rounding differs between
     # sequence lengths by about 0.5% (relative norm), up to 0.05 in single elements of outputs up to 5.
     padding_atol = 1e-1
@@ -265,6 +266,7 @@ class TestMinimaxH3Curve(TestMinimaxH3):
 class TestMinimaxH3Image(MinimaxTests):
     """MiniMax-H3-Image: no audio stream, three stacked output heads on its own sigma grid."""
     dit_overrides = {'image_model': 'minimax_h3_image', 'pdd_sigmas': [1.0, 0.8, 0.5, 0.0], 'pdd_steps': 3}
+    matrix_optimizer_exclude_optional = ('audio_patch_proj',)
     # bfloat16 rounding differs between sequence lengths: one element of 1152 differs by up to ~0.031.
     padding_atol = 4e-2
 

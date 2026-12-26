@@ -228,6 +228,7 @@ class Flux2Tests(ComfyImageModelTests):
 
 class TestFlux2Klein4B(Flux2Tests):
     model_dim = 3072
+    matrix_optimizer_exclude_optional = ('guidance_in',)
 
     def init_random_text_encoder(self, model):
         # Qwen3-4B; Flux2 stacks its layers 9, 18 and 27. head_dim (128) is fixed.

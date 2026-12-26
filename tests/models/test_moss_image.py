@@ -7,7 +7,7 @@ if not torch.cuda.is_available():
     pytest.skip('needs an NVIDIA GPU', allow_module_level=True)
 
 from models import moss_image  # noqa: E402
-from optimizers.param_groups import get_block_params, mark_fused_matrices  # noqa: E402
+from optimizers.param_groups import get_embedding_params, get_excluded_matrix_params, mark_fused_matrices  # noqa: E402
 from tests.models.comfy_image_model_tests import ComfyImageModelTests  # noqa: E402
 
 pytestmark = pytest.mark.gpu
@@ -52,6 +52,8 @@ class TestMossImage(ComfyImageModelTests):
         if fused_qkv:
             expected |= {f'layers.{i}.proj.qkv.weight': (3, (384, 128)) for i in range(2)}
         assert marked == expected
-        block_params = get_block_params(layers, model.adapter_target_modules)
-        # No other matrix has more outputs than the hidden size or the MLP's.
-        assert all(p.shape[0] <= 192 or p.original_name in marked for p in block_params if p.ndim == 2)
+        params = [p for p in layers.parameters() if hasattr(p, 'original_name')]
+        excluded = get_excluded_matrix_params(params, model.matrix_optimizer_exclude, get_embedding_params(layers))
+        matrix_params = [p for p in params if p.ndim == 2 and p not in excluded]
+        # No other matrix updated by a matrix method has more outputs than the hidden size or the MLP's.
+        assert all(p.shape[0] <= 192 or p.original_name in marked for p in matrix_params)

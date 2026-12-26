@@ -43,6 +43,7 @@ class ZImagePipeline(ComfyPipeline):
     # This will also train the noise_refiner and context_refiner layers, which aren't part of the main stack of transformer
     # layers, since they also use this class.
     adapter_target_modules = ['JointTransformerBlock']
+    matrix_optimizer_exclude = ['x_pad_token', 'cap_pad_token', 'x_embedder', 'cap_embedder', 't_embedder', 'final_layer']
     keep_in_high_precision = ['x_pad_token', 'cap_pad_token', 'x_embedder', 't_embedder', 'cap_embedder', 'final_layer']
     # The config option for the resolution-dependent timestep shift.
     resolution_shift_option = 'flux_shift'

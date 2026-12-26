@@ -133,6 +133,7 @@ class ChromaPipeline(BasePipeline):
     ]
 
     adapter_target_modules = ['DoubleStreamBlock', 'SingleStreamBlock']
+    matrix_optimizer_exclude = ['img_in', 'txt_in', 'distilled_guidance_layer', 'final_layer']
 
     def __init__(self, config):
         self.config = config

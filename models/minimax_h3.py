@@ -220,6 +220,7 @@ class MinimaxH3Pipeline(ComfyPipeline):
     name = 'minimax_h3'
     checkpointable_layers = ['InitialLayer', 'TransformerLayer']
     adapter_target_modules = ['DiTBlock', 'RefinerBlock']
+    matrix_optimizer_exclude = ['video_patch_proj', 'audio_patch_proj', 'condition_proj', 'time_embedder', 'final_layer']
     keep_in_high_precision = ['time_embedder', 'audio_patch_proj', 'condition_proj', 'final_layer', 'rope.inv_freq', 'token_refiner', 'video_patch_proj', 'adaln_t_table']
     framerate = FRAMERATE
     round_frames = CLIP_FRAMES
