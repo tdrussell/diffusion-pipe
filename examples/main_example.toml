@@ -166,62 +166,12 @@ dtype = 'bfloat16'
 
 [optimizer]
 # AdamW from the optimi library is a good default since it automatically uses Kahan summation when training bfloat16 weights.
-# Look at train.py for other options. You could also easily edit the file and add your own.
+# See docs/optimizers.md for other optimizers (AdamW8bitKahan, GenericOptim with Muon/Dion/ANVIL, Automagic, pytorch-optimizer, etc.).
 type = 'adamw_optimi'
 lr = 2e-5
 betas = [0.9, 0.99]
 weight_decay = 0.01
 eps = 1e-8
-
-# Can use this optimizer for a bit less memory usage.
-# [optimizer]
-# type = 'AdamW8bitKahan'
-# lr = 2e-5
-# betas = [0.9, 0.99]
-# weight_decay = 0.01
-# stabilize = false
-
-# Muon and similar optimizers, with Kahan summation when training bfloat16 weights. Set one of: muon, adamuon, normuon,
-# sinkhorn, dion2, dion3, anvil. They are for the hidden weight matrices. Everything else (biases, norms, embeddings,
-# the projections into and out of the model, timestep embedders) uses Adam, with the same lr and betas.
-# See optimizers/generic_optim.py for all options.
-# [optimizer]
-# type = 'GenericOptim'
-# dion3 = true
-# # Dion2 and Dion3 are Muon and NorMuon on only this fraction of each matrix's rows per step, which is several times faster.
-# # The default is 0.25.
-# dion_fraction = 0.25
-# # A more accurate orthogonalization than the default, Newton-Schulz. Recommended with Dion.
-# polar_express = true
-# lr = 2e-5
-# # Don't use a large second value (like 0.999) with Normuon, Dion3, or ANVIL.
-# betas = [0.9, 0.95]
-# weight_decay = 0.01
-# eps = 1e-8
-# # How updates of Muon-like methods scale with the size of a matrix. The default, 'rms', suits Adam-like learning rates.
-# # 'spectral' (sqrt(out / in), as in Microsoft's Dion code) needs a much larger lr, about 10 times for matrices of size 2048.
-# # Then use adam_lr_multiplier to lower it again for everything that uses Adam.
-# #matrix_lr_scaling = 'spectral'
-# #adam_lr_multiplier = 0.1
-# # Treat matrices that are several in one (like Q, K and V, or the two halves of a gated MLP) as separate ones. Only for full
-# # fine-tuning, and so far only for MOSS-Image.
-# #split_fused_matrices = true
-# # Keeps the optimizer state in RAM.
-# #cpu_offload = true
-
-# Automagic optimizer from AI-Toolkit.
-# In my experience, this gives slightly worse results than AdamW with a properly tuned LR, but you can try it.
-
-# [optimizer]
-# type = 'automagic'
-# weight_decay = 0.01
-
-# Any optimizer not explicitly supported will be dynamically loaded from the pytorch-optimizer library.
-# [optimizer]
-# type = 'Prodigy'
-# lr = 1
-# betas = [0.9, 0.99]
-# weight_decay = 0.01
 
 [monitoring]
 # Set to true and fill in these fields to enable wandb
