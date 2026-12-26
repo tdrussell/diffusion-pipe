@@ -25,7 +25,8 @@ MATRIX_METHODS = ('muon', 'adamuon', 'normuon', 'sinkhorn', 'dion2', 'dion3')
 DION_METHODS = ('dion2', 'dion3')
 # Matrices with a side smaller than this use Adam instead of the matrix methods.
 MIN_MATRIX_DIM = 32
-# The matrix methods scale their directions to about this RMS, so that they work with Adam-like learning rates.
+# With matrix_lr_scaling = 'rms', the matrix methods scale their directions to about this RMS, so that they work with Adam-like
+# learning rates.
 MATRIX_UPDATE_RMS = 0.2
 
 # State with the parameter's shape and dtype. cpu_offload moves it to the CPU. (See elementwise.py for how the second moment
@@ -43,6 +44,14 @@ def get_matrix_shape(p):
     if p.ndim >= 4:  # conv kernel (out, in, height, width): one row per output channel
         return p.shape[0], p.shape[1:].numel()
     return tuple(p.shape)
+
+
+def get_matrix_update_rms(group, rows, cols):
+    """The RMS that the matrix methods scale their directions to."""
+    if group['matrix_lr_scaling'] == 'rms':
+        return MATRIX_UPDATE_RMS
+    # The RMS of an orthogonal matrix, 1 / sqrt(longer side), times sqrt(rows / cols).
+    return math.sqrt(rows / cols / max(rows, cols))
 
 
 def accumulate_second_moment_(second_moment, value, beta2):
@@ -101,6 +110,15 @@ class GenericOptim(Optimizer):
             The fraction of rows that Dion2 and Dion3 update in each step. Dion2 uses columns if there are fewer of them. The
             updates are scaled by about 1 / sqrt(dion_fraction), so the learning rate doesn't have to change with it.
             Microsoft's code doesn't do that.
+        matrix_lr_scaling (`Literal["rms", "spectral"]`, defaults to "rms"):
+            How the size of the matrix methods' updates depends on the matrix. For an orthogonalized matrix of shape (out, in):
+            "rms" multiplies it by 0.2 * sqrt(max(out, in)), for the same RMS as a typical Adam update. "spectral" multiplies
+            it by sqrt(out / in), the default in Microsoft's code, so that a learning rate suits models of different widths.
+            That needs much larger learning rates: 0.2 * sqrt(n) times as large for an n x n matrix. Methods whose directions
+            aren't orthogonal get the same RMS as the ones whose are. Weight decay uses the learning rate without this factor.
+        adam_lr_multiplier (`float`, defaults to 1.0):
+            Multiplies the learning rate of the parameters that don't use a matrix method. Meant for "spectral". Not used with
+            automagic.
         use_matrix_method (`bool`, defaults to `True`):
             False: use Adam for all parameters. To be set per group, for matrices that the methods above aren't meant for, such
             as embeddings.
@@ -137,6 +155,8 @@ class GenericOptim(Optimizer):
             dion2=False,
             dion3=False,
             dion_fraction=0.25,
+            matrix_lr_scaling='rms',
+            adam_lr_multiplier=1.0,
             use_matrix_method=True,
             polar_express=False,
             automagic=False,
@@ -161,7 +181,8 @@ class GenericOptim(Optimizer):
         defaults = dict(
             lr=lr, betas=betas, eps=eps, weight_decay=weight_decay, correct_bias=correct_bias,
             muon=muon, adamuon=adamuon, normuon=normuon, sinkhorn=sinkhorn, dion2=dion2, dion3=dion3,
-            dion_fraction=dion_fraction, use_matrix_method=use_matrix_method,
+            dion_fraction=dion_fraction, matrix_lr_scaling=matrix_lr_scaling, adam_lr_multiplier=adam_lr_multiplier,
+            use_matrix_method=use_matrix_method,
             automagic=automagic, min_lr=min_lr, max_lr=max_lr, lr_bump=lr_bump, lr_decrease_factor=lr_decrease_factor,
         )
         super().__init__(params, defaults)
@@ -192,6 +213,10 @@ class GenericOptim(Optimizer):
             raise ValueError('adamuon needs a second moment: second_moment_type must not be none, and beta2 must not be 0')
         if not 0.0 < group['dion_fraction'] <= 1.0:
             raise ValueError(f"Invalid dion_fraction: {group['dion_fraction']} - should be in (0.0, 1.0]")
+        if group['matrix_lr_scaling'] not in ('rms', 'spectral'):
+            raise ValueError(f"Invalid matrix_lr_scaling: {group['matrix_lr_scaling']!r} - should be 'rms' or 'spectral'")
+        if not 0.0 <= group['adam_lr_multiplier']:
+            raise ValueError(f"Invalid adam_lr_multiplier: {group['adam_lr_multiplier']} - should be >= 0.0")
         if any(group[name] for name in DION_METHODS) and not self._uses_momentum(group):
             raise ValueError('dion2 and dion3 need momentum: momentum_type must not be none, and beta1 must not be 0')
 
@@ -374,13 +399,16 @@ class GenericOptim(Optimizer):
 
     # Update
 
-    def _get_hyperparams(self, group, p):
+    def _get_hyperparams(self, group, method, p):
         beta1, beta2 = group['betas']
+        lr = group['lr']
+        if method not in MATRIX_METHODS and not group['automagic']:
+            lr = lr * group['adam_lr_multiplier']
         step = self.state[p]['step']
         # Automagic compares the gradient's sign with the previous steps, so all learning rates stay the same in the first.
         lr_bump = group['lr_bump'] if step > 1 else 0.0
         hp = Hyperparams(
-            lr=0.0 if group['automagic'] else group['lr'], weight_decay=group['weight_decay'], eps=group['eps'],
+            lr=0.0 if group['automagic'] else lr, weight_decay=group['weight_decay'], eps=group['eps'],
             beta1=beta1, beta1_weight=1.0 - beta1, beta2=beta2, beta2_weight=1.0 - beta2 if beta2 < 1 else 1.0,
             lr_bump=lr_bump, lr_decrease=group['lr_decrease_factor'] * lr_bump,
             min_lr=group['min_lr'], max_lr=group['max_lr'],
@@ -396,7 +424,7 @@ class GenericOptim(Optimizer):
     def _update_batch(self, batch, state):
         params = batch.params
         nones = [None] * len(params)
-        hyperparams = [self._get_hyperparams(batch.group, p) for p in params]
+        hyperparams = [self._get_hyperparams(batch.group, batch.method, p) for p in params]
         exp_avgs = state.get('exp_avg', nones)
         automagic_lrs = state.get('automagic_lr', nones)
         shifts = state.get('shift', nones)
@@ -436,12 +464,13 @@ class GenericOptim(Optimizer):
 
         momentum = momentum.reshape(len(batch.params), *get_matrix_shape(batch.params[0]))
         rows, cols = momentum.shape[-2:]
+        update_rms = get_matrix_update_rms(batch.group, rows, cols)
         if method == 'sinkhorn':
             # A 3D parameter counts as one matrix, with its last dimensions flattened.
-            return sr_sinkhorn(momentum.flatten(2)).view(momentum.shape), MATRIX_UPDATE_RMS
+            return sr_sinkhorn(momentum.flatten(2)).view(momentum.shape), update_rms
 
         if method in DION_METHODS:
-            return self._get_dion_directions(batch, state, momentum)
+            return self._get_dion_directions(batch, state, momentum, update_rms)
 
         directions = self._orthogonalize(momentum)
         if method == 'adamuon':
@@ -452,7 +481,7 @@ class GenericOptim(Optimizer):
                 for direction, exp_avg_sq, hp, seed in zip(directions, state['exp_avg_sq'], hyperparams, batch.seeds):
                     normalize_by_second_moment_(direction.view(exp_avg_sq.shape), exp_avg_sq, hp, seed)
             rms = torch.linalg.vector_norm(directions.flatten(1), dim=1) / math.sqrt(batch.params[0].numel())
-            return directions.div_(self._per_param(rms + batch.group['eps'], directions)), MATRIX_UPDATE_RMS
+            return directions.div_(self._per_param(rms + batch.group['eps'], directions)), update_rms
         if method == 'normuon':
             directions = directions.float()
             second_moments = torch.stack(state['second_momentum_buffer'])
@@ -461,13 +490,13 @@ class GenericOptim(Optimizer):
             torch._foreach_copy_(state['second_momentum_buffer'], second_moments.unbind())
             directions = normuon_scale(directions, second_moments)
         # The RMS of an orthogonal matrix is 1 / sqrt(longer side).
-        return directions, MATRIX_UPDATE_RMS * math.sqrt(max(rows, cols))
+        return directions, update_rms * math.sqrt(max(rows, cols))
 
     def _orthogonalize(self, x):
         transform = polar_express if self.polar_express else zeropower_via_newtonschulz5
         return transform(x.reshape(-1, *x.shape[-2:])).view(x.shape)
 
-    def _get_dion_directions(self, batch, state, momentum):
+    def _get_dion_directions(self, batch, state, momentum, update_rms):
         rows, cols = momentum.shape[-2:]
         # Dion3's second moment is per row, so it always selects rows.
         select_rows = batch.method == 'dion3' or rows <= cols
@@ -481,7 +510,7 @@ class GenericOptim(Optimizer):
         full_index = index.expand(*momentum.shape[:-2], *((num_selected, cols) if select_rows else (rows, num_selected)))
         directions = self._orthogonalize(momentum.gather(select_dim, full_index))
         # Its Frobenius norm is sqrt(shorter side). Without the selection, this would be the same scale as in Muon.
-        scale = MATRIX_UPDATE_RMS * math.sqrt(rows * cols / min(directions.shape[-2:]))
+        scale = update_rms * math.sqrt(rows * cols / min(directions.shape[-2:]))
 
         if batch.method == 'dion3':
             directions = directions.float()

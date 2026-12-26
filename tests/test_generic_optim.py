@@ -332,6 +332,43 @@ def test_matrix_methods_have_the_same_update_scale(method):
 
 
 @pytest.mark.parametrize('method', MATRIX_METHODS)
+@pytest.mark.parametrize('shape', [(128, 256), (256, 128), (128, 32, 3, 3)], ids=str)
+def test_spectral_scaling(method, shape):
+    """The same updates, but as large as sqrt(out / in) times an orthogonal matrix."""
+    rows, cols = shape[0], math.prod(shape[1:])
+    updates = {}
+    for scaling in ('rms', 'spectral'):
+        p = make_param(*shape)
+        before = p.detach().clone()
+        options = {'polar_express': True, 'matrix_lr_scaling': scaling, method: True}
+        run_steps(GenericOptim([p], lr=1.0, **options), p, make_grads(p, 1))
+        updates[scaling] = before - p.detach()
+    torch.testing.assert_close(updates['spectral'], updates['rms'] * (rows / cols / max(rows, cols))**0.5 / 0.2, rtol=1e-3, atol=1e-5)
+    if method == 'muon':
+        singular_values = torch.linalg.svdvals(updates['spectral'].flatten(1))
+        assert singular_values.mean().item() == pytest.approx((rows / cols)**0.5, rel=0.1)
+
+
+def test_adam_lr_multiplier():
+    """For everything that uses Adam: also for small matrices in a group with a matrix method."""
+    shapes = {'matrix': (48, 64), 'small': (8, 64), 'bias': (64,), 'excluded': (48, 64)}
+
+    def run(multiplier):
+        params = {name: make_param(*shape) for name, shape in shapes.items()}
+        before = {name: p.detach().clone() for name, p in params.items()}
+        excluded = params['excluded']
+        groups = [{'params': [p for p in params.values() if p is not excluded]}, {'params': [excluded], 'use_matrix_method': False}]
+        for p in params.values():
+            p.grad = make_grads(p, 1)[0]
+        GenericOptim(groups, lr=0.5, muon=True, adam_lr_multiplier=multiplier).step()
+        return {name: p.detach() - before[name] for name, p in params.items()}
+
+    full, scaled = run(1.0), run(0.125)
+    for name in shapes:
+        torch.testing.assert_close(scaled[name], full[name] * (1.0 if name == 'matrix' else 0.125), rtol=1e-3, atol=1e-5)
+
+
+@pytest.mark.parametrize('method', MATRIX_METHODS)
 @pytest.mark.parametrize('second_moment_type', ['ema', 'factored'])
 @all_dtypes
 def test_conv_kernels_are_matrices(method, second_moment_type, dtype):
@@ -515,6 +552,8 @@ def test_param_group_options():
     {'second_moment_type': 'sn'},
     {'betas': (1.0, 0.999)},
     {'dion2': True, 'dion3': True},
+    {'muon': True, 'matrix_lr_scaling': 'spectral_norm'},
+    {'muon': True, 'adam_lr_multiplier': -1.0},
     {'dion2': True, 'dion_fraction': 0.0},
     {'dion3': True, 'dion_fraction': 1.5},
     {'dion2': True, 'betas': (0.0, 0.999)},

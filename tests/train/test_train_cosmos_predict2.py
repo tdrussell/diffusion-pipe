@@ -152,7 +152,8 @@ def test_train_and_resume(tmp_path, variant, adapter):
     ('full', {'muon': True, 'cpu_offload': True}),
     ('full', {'sinkhorn': True, 'automagic': True}),
     ('full', {'dion3': True, 'polar_express': True, 'cpu_offload': True}),
-], ids=['factored', 'muon_offload', 'sinkhorn_automagic', 'dion3_offload'])
+    ('full', {'dion2': True, 'lr': 1e-3, 'matrix_lr_scaling': 'spectral', 'adam_lr_multiplier': 0.1}),
+], ids=['factored', 'muon_offload', 'sinkhorn_automagic', 'dion3_offload', 'dion2_spectral'])
 def test_train_and_resume_generic_optim(tmp_path, adapter, options):
     optimizer = {'type': 'GenericOptim', 'lr': 1e-4, 'weight_decay': 0.01} | options
     train_and_resume(tmp_path, 'anima', adapter, extra_config={'optimizer': optimizer, 'gradient_clipping': 0})

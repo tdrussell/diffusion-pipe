@@ -198,6 +198,11 @@ eps = 1e-8
 # betas = [0.9, 0.95]
 # weight_decay = 0.01
 # eps = 1e-8
+# # How updates of Muon-like methods scale with the size of a matrix. The default, 'rms', suits Adam-like learning rates.
+# # 'spectral' (sqrt(out / in), as in Microsoft's Dion code) needs a much larger lr, about 10 times for matrices of size 2048.
+# # Then use adam_lr_multiplier to lower it again for everything that uses Adam.
+# #matrix_lr_scaling = 'spectral'
+# #adam_lr_multiplier = 0.1
 # # Keeps the optimizer state in RAM.
 # #cpu_offload = true
 
