@@ -60,9 +60,13 @@ Measured on Qwen-Image-2.1 with torch 2.13. No other model has been checked for 
   Causal text with right padding needs only `is_causal=True`.
 - **The attention backend when a mask is needed.** PyTorch's default choice was the memory-efficient backend. cuDNN was
   faster: 3.46 -> 2.90 s/step at batch size 2. `comfy.ops.scaled_dot_product_attention` prefers cuDNN.
-- **Gradients nothing uses.** RoPE tables sent between layers as floats get a gradient in every block. Sending their bits
-  as int32 (`pe.view(torch.int32)`, viewed back in the block) avoids that, and keeps `check_pipeline_stage_boundaries`
-  passing, which requires a gradient for every float tensor sent.
+- **Gradients nothing uses.** RoPE tables sent between layers with `requires_grad` get a gradient in every block.
+  Qwen-Image-2.1 sends their bits as int32 (`pe.view(torch.int32)`, viewed back in the block), because the stage
+  boundary test then required a gradient for every float tensor sent. It no longer does: a float tensor without
+  `requires_grad` should work.
+- **`is_last` flags on blocks.** Most models' last block drops the tensors the final layer doesn't use, which DeepSpeed
+  needed. `TrainEngine` doesn't, and the flag doubles the compiled variants. Cosmos-Predict2 / Anima dropped it
+  (`67533b7`), which stopped them hitting the recompile limit.
 
 ### Structuring a block for torch.compile
 

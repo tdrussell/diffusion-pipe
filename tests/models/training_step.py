@@ -5,7 +5,9 @@ import contextlib
 import torch
 
 from optimizers.param_groups import get_embedding_params, get_excluded_matrix_params, matches_prefix
-from utils.pipeline import scale_gradient, split_pipeline_batch
+from utils.pipeline import (
+    _backward_with_received_grads, _encode_tensor_header, scale_gradient, split_pipeline_batch,
+)
 
 # The activation checkpointing modes train.py offers: activation_checkpointing = true (optionally with
 # reentrant_activation_checkpointing = true) and 'unsloth'. For utils.pipeline.get_activation_checkpoint_func.
@@ -138,43 +140,61 @@ def run_micro_batch(model, micro_batch, device='cuda', checkpoint_func=None):
     return loss
 
 
+def _take_gradients(params):
+    grads = [p.grad for p in params]
+    for p in params:
+        p.grad = None
+    return grads
+
+
 def check_pipeline_stage_boundaries(model, batch, device='cuda'):
     """Check that training works with a pipeline stage boundary between any two layers of model.to_layers().
 
-    Needs only one GPU. For each possible boundary, runs the layers before it, hands their output to the layers
-    after it the way DeepSpeed's pipeline engine does between stages (as fresh tensors, floating-point ones
-    requiring grad), then runs the loss and backward. DeepSpeed needs, at every boundary:
-    - every floating-point tensor sent requires grad: the sending stage calls autograd.backward() on them with
-      the gradients it gets back;
-    - every floating-point tensor received gets a gradient: _exec_send_grads asserts this. A tensor that later
-      layers pass along but never use fails this.
-    Leaves gradients on the model's parameters.
+    Needs only one GPU. For each possible boundary, does what utils.pipeline.TrainEngine does with a stage on each side
+    of it: the layers before it run, the layers after it run on fresh copies of the tensors sent (which require grad if
+    the sent ones do), then loss and backward, and then backward through the first layers with the gradients that come
+    back. The parameters' gradients must be the same as without a boundary.
+
+    A tensor sent may get no gradient, e.g. because the later layers only pass it along: TrainEngine then sends none
+    back for it. Leaves no gradients on the model's parameters.
     """
     x, label = _load_micro_batch(_prepare_micro_batch(model, batch), device)
     layers = model.to_layers()
     loss_fn = scale_gradient(model.get_loss_fn())
-    problems = []
+    modules = torch.nn.ModuleList(layer for layer in layers if isinstance(layer, torch.nn.Module))
+    params = [p for p in modules.parameters() if p.requires_grad]
+
+    def run(layers, x):
+        for layer in layers:
+            x = layer(x)
+        return x
+
+    _take_gradients(params)
+    loss_fn(run(layers, x), label).backward()
+    expected = _take_gradients(params)
+    global_norm = torch.stack([g.float().norm() for g in expected if g is not None]).norm().item()
+    assert global_norm > 0, 'all grads are zero'
+
     for k in range(1, len(layers)):
-        sent = x
-        for layer in layers[:k]:
-            sent = layer(sent)
+        where = f'boundary between layer {k - 1} ({type(layers[k - 1]).__name__}) and layer {k} ({type(layers[k]).__name__})'
+        sent = run(layers[:k], x)
         _check_layer_output(k - 1, layers[k - 1], sent)
-        where = f'between layer {k - 1} ({type(layers[k - 1]).__name__}) and layer {k} ({type(layers[k]).__name__})'
+        _encode_tensor_header(sent, device)  # raises for a dtype that can't be sent
 
-        not_requiring_grad = [j for j, t in enumerate(sent) if t.is_floating_point() and not t.requires_grad]
-        if not_requiring_grad:
-            problems.append(f'{where}: sent floating-point tensors {not_requiring_grad} do not require grad')
+        received = tuple(t.detach().clone().requires_grad_(t.requires_grad) for t in sent)
+        loss_fn(run(layers[k:], received), label).backward()
+        returned = [t.grad for t in received if t.requires_grad]
+        assert any(g is not None for g in returned), f'{where}: no gradient to send back'
+        _backward_with_received_grads(sent, [int(g is not None) for g in returned], [g for g in returned if g is not None])
 
-        received = tuple(t.detach().clone().requires_grad_(t.is_floating_point()) for t in sent)
-        output = received
-        for layer in layers[k:]:
-            output = layer(output)
-        loss_fn(output, label).backward()
-        without_grad = [j for j, t in enumerate(received) if t.is_floating_point() and t.grad is None]
-        if without_grad:
-            problems.append(f'{where}: received floating-point tensors {without_grad} get no gradient')
-
-    assert not problems, 'pipeline parallelism would fail:\n' + '\n'.join(problems)
+        for i, (g, e) in enumerate(zip(_take_gradients(params), expected, strict=True)):
+            assert (g is None) == (e is None), f'{where}: parameter {i} has a gradient only {"without" if g is None else "with"} the boundary'
+            if g is not None:
+                # Not exactly equal: some kernels' backward isn't deterministic, and bfloat16 gradients are summed in
+                # another order. Gradients that nearly cancel out (SDXL has some) are all rounding error, even between
+                # two runs without a boundary, so the tolerance can't only be relative to each gradient's own norm.
+                error, norm = (g.float() - e.float()).norm().item(), e.float().norm().item()
+                assert error <= 0.05 * norm + 0.01 * global_norm, f'{where}: parameter {i} has another gradient, off by {error:.2e} (norm {norm:.2e})'
 
 
 def check_matrix_optimizer_params(model, roots, allow_unmatched=()):

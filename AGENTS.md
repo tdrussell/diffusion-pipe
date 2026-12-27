@@ -58,7 +58,7 @@ Notes for AI agents working in diffusion-pipe: a PyTorch pipeline-parallel and d
   - only tensors, no Python objects (convert sizes etc. to tensors and back, as `z_image.py` does);
   - shapes may differ between micro-batches (e.g. caption lengths, free-AR mode): `TrainEngine` exchanges dynamic tensor metadata headers per micro-batch;
   - floating-point inputs to the first layer get `requires_grad_(True)` when activation checkpointing is enabled so checkpoint backward hooks fire;
-  - `check_pipeline_stage_boundaries` in `tests/models/` checks on one GPU that every floating-point tensor passed across a stage boundary requires grad and receives a gradient (the pure-PyTorch `TrainEngine` tolerates `grad is None` via a present-mask, so this test is stricter than strictly required).
+  - `check_pipeline_stage_boundaries` in `tests/models/` checks on one GPU that a stage boundary between any two layers leaves the parameters' gradients unchanged. A tensor that later layers only pass along may get no gradient (`TrainEngine` sends none back for it), so the last block needs no special case to drop what the final layer doesn't use.
 - Block swapping: implement `enable_block_swap`, `prepare_block_swap_training`, `prepare_block_swap_inference` using `ModelOffloader`.
 
 ## Gotchas
