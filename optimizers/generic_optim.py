@@ -78,14 +78,15 @@ def get_and_update_subspace_momentum(group, state, p):
     # Init
     if "exp_avg" not in state:
         state["exp_avg"] = torch.zeros_like(proj_grad)
-    # Momentum term
-    exp_avg = state["exp_avg"]
 
     # reset exp_avg state when we update as default
     if ("rank" in group and state["step"] > 1 and state["step"] % group["update_proj_gap"] == 0):
         if "overlap_state" not in group:
             state["exp_avg"] = torch.zeros_like(proj_grad)
         # else we overlap the momentum update where we don't need to do anything
+
+    # Momentum term
+    exp_avg = state["exp_avg"]
 
     # Subspace momentum and orthogonal SGD
     if "rank" in group:
