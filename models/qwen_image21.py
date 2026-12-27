@@ -4,49 +4,79 @@ add_submodule_path('ComfyUI')
 import torch
 from torch import nn
 import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from models.base import ComfyPipeline, make_contiguous, randomize_parameters
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift
 from utils.offloading import ModelOffloader
 import comfy.latent_formats
+import comfy.ops
 import comfy.supported_models
 import comfy.text_encoders.qwen3vl
 import comfy.text_encoders.qwen_image21
-from comfy.ldm.qwen_image21.model import block_causal_attention
+from comfy.ldm.flux.math import apply_rope1
+from comfy.ldm.qwen_image21.model import QwenImage21TransformerBlock
 
 
-def _gated_residual(x, y, gate, prefix_len):
-    g_prefix, g_target = gate
-    out = torch.addcmul(x, y, g_target)
-    if prefix_len:
-        out[:, :prefix_len] = torch.addcmul(x[:, :prefix_len], y[:, :prefix_len], g_prefix)
-    return out
+# The blocks' forward pass, in place of ComfyUI's QwenImage21TransformerBlock.forward. The same computation (without
+# reference images), written so that torch.compile captures a block as one graph which all blocks share, and without
+# in-place operations that break backward().
+#
+# Tokens are [text, target image]. is_text: (N, 1) bool. mod: (batch size + 1, 4, dim), the modulation shared by every
+# block; the last row is for t = 0, which modulates text.
 
-# remove in-place operation which breaks backward()
-comfy.ldm.qwen_image21.model._gated_residual = _gated_residual
-
-
-def _split_rows(p):
-    # shared modulation rows: (t = 0 row for text and references, sampled-t rows for the target)
-    return p[-1:].unsqueeze(1), p[:-1].unsqueeze(1)
+def _modulation(mod, i, is_text):
+    # broadcasts to (batch size, N, dim)
+    return torch.where(is_text, mod[-1:, i, None], mod[:-1, i, None])
 
 
-def pack_segments(segments, device):
-    # On the GPU: pipeline parallelism sends these to the next stage (NCCL sends only GPU tensors).
-    endpoints = torch.tensor([row[:2] for row in segments], device=device)
-    masks = [row[2] for row in segments]
-    masks = [m if m is not None else torch.tensor([], dtype=bool, device=device) for m in masks]
-    return endpoints, masks
+def _modulated_norm(norm, x, scale):
+    # Autocast runs the norm in float32. Cast back: given an input of another dtype than their weight's, ComfyUI's
+    # quantized Linears dequantize the whole weight in every forward pass instead of using their int8 kernel.
+    return (norm(x) * (1 + scale)).to(x.dtype)
 
 
-def unpack_segments(endpoints, masks):
-    endpoints = endpoints.tolist()
-    segments = []
-    for ((start, end), mask) in zip(endpoints, masks):
-        if mask.numel() == 0:
-            mask = None
-        segments.append((start, end, mask))
-    return segments
+def _attention(attn, x, pe, text_len, key_mask):
+    B, N, _ = x.shape
+    q = attn.to_q(x).view(B, N, attn.heads, -1)
+    k = attn.to_k(x).view(B, N, attn.heads, -1)
+    v = attn.to_v(x).view(B, N, attn.heads, -1).transpose(1, 2)
+    q = apply_rope1(attn.norm_q(q), pe).to(v.dtype).transpose(1, 2)
+    k = apply_rope1(attn.norm_k(k), pe).to(v.dtype).transpose(1, 2)
+    # Text is causal, so it never sees its padding, which is on the right. The image attends to everything but padding.
+    # Not flash attention for the (few) text tokens: with it, torch.compile compiles the block separately for text
+    # lengths that are multiples of 8 and that aren't.
+    with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
+        text = F.scaled_dot_product_attention(q[:, :, :text_len], k[:, :, :text_len], v[:, :, :text_len], is_causal=True)
+    if key_mask is None:
+        image = F.scaled_dot_product_attention(q[:, :, text_len:], k, v)
+    else:
+        # ComfyUI's version prefers cuDNN, which is much faster than PyTorch's default for attention with a mask.
+        image = comfy.ops.scaled_dot_product_attention(q[:, :, text_len:], k, v, attn_mask=key_mask)
+    out = torch.cat([text, image], dim=2).transpose(1, 2).reshape(B, N, -1)
+    return attn.to_out[0](out)
+
+
+def _block_forward(block, x, mod, pe, text_len, key_mask):
+    is_text = (torch.arange(x.shape[1], device=x.device) < text_len).unsqueeze(1)
+    scale1, gate1, scale2, gate2 = [_modulation(mod, i, is_text) for i in range(4)]
+    x = torch.addcmul(x, _attention(block.attn, _modulated_norm(block.img_norm1, x, scale1), pe, text_len, key_mask), gate1)
+    x = torch.addcmul(x, block.img_mlp(_modulated_norm(block.img_norm2, x, scale2)), gate2)
+    return x
+
+
+_comfy_block_forward = QwenImage21TransformerBlock.forward
+
+
+def _forward(self, *args, block_forward=None, **kwargs):
+    """block(..., block_forward=f) runs f(block, ...). Training calls blocks through their __call__ rather than calling
+    _block_forward on them directly, so that module hooks fire: block swapping moves blocks back to the GPU in backward
+    hooks."""
+    if block_forward is not None:
+        return block_forward(self, *args, **kwargs)
+    return _comfy_block_forward(self, *args, **kwargs)
+
+QwenImage21TransformerBlock.forward = _forward
 
 
 class QwenImage21Pipeline(ComfyPipeline):
@@ -102,22 +132,23 @@ class QwenImage21Pipeline(ComfyPipeline):
 
     def to_layers(self):
         diffusion_model = self.diffusion_model
-        transformer_options = {
-            'total_blocks': len(diffusion_model.transformer_blocks),
-            'block_type': 'single',
-        }
         layers = [InitialLayer(diffusion_model)]
         num_blocks = len(diffusion_model.transformer_blocks)
         for i, block in enumerate(diffusion_model.transformer_blocks):
-            layers.append(TransformerLayer(block, i, transformer_options, self.offloader, is_last=(i == num_blocks - 1)))
+            layers.append(TransformerLayer(block, i, self.offloader, is_last=(i == num_blocks - 1)))
         layers.append(FinalLayer(diffusion_model))
         return layers
 
-    def get_conds(self, inputs):
+    def get_conds(self, inputs, num_image_tokens):
         text_embeds = inputs['text_embeds_0']
         attention_mask = inputs['attention_mask_0']
         # text embeds are variable length
-        max_seq_len = max([e.size(0) for e in text_embeds])
+        lengths = {e.size(0) for e in text_embeds}
+        max_seq_len = max(lengths)
+        if len(lengths) > 1:
+            # Attention gets a mask. Make its length a multiple of 8: torch.compile compiles the block separately for
+            # masks that are and aren't.
+            max_seq_len += -(max_seq_len + num_image_tokens) % 8
         text_embeds = torch.stack(
             [torch.cat([u, u.new_zeros(max_seq_len - u.size(0), u.size(1))]) for u in text_embeds]
         )
@@ -170,7 +201,7 @@ class QwenImage21Pipeline(ComfyPipeline):
         noisy_latents = (1 - t_expanded) * latents + t_expanded * noise
         target = noise - latents
 
-        return (noisy_latents, t, *self.get_conds(inputs)), (target, mask)
+        return (noisy_latents, t, *self.get_conds(inputs, h * w)), (target, mask)
 
     def enable_block_swap(self, blocks_to_swap):
         diffusion_model = self.diffusion_model
@@ -212,46 +243,23 @@ class InitialLayer(nn.Module):
     def __getattr__(self, name):
         return getattr(self.model[0], name)
 
-    def build_sequence(self, x, context, context_mask, ref_latents, image_slots):
-        # text with each reference image spliced in at its slot, target image last
-        assert len(ref_latents) == 0 and len(image_slots) == 0
-
-        bs = x.shape[0]
+    def build_sequence(self, x, context, context_mask):
+        # Text, then the target image. ComfyUI's build_sequence also splices reference images into the text.
+        bs, _, h, w = x.shape
+        device = x.device
         txt = self.txt_in(context)
+        img = self.img_in(x.flatten(2).transpose(1, 2))
         txt_len = txt.shape[1]
-        slots = (image_slots + [txt_len] * len(ref_latents))[:len(ref_latents)]
-        bounds = [0] + slots + [txt_len]
 
-        parts, ids, segments = [], [], []
-        pos, length = 0, 0
-        for (start, end), img in zip(zip(bounds[:-1], bounds[1:]), ref_latents + [x]):
-            n = end - start
-            if n > 0:
-                parts.append(txt[:, start:end])
-                ids.append(torch.arange(pos, pos + n, device=x.device, dtype=torch.float32).unsqueeze(1).expand(n, 3))
-                # Different from source. Exactly 1 text segment, so we can do: 1D attention mask -> expand to n x n -> tril().
-                # Thus, padding tokens are masked + attention is causal.
-                mask = context_mask[:, None, None, :].expand(bs, 1, n, n).tril()
-                segments.append((length, length + n, mask))
-                pos += n
-                length += n
-            h, w = img.shape[-2:]
-            parts.append(self.img_in(img.flatten(2).transpose(1, 2)))
-            # half a token where a reference grid has the other parity, so it centres on the target
-            hh = torch.arange(h, device=x.device, dtype=torch.float32) - (h - h // 2) + 0.5 * (h % 2 - x.shape[-2] % 2)
-            ww = torch.arange(w, device=x.device, dtype=torch.float32) - (w - w // 2) + 0.5 * (w % 2 - x.shape[-1] % 2)
-            ids.append(torch.stack([torch.full((h, w), pos, device=x.device, dtype=torch.float32), hh[:, None].expand(h, w), ww[None, :].expand(h, w)], dim=-1).flatten(0, 1))
-            # Different from source. Image tokens full attend to themselves, but must only attend to non-padding tokens in text.
-            mask = torch.ones((bs, 1, 1, txt_len + h*w), dtype=torch.bool, device=x.device)
-            mask[:, 0, 0, :txt_len] = context_mask
-            segments.append((length, length + h * w, mask))
-            pos += max(h, w)
-            length += h * w
+        text_ids = torch.arange(txt_len, device=device, dtype=torch.float32).unsqueeze(1).expand(txt_len, 3)
+        hh = torch.arange(h, device=device, dtype=torch.float32) - (h - h // 2)
+        ww = torch.arange(w, device=device, dtype=torch.float32) - (w - w // 2)
+        img_ids = torch.stack([torch.full((h, w), txt_len, device=device, dtype=torch.float32), hh[:, None].expand(h, w), ww[None, :].expand(h, w)], dim=-1).flatten(0, 1)
 
         # Different from source. Text is padded on the right to the longest caption of the micro-batch; as in
         # ComfyUI inference, which never pads, the target image's frame position is each sample's own text length
         # (text_len - n_padding), not text_len. So one pe per sample: (B, N, 1, ...).
-        ids = torch.cat(ids, dim=0)
+        ids = torch.cat([text_ids, img_ids], dim=0)
         pad_lens = (txt_len - context_mask.sum(dim=1)).tolist()
         pe_by_pad = {}
         for n_pad in set(pad_lens):
@@ -259,71 +267,74 @@ class InitialLayer(nn.Module):
             sample_ids[txt_len:, 0] -= n_pad
             pe_by_pad[n_pad] = self.pe_embedder(sample_ids.unsqueeze(0)).transpose(1, 2)
         pe = torch.cat([pe_by_pad[n_pad] for n_pad in pad_lens]).contiguous()
-        return torch.cat(parts, dim=1), pe, segments
+
+        # Different from source. Image tokens must only attend to non-padding tokens in text. Empty without padding,
+        # as attention is faster without a mask.
+        if any(pad_lens):
+            key_mask = torch.cat([context_mask, context_mask.new_ones(bs, h * w)], dim=1)[:, None, None, :]
+        else:
+            key_mask = context_mask.new_empty(0)
+        return torch.cat([txt, img], dim=1), pe, key_mask
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
+    @torch.compiler.disable
     def forward(self, inputs):
         for item in inputs:
             if torch.is_floating_point(item):
                 item.requires_grad_(True)
         x, timesteps, context, context_mask = inputs
 
-        B, C, H, W = x.shape
+        H, W = x.shape[-2:]
         dtype = x.dtype
-        ref_latents = []
-        image_slots = []
 
-        hidden_states, pe, segments = self.build_sequence(x, context, context_mask, ref_latents, image_slots)
-        sizes = torch.tensor([hidden_states.shape[1], H, W], device=hidden_states.device)
+        hidden_states, pe, key_mask = self.build_sequence(x, context, context_mask)
+        sizes = torch.tensor([H, W], device=hidden_states.device)
 
-        # pipeline rounds t*1000 and t to the compute dtype; text and reference tokens modulate from t = 0
+        # pipeline rounds t*1000 and t to the compute dtype; text tokens modulate from t = 0
         t = ((timesteps * 1000).to(dtype) / 1000).to(dtype)
         temb = self.time_text_embed(torch.cat([t, t.new_zeros(1)]), dtype)
         scale1, gate1, scale2, gate2 = self.modulation(temb).chunk(4, dim=-1)
-        # Sent between pipeline stages: floats must require grad (pe gets one through RoPE).
-        pe.requires_grad_(True)
+        mod = torch.stack([scale1, gate1.tanh(), scale2, gate2.tanh()], dim=1)
 
-        mod_scale1_a, mod_scale1_b = _split_rows(scale1)
-        mod_gate1_a, mod_gate1_b = _split_rows(gate1.tanh())
-        mod_scale2_a, mod_scale2_b = _split_rows(scale2)
-        mod_gate2_a, mod_gate2_b = _split_rows(gate2.tanh())
+        # The RoPE is a constant, but floating-point tensors sent between pipeline stages must get a gradient. So send
+        # its bits as int32, or every block would compute a gradient for it that nothing uses.
+        pe = pe.view(torch.int32)
 
-        endpoints, masks = pack_segments(segments, hidden_states.device)
-
-        return make_contiguous(hidden_states, temb, pe, mod_scale1_a, mod_scale1_b, mod_gate1_a, mod_gate1_b, mod_scale2_a, mod_scale2_b, mod_gate2_a, mod_gate2_b, sizes, endpoints, *masks)
+        # context_mask: the blocks take the text length from its shape. As a value in a tensor, reading it would sync
+        # with the GPU and break the compiled graph.
+        return make_contiguous(hidden_states, temb, mod, pe, context_mask, key_mask, sizes)
 
 
 class TransformerLayer(nn.Module):
-    def __init__(self, layer, block_idx, transformer_options, offloader, is_last=False):
+    def __init__(self, layer, block_idx, offloader, is_last=False):
         super().__init__()
         self.layer = layer
         self.block_idx = block_idx
-        transformer_options['block_index'] = block_idx
-        self.transformer_options = transformer_options
         self.offloader = offloader
         self.is_last = is_last
+        self.block_forward = _block_forward
+
+    def compile(self, *args, **kwargs):
+        # Compile only what is the same for every block, so that all blocks share one compiled graph. Compiling forward()
+        # would recompile for is_last, and with block swapping for every block_idx, until the recompile limit, after
+        # which the remaining blocks silently run uncompiled.
+        self.block_forward = torch.compile(_block_forward, *args, **kwargs)
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        hidden_states, temb, pe, mod_scale1_a, mod_scale1_b, mod_gate1_a, mod_gate1_b, mod_scale2_a, mod_scale2_b, mod_gate2_a, mod_gate2_b, sizes, endpoints, *masks = inputs
-        # A constant, so built here rather than sent between pipeline stages (it would get no gradient).
-        mod_zeros = torch.zeros_like(mod_scale1_a)
-        mod = ((mod_scale1_a, mod_scale1_b), (mod_gate1_a, mod_gate1_b), (mod_scale2_a, mod_scale2_b), (mod_gate2_a, mod_gate2_b), mod_zeros)
-        seq_len, H, W = sizes
-        prefix_len = seq_len - H*W
-        segments = unpack_segments(endpoints, masks)
-
-        attn_fn = block_causal_attention(segments, self.transformer_options, None, self.block_idx, prefix_len)
+        hidden_states, temb, mod, pe, context_mask, key_mask, sizes = inputs
 
         self.offloader.wait_for_block(self.block_idx)
-        hidden_states = self.layer(hidden_states, mod, pe, attn_fn, prefix_len, self.transformer_options)
+        hidden_states = self.layer(
+            hidden_states, mod, pe.view(torch.float32), text_len=context_mask.shape[1],
+            key_mask=key_mask if key_mask.numel() > 0 else None, block_forward=self.block_forward,
+        )
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
         if self.is_last:
-            # Only what FinalLayer uses. With pipeline parallelism, a float tensor the next stage ignores gets no
-            # gradient, which crashes DeepSpeed.
+            # Only what FinalLayer uses. A pipeline stage must use every floating-point tensor it is sent.
             return make_contiguous(hidden_states, temb, sizes)
-        return make_contiguous(hidden_states, temb, pe, mod_scale1_a, mod_scale1_b, mod_gate1_a, mod_gate1_b, mod_scale2_a, mod_scale2_b, mod_gate2_a, mod_gate2_b, sizes, endpoints, *masks)
+        return make_contiguous(hidden_states, temb, mod, pe, context_mask, key_mask, sizes)
 
 
 class FinalLayer(nn.Module):
@@ -340,9 +351,8 @@ class FinalLayer(nn.Module):
     @torch.compiler.disable
     def forward(self, inputs):
         hidden_states, temb, sizes = inputs
-        seq_len, H, W = sizes
-        prefix_len = seq_len - H*W
+        H, W = sizes.tolist()
         B = hidden_states.shape[0]
-        hidden_states = self.norm_out(hidden_states[:, prefix_len:], temb[:-1])
+        hidden_states = self.norm_out(hidden_states[:, -H*W:], temb[:-1])
         hidden_states = self.proj_out(hidden_states)
         return hidden_states.transpose(1, 2).reshape(B, self.out_channels, H, W)
