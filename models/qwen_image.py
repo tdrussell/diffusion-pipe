@@ -369,7 +369,6 @@ class InitialLayer(nn.Module):
 
         ids = torch.cat((txt_ids, img_ids), dim=1)
         pe = self.pe_embedder(ids).to(x.dtype).contiguous()
-        pe.requires_grad_(True)  # sent between pipeline stages; gets a gradient through RoPE
 
         timestep_zero_index = torch.tensor(n_img if timestep_zero else -1, device=x.device)
         n_img = torch.tensor(n_img, device=x.device)

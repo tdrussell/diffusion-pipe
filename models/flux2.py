@@ -383,7 +383,6 @@ class InitialLayer(nn.Module):
 
         ids = torch.cat((txt_ids, img_ids), dim=1)
         pe = self.pe_embedder(ids)
-        pe.requires_grad_(True)  # work around pipeline parallelism issue
         txt_len = torch.tensor(txt.shape[1], dtype=torch.int64, device=device)
         hw = torch.tensor([h_orig, w_orig], dtype=torch.int64, device=device)
 

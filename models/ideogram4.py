@@ -244,9 +244,6 @@ class InitialLayer(nn.Module):
             rope_dims=self.mrope_section, interleaved_mrope=True, device=position_ids.device,
         )
         freqs_cis = _split_half_rope_matrix(freqs_cis)
-        # Sent between pipeline stages: floats must require grad (it gets one through RoPE); the attention mask stays
-        # bool, and each block converts it.
-        freqs_cis.requires_grad_(True)
 
         sizes = torch.tensor([L_text, gh, gw], device=h.device)
 

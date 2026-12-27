@@ -317,7 +317,6 @@ class InitialLayer(nn.Module):
         txt = token_refiner(self.txt_in, txt, timesteps, txt_mask, txt_mask_additive)
 
         pe = self.pe_embedder(torch.cat((txt_ids, img_ids), dim=1))
-        pe.requires_grad_(True)
 
         # Boolean; the same attention weights as ComfyUI's additive mask.
         attn_mask = torch.ones((bs, 1, 1, txt.shape[1] + img.shape[1]), dtype=torch.bool, device=img.device)

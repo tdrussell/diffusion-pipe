@@ -407,7 +407,6 @@ class InitialLayer(nn.Module):
             context = torch.concat([context_clip, context], dim=1)
             context_img_len = clip_fea.shape[-2]
 
-        freqs.requires_grad_(True)
         context_img_len = torch.tensor(context_img_len, device=x.device)
         return make_contiguous(x, e, e0, freqs, context, grid_sizes, context_img_len)
 

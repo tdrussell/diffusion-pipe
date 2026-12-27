@@ -298,7 +298,6 @@ class InitialLayer(nn.Module):
         img_ids = self.img_ids(x)
         txt_ids = torch.zeros((bs, txt.shape[1], 3), device=x.device, dtype=x.dtype)
         pe = self.pe_embedder(torch.cat((txt_ids, img_ids), dim=1))
-        pe.requires_grad_(True)
 
         # ComfyUI encodes one prompt, unpadded, without a mask; masking the padding gives the same attention for the
         # caption's tokens.
