@@ -71,6 +71,14 @@ ComfyPipeline since 2026-12-12) is affected too: its earlier code kept `time_in`
 and `img_in` in bfloat16 by substring of the full name.
 LTX-2 (on dataset_v2 since 2026-12-12) keeps its own full-name matching, so it is not affected.
 
+## LTX-2: no LoRA training on quantized checkpoints
+
+`LTX2Pipeline._setup_diffusion_model` doesn't call `patch_quantized_modules`, as `ComfyPipeline`'s does, so with a
+quantized checkpoint (`ltx-2.3-22b-dev-fp8.safetensors`) `configure_adapter` finds no Linears and PEFT fails with "No
+`target_modules` passed". Found 2026-12-27. With that call added in a test harness, 6 LoRA steps on images ran over 4
+GPUs (the fp8 weights didn't fit on 2x24 GB at 512 resolution). Also check that the cast to `diffusion_model_dtype`
+in the same method, which goes over all parameters, does the right thing to quantized weights.
+
 ## MiniMax H3: videos without audio, and images, train without audio tokens
 
 ComfyUI's MiniMax H3 video model always has an audio stream: its forward needs one, and an empty latent for F frames
