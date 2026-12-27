@@ -372,9 +372,8 @@ class LTX2Pipeline(ComfyPipeline):
         diffusion_model = self.diffusion_model
         split_mode = diffusion_model.split_positional_embedding == LTXRopeType.SPLIT
         layers = [InitialLayer(diffusion_model, self.framerate)]
-        num_blocks = len(diffusion_model.transformer_blocks)
         for i, block in enumerate(diffusion_model.transformer_blocks):
-            layers.append(TransformerLayer(block, i, self.offloader, split_mode, is_last=(i == num_blocks - 1)))
+            layers.append(TransformerLayer(block, i, self.offloader, split_mode))
         layers.append(FinalLayer(diffusion_model))
         return layers
 
@@ -615,13 +614,12 @@ class InitialLayer(nn.Module):
 
 
 class TransformerLayer(nn.Module):
-    def __init__(self, layer, block_idx, offloader, split_mode, is_last=False):
+    def __init__(self, layer, block_idx, offloader, split_mode):
         super().__init__()
         self.layer = layer
         self.block_idx = block_idx
         self.offloader = offloader
         self.split_mode = split_mode
-        self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
@@ -646,8 +644,6 @@ class TransformerLayer(nn.Module):
         )
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
-        if self.is_last:
-            return make_contiguous(vx, v_embedded_timestep, orig_shape)
         return make_contiguous(vx, v_context, text_mask, v_timestep, v_freqs, v_prompt_timestep, v_embedded_timestep,
                                orig_shape)
 
@@ -661,5 +657,5 @@ class FinalLayer(nn.Module):
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     @torch.compiler.disable()
     def forward(self, inputs):
-        vx, v_embedded_timestep, orig_shape = inputs
+        vx, v_context, text_mask, v_timestep, v_freqs, v_prompt_timestep, v_embedded_timestep, orig_shape = inputs
         return LTXVModel._process_output(self.model[0], vx, v_embedded_timestep, None, orig_shape=orig_shape.tolist())

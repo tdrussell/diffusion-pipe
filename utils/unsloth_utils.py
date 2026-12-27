@@ -32,6 +32,9 @@ class Unsloth_Offloaded_Gradient_Checkpointer(torch.autograd.Function):
     @staticmethod
     @torch.amp.custom_fwd(device_type='cuda')
     def forward(ctx, forward_function, *args):
+        # Outputs nothing uses get None in backward instead of zeros, so parameters only they depend on get no gradient,
+        # as without checkpointing.
+        ctx.set_materialize_grads(False)
         saved_args = []
         saved_indices = []
         for i, x in enumerate(args):
@@ -67,7 +70,7 @@ class Unsloth_Offloaded_Gradient_Checkpointer(torch.autograd.Function):
         output_tensors = []
         grad_tensors = []
         for out, grad in zip(outputs, grads):
-            if out is not None and out.requires_grad:
+            if out is not None and grad is not None and out.requires_grad:
                 output_tensors.append(out)
                 grad_tensors.append(grad)
         torch.autograd.backward(output_tensors, grad_tensors)

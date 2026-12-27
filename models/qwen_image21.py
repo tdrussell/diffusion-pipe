@@ -133,9 +133,8 @@ class QwenImage21Pipeline(ComfyPipeline):
     def to_layers(self):
         diffusion_model = self.diffusion_model
         layers = [InitialLayer(diffusion_model)]
-        num_blocks = len(diffusion_model.transformer_blocks)
         for i, block in enumerate(diffusion_model.transformer_blocks):
-            layers.append(TransformerLayer(block, i, self.offloader, is_last=(i == num_blocks - 1)))
+            layers.append(TransformerLayer(block, i, self.offloader))
         layers.append(FinalLayer(diffusion_model))
         return layers
 
@@ -296,8 +295,7 @@ class InitialLayer(nn.Module):
         scale1, gate1, scale2, gate2 = self.modulation(temb).chunk(4, dim=-1)
         mod = torch.stack([scale1, gate1.tanh(), scale2, gate2.tanh()], dim=1)
 
-        # The RoPE is a constant, but floating-point tensors sent between pipeline stages must get a gradient. So send
-        # its bits as int32, or every block would compute a gradient for it that nothing uses.
+        # The RoPE is a constant. Its bits are sent as int32, so that no block computes a gradient for it.
         pe = pe.view(torch.int32)
 
         # context_mask: the blocks take the text length from its shape. As a value in a tensor, reading it would sync
@@ -306,18 +304,17 @@ class InitialLayer(nn.Module):
 
 
 class TransformerLayer(nn.Module):
-    def __init__(self, layer, block_idx, offloader, is_last=False):
+    def __init__(self, layer, block_idx, offloader):
         super().__init__()
         self.layer = layer
         self.block_idx = block_idx
         self.offloader = offloader
-        self.is_last = is_last
         self.block_forward = _block_forward
 
     def compile(self, *args, **kwargs):
         # Compile only what is the same for every block, so that all blocks share one compiled graph. Compiling forward()
-        # would recompile for is_last, and with block swapping for every block_idx, until the recompile limit, after
-        # which the remaining blocks silently run uncompiled.
+        # would recompile for every block_idx with block swapping, until the recompile limit, after which the remaining
+        # blocks silently run uncompiled.
         self.block_forward = torch.compile(_block_forward, *args, **kwargs)
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
@@ -331,9 +328,6 @@ class TransformerLayer(nn.Module):
         )
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
-        if self.is_last:
-            # Only what FinalLayer uses. A pipeline stage must use every floating-point tensor it is sent.
-            return make_contiguous(hidden_states, temb, sizes)
         return make_contiguous(hidden_states, temb, mod, pe, context_mask, key_mask, sizes)
 
 
@@ -350,7 +344,7 @@ class FinalLayer(nn.Module):
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     @torch.compiler.disable
     def forward(self, inputs):
-        hidden_states, temb, sizes = inputs
+        hidden_states, temb, mod, pe, context_mask, key_mask, sizes = inputs
         H, W = sizes.tolist()
         B = hidden_states.shape[0]
         hidden_states = self.norm_out(hidden_states[:, -H*W:], temb[:-1])

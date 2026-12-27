@@ -173,9 +173,8 @@ class MossImagePipeline(ComfyPipeline):
             'block_type': 'single',
         }
         layers = [InitialLayer(diffusion_model)]
-        num_blocks = len(diffusion_model.layers)
         for i, block in enumerate(diffusion_model.layers):
-            layers.append(TransformerLayer(block, i, transformer_options, self.offloader, is_last=(i == num_blocks - 1)))
+            layers.append(TransformerLayer(block, i, transformer_options, self.offloader))
         layers.append(FinalLayer(diffusion_model))
         return layers
 
@@ -321,14 +320,13 @@ class InitialLayer(nn.Module):
 
 
 class TransformerLayer(nn.Module):
-    def __init__(self, layer, block_idx, transformer_options, offloader, is_last=False):
+    def __init__(self, layer, block_idx, transformer_options, offloader):
         super().__init__()
         self.layer = layer
         self.block_idx = block_idx
         transformer_options['block_index'] = block_idx
         self.transformer_options = transformer_options
         self.offloader = offloader
-        self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
@@ -338,10 +336,6 @@ class TransformerLayer(nn.Module):
         x = self.layer(x, mod, pe, sequence_mask, self.transformer_options)
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
-        if self.is_last:
-            # Only what FinalLayer uses. With pipeline parallelism, a float tensor the next stage ignores (pe, mod)
-            # gets no gradient, which crashes DeepSpeed.
-            return make_contiguous(x, head_shift, head_scale, sizes)
         return make_contiguous(x, pe, sequence_mask, head_shift, head_scale, sizes, *mod)
 
 
@@ -358,7 +352,7 @@ class FinalLayer(nn.Module):
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     @torch.compiler.disable
     def forward(self, inputs):
-        x, head_shift, head_scale, sizes = inputs
+        x, pe, sequence_mask, head_shift, head_scale, sizes, *mod = inputs
         B = x.shape[0]
         H, W = sizes.tolist()
         out = self.final_linear_video(modulated_rms_norm(x[:, :H * W], self.final_norm_video, head_scale, head_shift))

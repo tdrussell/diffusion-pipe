@@ -130,13 +130,11 @@ class Flux2Pipeline(ComfyPipeline):
     def to_layers(self):
         diffusion_model = self.diffusion_model
         layers = [InitialLayer(diffusion_model)]
-        num_double = len(diffusion_model.double_blocks)
         for i, block in enumerate(diffusion_model.double_blocks):
-            layers.append(DoubleTransformerLayer(block, i, self.offloader_double, is_last=(i == num_double - 1)))
+            layers.append(DoubleTransformerLayer(block, i, self.offloader_double))
         layers.append(ConcatenateTxtImg(diffusion_model))
-        num_single = len(diffusion_model.single_blocks)
         for i, block in enumerate(diffusion_model.single_blocks):
-            layers.append(SingleTransformerLayer(block, i, self.offloader_single, is_last=(i == num_single - 1)))
+            layers.append(SingleTransformerLayer(block, i, self.offloader_single))
         layers.append(FinalLayer(diffusion_model))
         return layers
 
@@ -393,14 +391,11 @@ class InitialLayer(nn.Module):
 
 
 class DoubleTransformerLayer(nn.Module):
-    def __init__(self, layer, block_idx, offloader, is_last=False):
+    def __init__(self, layer, block_idx, offloader):
         super().__init__()
         self.layer = layer
         self.block_idx = block_idx
         self.offloader = offloader
-        # The single blocks have their own modulation: the last double block doesn't pass on its own (with pipeline
-        # parallelism, every float tensor sent to the next stage must get a gradient back).
-        self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
@@ -414,8 +409,6 @@ class DoubleTransformerLayer(nn.Module):
         img, txt = self.layer(img=img, txt=txt, vec=tmp_vec, pe=pe, attn_mask=attn_mask(key_mask))
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
-        if self.is_last:
-            return make_contiguous(img, txt, pe, txt_len, img_len, hw, key_mask, vec_orig)
         return make_contiguous(img, txt, pe, txt_len, img_len, hw, key_mask, vec_orig, *vec)
 
 
@@ -426,7 +419,8 @@ class ConcatenateTxtImg(nn.Module):
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        img, txt, pe, txt_len, img_len, hw, key_mask, vec_orig = inputs
+        # The double blocks' modulation (vec) ends here: the single blocks have their own.
+        img, txt, pe, txt_len, img_len, hw, key_mask, vec_orig, *_ = inputs
 
         img = torch.cat((txt, img), 1)
         mod_out, _ = self.single_stream_modulation(vec_orig)
@@ -436,14 +430,11 @@ class ConcatenateTxtImg(nn.Module):
 
 
 class SingleTransformerLayer(nn.Module):
-    def __init__(self, layer, block_idx, offloader, is_last=False):
+    def __init__(self, layer, block_idx, offloader):
         super().__init__()
         self.layer = layer
         self.block_idx = block_idx
         self.offloader = offloader
-        # The last block passes on only what the final layer uses: with pipeline parallelism, every float tensor sent
-        # to the next stage must get a gradient back.
-        self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
@@ -455,8 +446,6 @@ class SingleTransformerLayer(nn.Module):
         img = self.layer(img, vec=tmp_vec, pe=pe, attn_mask=attn_mask(key_mask))
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
-        if self.is_last:
-            return make_contiguous(img, txt_len, img_len, hw, vec_orig)
         return make_contiguous(img, pe, txt_len, img_len, hw, key_mask, vec_orig, *vec)
 
 
@@ -471,7 +460,7 @@ class FinalLayer(nn.Module):
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        img, txt_len, img_len, hw, vec_orig = inputs
+        img, pe, txt_len, img_len, hw, key_mask, vec_orig, *vec = inputs
 
         # The noisy image's tokens: after the text, before the references.
         img = img[:, txt_len.item():txt_len.item() + img_len.item(), ...]

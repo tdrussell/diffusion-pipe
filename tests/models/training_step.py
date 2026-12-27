@@ -1,4 +1,4 @@
-"""Model-agnostic helper: one training forward + backward pass without DeepSpeed."""
+"""Model-agnostic helper: one training forward + backward pass without a TrainEngine."""
 
 import contextlib
 
@@ -35,9 +35,8 @@ def _prepare_micro_batch(model, batch):
 
 
 def _load_micro_batch(micro_batch, device, checkpointing=False):
-    # The clone/detach/move PipelineEngine._exec_load_micro_batch does. With activation checkpointing (any function
-    # but DeepSpeed's own non-reentrant one, which train.py never uses), it also makes the first stage's floating-point
-    # inputs require grad.
+    # As utils.pipeline._load_micro_batch does. With activation checkpointing, it also makes the first stage's
+    # floating-point inputs require grad.
     features, label = micro_batch
     x = tuple(t.clone().detach().to(device).requires_grad_(checkpointing and t.is_floating_point()) for t in features)
     label = tuple(t.to(device).detach() for t in label)
@@ -45,15 +44,15 @@ def _load_micro_batch(micro_batch, device, checkpointing=False):
 
 
 def _range_call(layer):
-    # How PipelineModule.forward calls a layer when activation checkpointing is on (activation_checkpoint_interval=1):
-    # through exec_range_func, with the tuple unpacked into arguments and a single argument unwrapped.
+    # How StageModule.forward calls a layer when activation checkpointing is on:
+    # with the tuple unpacked into arguments and a single argument unwrapped.
     def call(*inputs):
         return layer(inputs[0] if len(inputs) == 1 else inputs)
     return call
 
 
 def run_training_step(model, batch, device='cuda', checkpoint_func=None):
-    """Run one forward and backward pass the way a single-stage DeepSpeed pipeline does.
+    """Run one forward and backward pass the way a single-stage TrainEngine does.
 
     batch is a collated batch dict, as the dataset produces it (the same thing prepare_inputs gets during
     training). The model's diffusion model must already be built and on `device`.
@@ -101,7 +100,7 @@ def run_micro_batch(model, micro_batch, device='cuda', checkpoint_func=None):
     """run_training_step on a micro-batch that has been through prepare_inputs already: a (features, label) pair of
     tuples of tensors, as utils.dataloader.TrainerDataLoader yields them.
 
-    With checkpoint_func (utils.pipeline.get_activation_checkpoint_func(config)), layers run the way PipelineModule
+    With checkpoint_func (utils.pipeline.get_activation_checkpoint_func(config)), layers run the way StageModule
     runs them with activation checkpointing: those whose class name is in model.checkpointable_layers under
     checkpoint_func, the others directly. At least one layer must be checkpointed; otherwise checkpointable_layers
     names no layer class and checkpointing silently does nothing.

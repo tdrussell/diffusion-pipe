@@ -27,9 +27,8 @@ steps after the resume. Logging only; training is unaffected. They could go into
 
 ## Audit utils/patches.py: which patches are still needed
 
-`apply_patches()` (called at the start of `train.py`) patches PEFT, torch inductor, and Chroma's training code
-(the DeepSpeed patches were removed when DeepSpeed was dropped). For each remaining patch, check whether the library
-versions we use now still need it, and drop or upstream what doesn't:
+`apply_patches()` (called at the start of `train.py`) patches PEFT, torch inductor, and Chroma's training code. For
+each patch, check whether the library versions we use now still need it, and drop or upstream what doesn't:
 - PEFT `_move_adapter_to_device_of_base_layer` (its comment suggests a PEFT PR),
 - inductor `copy_args_to_cpu_if_needed`,
 - the Chroma `DoubleStreamBlock` / `SingleStreamBlock` forwards (older copies of ComfyUI's, without in-place
@@ -50,10 +49,10 @@ comment saying why, and does a test fail when it stops working.
 
 ## FSDP2 as an optional alternative to pipeline parallelism
 
-DeepSpeed has been removed (`docs/design_docs/remove_deepspeed.md`), leaving pure-PyTorch DP + dynamic-shape 1F1B PP.
-Adding FSDP2 (`torch.distributed.fsdp.fully_shard`) as an opt-in mode for `pipeline_stages = 1` remains as a
-follow-up for large full fine-tuning runs on homogeneous multi-GPU nodes (zero pipeline bubble, sharded optimizer
-states and weights). Needs care around custom optimizers (`GenericOptim`, `AdamW8bitKahan`, `bitsandbytes`) and
+Training is pure-PyTorch DP + dynamic-shape 1F1B PP (`docs/design_docs/remove_deepspeed.md`). Adding FSDP2
+(`torch.distributed.fsdp.fully_shard`) as an opt-in mode for `pipeline_stages = 1` remains as a follow-up for large
+full fine-tuning runs on homogeneous multi-GPU nodes (zero pipeline bubble, sharded optimizer states and weights).
+Needs care around custom optimizers (`GenericOptim`, `AdamW8bitKahan`, `bitsandbytes`) and
 `DTensor` parameters.
 
 ## ComfyPipeline: keep_in_high_precision matches only a parameter's immediate module

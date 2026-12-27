@@ -913,8 +913,6 @@ class InitialLayer(nn.Module):
         t_embedding_B_T_D, adaln_lora_B_T_3D = self.t_embedder(timesteps_B_T)
         t_embedding_B_T_D = self.t_embedding_norm(t_embedding_B_T_D)
 
-        # Only pass what later layers use: with pipeline parallelism, every floating-point tensor sent to the next
-        # stage must receive a gradient there, or DeepSpeed fails in _exec_send_grads.
         outputs = make_contiguous(x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, t5_input_ids, attn_mask, t5_attn_mask, adaln_lora_B_T_3D, *sizes)
         return _enable_float_grads(outputs)
 

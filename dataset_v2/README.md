@@ -32,7 +32,7 @@ dataset.toml ─► config.py ─► scan.py ─► manifest          (per direc
 
 **Append-only stores.** A store (`store.py`) is a folder of large pack files plus a sorted Arrow index of `key → (pack, offset, length, w, h, frames, ...)`. Each writer appends to its own packs and periodically commits a small index *segment*. Rank 0 later merges the segments into the main index. Stores only grow, so caches for different configs over the same data (say 512 and 1024) live side by side; `--gc` removes unreferenced packs.
 
-**The spec is the only model coupling.** A model describes itself to this package with a `DatasetSpec` (`spec.py`): fingerprints, rounding multiples, framerate, `load_vae`/`encode_latents`, and one `TextEncoderSpec` per text encoder. The dataset code never imports `models/`, `utils/` or DeepSpeed. ComfyUI is imported lazily, only for video. A spec with `encode_latents=None` is a pixel-space model: caching only probes sizes, and training decodes source media on the fly.
+**The spec is the only model coupling.** A model describes itself to this package with a `DatasetSpec` (`spec.py`): fingerprints, rounding multiples, framerate, `load_vae`/`encode_latents`, and one `TextEncoderSpec` per text encoder. The dataset code never imports `models/` or `utils/`. ComfyUI is imported lazily, only for video. A spec with `encode_latents=None` is a pixel-space model: caching only probes sizes, and training decodes source media on the fly.
 
 **One preprocessing function.** `media.preprocess_item` (decode, EXIF transpose, crop and resize, frame resampling, audio, mask, refs) is used both by the caching media pass and by pixel-space training. Pixels are always `uint8 [3, F, H, W]`, images included (`F = 1`).
 

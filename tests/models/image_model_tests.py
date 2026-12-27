@@ -200,6 +200,12 @@ class ImageModelTests:
         loss = run_training_step(model, self.make_batch(with_mask=True), checkpoint_func=checkpoint_func)
 
         assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
+        if checkpointing == 'reentrant' and adapter == 'full':
+            # PyTorch's reentrant checkpointing backpropagates zeros for a layer's unused outputs.
+            for name, p in self.diffusion_model(model).named_parameters():
+                if name in self.unused_params and p.grad is not None:
+                    assert p.grad.count_nonzero() == 0, name
+                    p.grad = None
         self.check_trainable(model, adapter)
 
     @pytest.mark.parametrize('adapter', ['lora', 'full'])

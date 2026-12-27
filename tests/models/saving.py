@@ -2,8 +2,8 @@
 saved files.
 
 Saver collects the trainable (adapter) or all parameters from the pipeline model's layers by their `original_name`,
-converts them to save_dtype, and calls the model's save_adapter / save_model. Without DeepSpeed the pipeline model is
-a ModuleList of model.to_layers(): the same parameters PipelineModule holds with one stage.
+converts them to save_dtype, and calls the model's save_adapter / save_model. Here the pipeline model is a
+ModuleList of model.to_layers(): the same parameters StageModule holds with one stage.
 """
 
 from pathlib import Path
@@ -21,7 +21,7 @@ _ENGINE = SimpleNamespace(grid=ProcessGrid(num_stages=1, world_size=1, rank=0))
 
 
 def _layer_modules(model):
-    # to_layers() can include plain functions (PipelineModule takes them); they have no parameters.
+    # to_layers() can include plain functions (StageModule takes them); they have no parameters.
     return nn.ModuleList([layer for layer in model.to_layers() if isinstance(layer, nn.Module)])
 
 

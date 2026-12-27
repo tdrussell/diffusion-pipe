@@ -117,9 +117,8 @@ class HunyuanVideoPipeline(ComfyPipeline):
         num_double = len(diffusion_model.double_blocks)
         for i, block in enumerate(diffusion_model.double_blocks):
             layers.append(DoubleBlock(block, i, self.offloader_double, is_last=(i == num_double - 1)))
-        num_single = len(diffusion_model.single_blocks)
         for i, block in enumerate(diffusion_model.single_blocks):
-            layers.append(SingleBlock(block, i, self.offloader_single, is_last=(i == num_single - 1)))
+            layers.append(SingleBlock(block, i, self.offloader_single))
         layers.append(FinalLayer(diffusion_model))
         return layers
 
@@ -320,8 +319,7 @@ class InitialLayer(nn.Module):
         pe = self.pe_embedder(torch.cat((txt_ids, img_ids), dim=1))
         pe.requires_grad_(True)
 
-        # Boolean, so that pipeline parallelism doesn't need a gradient for it; the same attention weights as
-        # ComfyUI's additive mask.
+        # Boolean; the same attention weights as ComfyUI's additive mask.
         attn_mask = torch.ones((bs, 1, 1, txt.shape[1] + img.shape[1]), dtype=torch.bool, device=img.device)
         attn_mask[:, 0, 0, :txt.shape[1]] = txt_mask.bool()
 
@@ -351,14 +349,11 @@ class DoubleBlock(nn.Module):
 
 
 class SingleBlock(nn.Module):
-    def __init__(self, block, block_idx, offloader, is_last=False):
+    def __init__(self, block, block_idx, offloader):
         super().__init__()
         self.block = block
         self.block_idx = block_idx
         self.offloader = offloader
-        # The last block passes on only what the final layer uses: with pipeline parallelism, every float tensor sent
-        # to the next stage must get a gradient back.
-        self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
@@ -368,8 +363,6 @@ class SingleBlock(nn.Module):
         x = self.block(x, vec=vec, pe=pe, attn_mask=attn_mask)
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
-        if self.is_last:
-            return make_contiguous(x, vec, txt_len, initial_shape)
         return make_contiguous(x, vec, pe, attn_mask, txt_len, initial_shape)
 
 
@@ -384,7 +377,7 @@ class FinalLayer(nn.Module):
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        x, vec, txt_len, initial_shape = inputs
+        x, vec, pe, attn_mask, txt_len, initial_shape = inputs
         img = x[:, txt_len.item():]
         initial_shape = initial_shape.tolist()
         img = self.final_layer(img, vec, modulation_dims=None)  # (N, T, patch_size ** 2 * out_channels)

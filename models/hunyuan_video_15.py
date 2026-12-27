@@ -107,9 +107,8 @@ class HunyuanVideo15Pipeline(ComfyPipeline):
     def to_layers(self):
         diffusion_model = self.diffusion_model
         layers = [InitialLayer(diffusion_model)]
-        num_blocks = len(diffusion_model.double_blocks)
         for i, block in enumerate(diffusion_model.double_blocks):
-            layers.append(TransformerLayer(block, i, self.offloader, is_last=(i == num_blocks - 1)))
+            layers.append(TransformerLayer(block, i, self.offloader))
         layers.append(FinalLayer(diffusion_model))
         return layers
 
@@ -301,8 +300,8 @@ class InitialLayer(nn.Module):
         pe = self.pe_embedder(torch.cat((txt_ids, img_ids), dim=1))
         pe.requires_grad_(True)
 
-        # Boolean, so that pipeline parallelism doesn't need a gradient for it. ComfyUI encodes one prompt, unpadded,
-        # without a mask; masking the padding gives the same attention for the caption's tokens.
+        # ComfyUI encodes one prompt, unpadded, without a mask; masking the padding gives the same attention for the
+        # caption's tokens.
         attn_mask = torch.ones((bs, 1, 1, txt.shape[1] + img.shape[1]), dtype=torch.bool, device=img.device)
         attn_mask[:, 0, 0, :txt.shape[1]] = txt_mask.bool()
 
@@ -310,14 +309,11 @@ class InitialLayer(nn.Module):
 
 
 class TransformerLayer(nn.Module):
-    def __init__(self, layer, block_idx, offloader, is_last=False):
+    def __init__(self, layer, block_idx, offloader):
         super().__init__()
         self.layer = layer
         self.block_idx = block_idx
         self.offloader = offloader
-        # The last block passes on only what the final layer uses: with pipeline parallelism, every float tensor sent
-        # to the next stage must get a gradient back.
-        self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
@@ -327,8 +323,6 @@ class TransformerLayer(nn.Module):
         img, txt = self.layer(img=img, txt=txt, vec=vec, pe=pe, attn_mask=attn_mask, modulation_dims_img=None, modulation_dims_txt=None)
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
-        if self.is_last:
-            return make_contiguous(img, vec, initial_shape)
         return make_contiguous(img, txt, vec, pe, attn_mask, initial_shape)
 
 
@@ -344,7 +338,7 @@ class FinalLayer(nn.Module):
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     @torch.compiler.disable
     def forward(self, inputs):
-        img, vec, initial_shape = inputs
+        img, txt, vec, pe, attn_mask, initial_shape = inputs
         initial_shape = initial_shape.tolist()
         img = self.final_layer(img, vec, modulation_dims=None)  # (N, T, patch_size ** 2 * out_channels)
 

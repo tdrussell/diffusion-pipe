@@ -82,9 +82,8 @@ class Krea2Pipeline(ComfyPipeline):
     def to_layers(self):
         diffusion_model = self.diffusion_model
         layers = [InitialLayer(diffusion_model)]
-        num_blocks = len(diffusion_model.blocks)
         for i, block in enumerate(diffusion_model.blocks):
-            layers.append(TransformerLayer(block, i, self.offloader, is_last=(i == num_blocks - 1)))
+            layers.append(TransformerLayer(block, i, self.offloader))
         layers.append(FinalLayer(diffusion_model))
         return layers
 
@@ -250,12 +249,11 @@ class InitialLayer(nn.Module):
 
 
 class TransformerLayer(nn.Module):
-    def __init__(self, layer, block_idx, offloader, is_last=False):
+    def __init__(self, layer, block_idx, offloader):
         super().__init__()
         self.layer = layer
         self.block_idx = block_idx
         self.offloader = offloader
-        self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
@@ -265,10 +263,6 @@ class TransformerLayer(nn.Module):
         combined = self.layer(combined, tvec, freqs, attention_mask)
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
-        if self.is_last:
-            # Only what FinalLayer uses. With pipeline parallelism, a float tensor the next stage ignores (tvec,
-            # freqs) gets no gradient, which crashes DeepSpeed.
-            return make_contiguous(combined, t, sizes)
         return make_contiguous(combined, t, tvec, freqs, attention_mask, sizes)
 
 
@@ -284,7 +278,7 @@ class FinalLayer(nn.Module):
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     @torch.compiler.disable
     def forward(self, inputs):
-        combined, t, sizes = inputs
+        combined, t, tvec, freqs, attention_mask, sizes = inputs
         txtlen, imglen, h_, w_, H_orig, W_orig, b5, t5 = sizes
         final = self.last(combined, t)
         out = final[:, txtlen:txtlen + imglen, :]

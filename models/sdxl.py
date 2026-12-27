@@ -677,9 +677,8 @@ class SDXLPipeline(BasePipeline):
         for i, block in enumerate(unet.up_blocks):
             is_final_block = i == len(unet.up_blocks) - 1
             layers.extend(UnetUpBlockLayer(block, is_final_block).to_layers())
-        # With pipeline parallelism, every float tensor sent to the next stage must get a gradient back: stop passing
-        # the text after the last cross-attention, and the time embedding after the last resnet (the final layer uses
-        # neither).
+        # Stop passing the text after the last cross-attention, and the time embedding after the last resnet: the final
+        # layer uses neither.
         inner = layers[1:]
         last_attn = max(i for i, layer in enumerate(inner) if getattr(layer, 'attn', None) is not None)
         last_resnet = max(i for i, layer in enumerate(inner) if getattr(layer, 'resnet', None) is not None)

@@ -10,7 +10,7 @@ No weight files are needed. Both are image models, so latents always have 1 fram
   and what prepare_inputs consumes must agree.
 - test_spec_pickles: the spec of a freshly built model pickles, as cache_dataset.py needs.
 - test_dataset_path: a two-image dataset cached with the spec, loaded by TrainingDataset and TrainerDataLoader as
-  train.py does, then a training step on each micro-batch. Everything but DeepSpeed and the spawned processes.
+  train.py does, then a training step on each micro-batch. Everything but TrainEngine and the spawned processes.
 - test_free_ar_*: micro-batches of differently sized images (aspect-ratio bucketing off). They must give the same
   predictions, loss and gradients as training on each image alone.
 - test_adapter_saving / test_full_model_saving: saving through utils.saver.Saver gives the expected keys, values and
@@ -213,8 +213,8 @@ def test_training_step_from_encoders(variant, cache_text_embeddings):
     else:
         assert model.get_text_encoders() == []
         assert 'prompt_embeds' not in batch
-        # The text encoder runs inside the first pipeline layer. DeepSpeed moves it to the GPU with the rest of
-        # the PipelineModule; here we do it ourselves.
+        # The text encoder runs inside the first pipeline layer. Training moves it to the GPU with the rest of
+        # the StageModule; here we do it ourselves.
         model.text_encoder.to('cuda')
 
     loss = run_training_step(model, batch)
@@ -251,7 +251,7 @@ def test_dataset_path(tmp_path, variant, cache_text_embeddings):
     assert model._vae is None
     assert (model._text_encoder is None) == cache_text_embeddings
     if not cache_text_embeddings:
-        model.text_encoder.to('cuda')   # runs inside the first layer; DeepSpeed would move it with the PipelineModule
+        model.text_encoder.to('cuda')   # runs inside the first layer; training moves it with the StageModule
 
     masked = []
     for _ in range(2):

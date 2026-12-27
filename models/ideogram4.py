@@ -64,9 +64,8 @@ class Ideogram4Pipeline(ComfyPipeline):
     def to_layers(self):
         diffusion_model = self.diffusion_model
         layers = [InitialLayer(diffusion_model)]
-        num_blocks = len(diffusion_model.layers)
         for i, block in enumerate(diffusion_model.layers):
-            layers.append(TransformerLayer(block, i, self.offloader, is_last=(i == num_blocks - 1)))
+            layers.append(TransformerLayer(block, i, self.offloader))
         layers.append(FinalLayer(diffusion_model))
         return layers
 
@@ -255,12 +254,11 @@ class InitialLayer(nn.Module):
 
 
 class TransformerLayer(nn.Module):
-    def __init__(self, layer, block_idx, offloader, is_last=False):
+    def __init__(self, layer, block_idx, offloader):
         super().__init__()
         self.layer = layer
         self.block_idx = block_idx
         self.offloader = offloader
-        self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
@@ -271,10 +269,6 @@ class TransformerLayer(nn.Module):
         h = self.layer(h, float_mask, freqs_cis, adaln_input)
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
-        if self.is_last:
-            # Only what FinalLayer uses. With pipeline parallelism, a float tensor the next stage ignores (attn_mask,
-            # freqs_cis) gets no gradient, which crashes DeepSpeed.
-            return make_contiguous(h, adaln_input, sizes)
         return make_contiguous(h, attn_mask, adaln_input, sizes, freqs_cis)
 
 
@@ -288,7 +282,7 @@ class FinalLayer(nn.Module):
         return getattr(self.model[0], name)
 
     def forward(self, inputs):
-        h, adaln_input, sizes = inputs
+        h, attn_mask, adaln_input, sizes, freqs_cis = inputs
         out = self.final_layer(h, adaln_input)
         L_text, gh, gw = sizes
         out = -self._tokens_to_img(out[:, L_text:], gh, gw)

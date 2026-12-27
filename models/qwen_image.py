@@ -168,9 +168,8 @@ class QwenImagePipeline(ComfyPipeline):
     def to_layers(self):
         diffusion_model = self.diffusion_model
         layers = [InitialLayer(diffusion_model)]
-        num_blocks = len(diffusion_model.transformer_blocks)
         for i, block in enumerate(diffusion_model.transformer_blocks):
-            layers.append(TransformerLayer(block, i, self.offloader, is_last=(i == num_blocks - 1)))
+            layers.append(TransformerLayer(block, i, self.offloader))
         layers.append(FinalLayer(diffusion_model))
         return layers
 
@@ -379,14 +378,11 @@ class InitialLayer(nn.Module):
 
 
 class TransformerLayer(nn.Module):
-    def __init__(self, block, block_idx, offloader, is_last=False):
+    def __init__(self, block, block_idx, offloader):
         super().__init__()
         self.block = block
         self.block_idx = block_idx
         self.offloader = offloader
-        # The last block passes on only what the final layer uses: with pipeline parallelism, every float tensor sent
-        # to the next stage must get a gradient back.
-        self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
@@ -405,8 +401,6 @@ class TransformerLayer(nn.Module):
         )
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
-        if self.is_last:
-            return make_contiguous(hidden_states, temb, n_img, timestep_zero_index, shape)
         return make_contiguous(hidden_states, encoder_hidden_states, temb, pe, key_mask, n_img, timestep_zero_index, shape)
 
 
@@ -422,7 +416,7 @@ class FinalLayer(nn.Module):
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        hidden_states, temb, n_img, timestep_zero_index, shape = inputs
+        hidden_states, encoder_hidden_states, temb, pe, key_mask, n_img, timestep_zero_index, shape = inputs
         if timestep_zero_index.item() >= 0:
             temb = temb.chunk(2, dim=0)[0]
         # Only the image's tokens (ComfyUI projects all, then keeps these; per token, so the same).

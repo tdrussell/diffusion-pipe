@@ -244,7 +244,8 @@ class MinimaxH3Pipeline(ComfyPipeline):
 
         self.cfg = self.model_config.get('cfg', 1.0)
         if self.cfg > 1:
-            # The unconditional branch runs without grad, but tensors passed between pipeline stages must get one.
+            # Untested with pipeline parallelism, which also wouldn't send the no_backward marks on the unconditional
+            # branch's tensors (see InitialLayer) to the next stage.
             assert self.config.get('pipeline_stages', 1) == 1, 'CFG training requires pipeline_stages=1'
         # CFG-augmented training needs the empty caption's text embeddings (utils/dataloader.py adds them).
         self.uses_uncond_text = self.cfg > 1
@@ -336,9 +337,8 @@ class MinimaxH3Pipeline(ComfyPipeline):
     def to_layers(self):
         diffusion_model = self.diffusion_model
         layers = [InitialLayer(diffusion_model)]
-        n = len(diffusion_model.blocks)
         for i, block in enumerate(diffusion_model.blocks):
-            layers.append(TransformerLayer(block, i, self.offloader, is_last=i == n - 1))
+            layers.append(TransformerLayer(block, i, self.offloader))
         layers.append(FinalLayer(diffusion_model, self.cfg))
         return layers
 
@@ -626,8 +626,7 @@ class InitialLayer(nn.Module):
         lengths = lengths.tolist()
         text = self.text_states(context.to(dtype), lengths)
         h, rope, mask, bounds = self.pack(video_embed, audio_embed, audio_valid, text, lengths, (latent_t, lat_h, lat_w))
-        # The sigmas as int32 bits: only the final layer uses them (PDD heads), and float tensors passed between pipeline
-        # stages must get a gradient.
+        # The sigmas as int32 bits: only the final layer uses them (PDD heads), and nothing needs their gradient.
         sigma_bits = sigma.contiguous().view(torch.int32)
         shape = torch.tensor([latent_t, lat_h, lat_w, audio_t], dtype=torch.int32, device=h.device)
         outputs = [h, t_emb, rope, _empty_if_none(mask, h.device), bounds, sigma_bits, shape]
@@ -650,12 +649,11 @@ class InitialLayer(nn.Module):
 
 
 class TransformerLayer(nn.Module):
-    def __init__(self, block, block_idx, offloader, is_last):
+    def __init__(self, block, block_idx, offloader):
         super().__init__()
         self.block = block
         self.block_idx = block_idx
         self.offloader = offloader
-        self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
@@ -675,9 +673,6 @@ class TransformerLayer(nn.Module):
             uncond = [h_u, rope_u, mask_u, bounds_u]
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
-        if self.is_last:
-            # Only what the final layer uses (pipeline parallelism).
-            return make_contiguous(h, t_emb, bounds, sigma_bits, shape, *([uncond[0], uncond[3]] if uncond else []))
         return make_contiguous(h, t_emb, rope, mask, bounds, sigma_bits, shape, *uncond)
 
 
@@ -737,13 +732,13 @@ class FinalLayer(nn.Module):
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     @torch.compiler.disable
     def forward(self, inputs):
-        h, t_emb, bounds, sigma_bits, shape, *uncond = inputs
+        h, t_emb, rope, mask, bounds, sigma_bits, shape, *uncond = inputs
         head_weights = self.head_weights(sigma_bits.view(torch.float32))
         video_out, audio_out = self.output(h, t_emb, bounds, head_weights, shape)
 
         if uncond:
             assert self.cfg > 1
-            h_u, bounds_u = uncond
+            h_u, rope_u, mask_u, bounds_u = uncond
             with torch.no_grad():
                 video_u, audio_u = self.output(h_u, t_emb, bounds_u, head_weights, shape)
             # "Raw" velocity from the guidance-distilled output and its own uncond (the CFG equation rearranged), so the

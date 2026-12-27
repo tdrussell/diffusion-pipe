@@ -76,9 +76,8 @@ class ZImagePipeline(ComfyPipeline):
     def to_layers(self):
         diffusion_model = self.diffusion_model
         layers = [InitialLayer(diffusion_model)]
-        num_blocks = len(diffusion_model.layers)
         for i, block in enumerate(diffusion_model.layers):
-            layers.append(TransformerLayer(block, i, self.offloader, is_last=(i == num_blocks - 1)))
+            layers.append(TransformerLayer(block, i, self.offloader))
         layers.append(FinalLayer(diffusion_model))
         return layers
 
@@ -265,12 +264,11 @@ class InitialLayer(nn.Module):
 
 
 class TransformerLayer(nn.Module):
-    def __init__(self, layer, block_idx, offloader, is_last=False):
+    def __init__(self, layer, block_idx, offloader):
         super().__init__()
         self.layer = layer
         self.block_idx = block_idx
         self.offloader = offloader
-        self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
@@ -280,10 +278,6 @@ class TransformerLayer(nn.Module):
         x = self.layer(x, mask, freqs_cis, adaln_input)
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
-        if self.is_last:
-            # Only what FinalLayer uses. With pipeline parallelism, a float tensor the next stage ignores (freqs_cis)
-            # gets no gradient, which crashes DeepSpeed.
-            return make_contiguous(x, adaln_input, img_size, cap_size)
         return make_contiguous(x, mask, freqs_cis, adaln_input, img_size, cap_size)
 
 
@@ -299,7 +293,7 @@ class FinalLayer(nn.Module):
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     @torch.compiler.disable
     def forward(self, inputs):
-        x, adaln_input, img_size, cap_size = inputs
+        x, mask, freqs_cis, adaln_input, img_size, cap_size = inputs
         img_size = [(row[0].item(), row[1].item()) for row in img_size]
         cap_size = [row.item() for row in cap_size]
         x = self.final_layer(x, adaln_input)

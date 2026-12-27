@@ -216,9 +216,8 @@ class WanPipeline(ComfyPipeline):
     def to_layers(self):
         diffusion_model = self.diffusion_model
         layers = [InitialLayer(diffusion_model)]
-        num_blocks = len(diffusion_model.blocks)
         for i, block in enumerate(diffusion_model.blocks):
-            layers.append(TransformerLayer(block, i, self.offloader, is_last=(i == num_blocks - 1)))
+            layers.append(TransformerLayer(block, i, self.offloader))
         layers.append(FinalLayer(diffusion_model))
         return layers
 
@@ -414,14 +413,11 @@ class InitialLayer(nn.Module):
 
 
 class TransformerLayer(nn.Module):
-    def __init__(self, block, block_idx, offloader, is_last=False):
+    def __init__(self, block, block_idx, offloader):
         super().__init__()
         self.block = block
         self.block_idx = block_idx
         self.offloader = offloader
-        # The last block passes on only what the final layer uses: with pipeline parallelism, every float tensor sent
-        # to the next stage must get a gradient back.
-        self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
@@ -431,8 +427,6 @@ class TransformerLayer(nn.Module):
         x = self.block(x, e=e0, freqs=freqs, context=context, context_img_len=int(context_img_len.item()) or None)
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
-        if self.is_last:
-            return make_contiguous(x, e, grid_sizes)
         return make_contiguous(x, e, e0, freqs, context, grid_sizes, context_img_len)
 
 
@@ -447,6 +441,6 @@ class FinalLayer(nn.Module):
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        x, e, grid_sizes = inputs
+        x, e, e0, freqs, context, grid_sizes, context_img_len = inputs
         x = self.head(x, e)
         return self.unpatchify(x, grid_sizes.tolist())

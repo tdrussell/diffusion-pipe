@@ -1,4 +1,4 @@
-"""Model-agnostic helpers: the model's DatasetSpec through dataset_v2 caching and loading, without DeepSpeed."""
+"""Model-agnostic helpers: the model's DatasetSpec through dataset_v2 caching and loading, without a TrainEngine."""
 
 import pickle
 from types import SimpleNamespace
@@ -14,7 +14,7 @@ from dataset_v2.spec import LatentEncodeBatch, TextEncodeBatch, without_callable
 from dataset_v2.training_dataset import TrainingDataset, collate
 from utils.dataloader import TrainerDataLoader
 
-# What TrainerDataLoader needs of the DeepSpeed engine: without pipeline parallelism, no target broadcast.
+# What TrainerDataLoader needs of the ProcessGrid: without pipeline parallelism, no target broadcast.
 NO_PIPELINE_ENGINE = SimpleNamespace(is_pipe_parallel=False)
 
 

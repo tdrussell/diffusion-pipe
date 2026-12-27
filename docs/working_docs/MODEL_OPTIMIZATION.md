@@ -50,7 +50,7 @@ Measured on Qwen-Image-2.1 with torch 2.13. No other model has been checked for 
   per forward pass, and with activation checkpointing there are two forward passes per step. One weight dequantization
   per layer in the backward pass is normal.
 - **Hitting the recompile limit.** After 8 variants of a function (`torch._dynamo.config.recompile_limit`), dynamo runs
-  any new variant uncompiled, with only a warning. Python values that differ per block (`block_idx`, `is_last`) become
+  any new variant uncompiled, with only a warning. Python values that differ per block (such as `block_idx`) become
   guards, so each block can use up a variant. With `block_idx`, blocks 8 and up all ran uncompiled.
 - **Reading GPU tensor values in a block** (`.item()`, `.tolist()`, unpacking a `sizes` tensor). Each read is a GPU sync
   and a graph break. If a length is already some tensor's dimension, take it from the shape. Otherwise, read it once in
@@ -64,16 +64,17 @@ Measured on Qwen-Image-2.1 with torch 2.13. No other model has been checked for 
   Qwen-Image-2.1 sends their bits as int32 (`pe.view(torch.int32)`, viewed back in the block), because the stage
   boundary test then required a gradient for every float tensor sent. It no longer does: a float tensor without
   `requires_grad` should work.
-- **`is_last` flags on blocks.** Most models' last block drops the tensors the final layer doesn't use, which DeepSpeed
-  needed. `TrainEngine` doesn't, and the flag doubles the compiled variants. Cosmos-Predict2 / Anima dropped it
-  (`67533b7`), which stopped them hitting the recompile limit.
+- **Blocks that differ from the others**, such as a last block that drops the tensors the final layer doesn't use. The
+  flag doubles the compiled variants, and nothing needs it: a stage may ignore tensors it is sent. Removing it stopped
+  Cosmos-Predict2 / Anima hitting the recompile limit (`67533b7`). Only HunyuanVideo's double blocks still have one
+  (`is_last`): the last joins text and image into one sequence. A separate layer for that would shift the later layers'
+  indices, which are part of the parameter names in training checkpoints, so existing ones couldn't be resumed.
 
 ### Structuring a block for torch.compile
 
 - Compile only the computation all blocks share. Qwen-Image-2.1's `TransformerLayer` overrides `compile()` for this, and
-  leaves `block_idx`, `is_last` and the offloader calls in the uncompiled `forward()`. Result: 1 graph for 32 blocks.
-  This doesn't apply to `activation_checkpointing = 'selective'`: `SelectiveCheckpointLayer` compiles the whole layer,
-  so `is_last` still doubles the variants.
+  leaves `block_idx` and the offloader calls in the uncompiled `forward()`. Result: 1 graph for 32 blocks.
+  This doesn't apply to `activation_checkpointing = 'selective'`: `SelectiveCheckpointLayer` compiles the whole layer.
 - **Call the block through its `__call__`**, not a function that takes the block. Block swapping relies on the block's
   backward hooks, which otherwise never fire. See `_forward` in `qwen_image21.py` and `_dit_block_forward` in
   `minimax_h3.py`.

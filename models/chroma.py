@@ -371,8 +371,7 @@ class ChromaPipeline(BasePipeline):
             layers.append(TransformerWrapper(block, i, self.offloader_double))
         layers.append(concatenate_hidden_states)
         for i, block in enumerate(transformer.single_blocks):
-            is_last = i == len(transformer.single_blocks) - 1
-            layers.append(SingleTransformerWrapper(block, i, self.offloader_single, is_last=is_last))
+            layers.append(SingleTransformerWrapper(block, i, self.offloader_single))
         layers.append(FinalLayer(transformer))
         return layers
 
@@ -543,19 +542,17 @@ class TransformerWrapper(nn.Module):
 def concatenate_hidden_states(inputs):
     img, txt, pe, mod_vectors, txt_img_mask = inputs
     img = torch.cat((txt, img), 1)
-    # From here on only the text length is needed. With pipeline parallelism, a float tensor that later layers only
-    # pass along gets no gradient, which crashes DeepSpeed.
+    # From here on only the text length is needed.
     txt_len = torch.tensor(txt.shape[1], device=img.device)
     return make_contiguous(img, txt_len, pe, mod_vectors, txt_img_mask)
 
 
 class SingleTransformerWrapper(nn.Module):
-    def __init__(self, block, idx, offloader, is_last=False):
+    def __init__(self, block, idx, offloader):
         super().__init__()
         self.block = block
         self.idx = idx
         self.offloader = offloader
-        self.is_last = is_last
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
@@ -568,9 +565,6 @@ class SingleTransformerWrapper(nn.Module):
 
         self.offloader.submit_move_blocks_forward(self.idx)
 
-        if self.is_last:
-            # Only what FinalLayer uses (it ignores pe, which would get no gradient).
-            return make_contiguous(img, txt_len, mod_vectors)
         return make_contiguous(img, txt_len, pe, mod_vectors, txt_img_mask)
 
     @torch.compiler.disable
@@ -595,7 +589,7 @@ class FinalLayer(nn.Module):
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        img, txt_len, mod_vectors = inputs
+        img, txt_len, pe, mod_vectors, txt_img_mask = inputs
         img = img[:, txt_len.item() :, ...]
         final_mod_spec = modulation_distribute_dict["final_layer.adaLN_modulation.1"]
         final_mod = [mod_vectors[:, s, :] for s in final_mod_spec]

@@ -41,7 +41,7 @@ Models supported: SDXL, Flux, HunyuanVideo (t2v), Lumina Image 2.0, Wan2.1 (t2v 
   - Support Ernie-Image.
 
 ## Windows support
-Training is developed and tested on Linux. DeepSpeed is no longer required (single-GPU training runs with plain `python train.py`), so native Windows may work for single-GPU runs, though it is untested; WSL 2 remains the recommended path on Windows, especially for multi-GPU training.
+Training is developed and tested on Linux. Single-GPU training runs with plain `python train.py`, so native Windows may work for it, though it is untested; WSL 2 remains the recommended path on Windows, especially for multi-GPU training.
 
 ## Installing
 Clone the repository:
