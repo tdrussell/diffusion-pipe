@@ -19,6 +19,7 @@
 |HunyuanVideo-1.5|✅    |✅              |✅                |
 |Flux 2          |✅    |✅              |✅                |
 |Anima           |✅    |✅              |✅                |
+|Ernie-Image     |✅    |✅              |✅                |
 |LTX 2.3         |✅    |❌              |✅                |
 |Ideogram4       |✅    |✅              |✅                |
 |Krea 2          |✅    |✅              |✅                |
