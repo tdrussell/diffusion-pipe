@@ -45,6 +45,3 @@ class TestAuraFlow(ImageModelTests):
 
     def encoders_loaded(self, model):
         return model.diffusers_pipeline.vae is not None or model.diffusers_pipeline.text_encoder is not None
-
-    def encoder_modules(self, model):
-        return [model.vae, model.text_encoder]

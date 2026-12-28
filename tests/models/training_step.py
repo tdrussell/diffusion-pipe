@@ -16,6 +16,9 @@ CHECKPOINT_CONFIGS = {
     'reentrant': {'activation_checkpointing': True, 'reentrant_activation_checkpointing': True},
     'unsloth': {'activation_checkpointing': 'unsloth', 'reentrant_activation_checkpointing': True},
 }
+# (adapter, mode) to test. The reentrant ones (unsloth is too) give a layer gradients only if an input of it requires
+# grad, which is least likely with a LoRA: most parameters are frozen.
+CHECKPOINTING_CASES = [('full', 'non_reentrant'), ('lora', 'reentrant'), ('lora', 'unsloth')]
 
 
 def _check_layer_output(i, layer, output):

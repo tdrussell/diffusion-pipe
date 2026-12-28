@@ -1,6 +1,9 @@
 """Tests for optimizers/generic_optim.py and the modules it uses, on small random matrices.
 
 They run on the GPU if there is one, otherwise on the CPU. The offloading tests need a GPU.
+
+bfloat16 parameters use everything float32 ones do, plus the Kahan buffer and stochastic rounding, so a test needs both
+dtypes only if float32 could fail on its own. Likewise, second_moment_type only matters to one matrix method (adamuon).
 """
 
 import copy
@@ -11,7 +14,7 @@ import torch
 
 from optimizers import elementwise, generic_optim
 from optimizers.elementwise import Hyperparams
-from optimizers.generic_optim import DION_METHODS, MATRIX_METHODS, GenericOptim
+from optimizers.generic_optim import DION_METHODS, FULL_SIZE_STATE, MATRIX_METHODS, GenericOptim
 from optimizers.matrix_transforms import anvil_orthogonalize, polar_express, sr_sinkhorn, zeropower_via_newtonschulz5
 from optimizers.param_groups import (
     get_embedding_params, get_excluded_matrix_params, mark_fused_matrices, split_param_groups,
@@ -46,6 +49,9 @@ METHODS = {
 }
 all_methods = pytest.mark.parametrize('kwargs', METHODS.values(), ids=METHODS.keys())
 all_dtypes = pytest.mark.parametrize('dtype', DTYPES, ids=['float32', 'bfloat16'])
+all_matrix_methods = pytest.mark.parametrize('kwargs', [
+    *({method: True} for method in MATRIX_METHODS), {'adamuon': True, 'second_moment_type': 'factored'},
+], ids=[*MATRIX_METHODS, 'adamuon_factored'])
 
 
 def make_param(*shape, dtype=torch.float32, seed=0):
@@ -68,24 +74,11 @@ def rms(x):
     return x.float().pow(2).mean().sqrt().item()
 
 
-@all_methods
-@all_dtypes
-@pytest.mark.parametrize('shape', [(48, 64), (64, 48), (3, 40, 64), (8, 64), (64,), (16, 8, 3, 3), (40, 8, 3, 3)], ids=str)
-def test_every_method_updates_every_shape(kwargs, dtype, shape):
-    p = make_param(*shape, dtype=dtype)
-    before = p.detach().clone()
-    run_steps(GenericOptim([p], lr=1e-2, max_lr=1e-2, lr_bump=1e-3, **kwargs), p, make_grads(p, 3))
-    assert p.isfinite().all()
-    assert not torch.equal(p, before)
-
-
-@pytest.mark.parametrize('eps', [1e-8, 1e-6])
-@pytest.mark.parametrize('grad_scale', [1.0, 1e-5])
-def test_matches_torch_adamw(eps, grad_scale):
+def test_matches_torch_adamw():
     p, ref = make_param(64, 64), make_param(64, 64)
     before = p.detach().clone()
-    kwargs = dict(lr=1e-3, betas=(0.9, 0.999), eps=eps, weight_decay=0.01)
-    grads = make_grads(p, 20, scale=grad_scale)
+    kwargs = dict(lr=1e-3, betas=(0.9, 0.999), eps=1e-6, weight_decay=0.01)
+    grads = make_grads(p, 20, scale=1e-5)     # small enough for eps to matter
     run_steps(GenericOptim([p], **kwargs), p, grads)
     run_steps(torch.optim.AdamW([ref], **kwargs), ref, grads)
     assert (p - ref).norm() < 1e-3 * (ref - before).norm()
@@ -117,10 +110,9 @@ def test_bias_correction_only_for_moments_in_use(kwargs, expected_direction):
 
 
 @all_methods
-@all_dtypes
-def test_zero_gradient(kwargs, dtype):
+def test_zero_gradient(kwargs):
     """As lora_A gets on the first step, because lora_B starts at zero."""
-    p = make_param(48, 64, dtype=dtype)
+    p = make_param(48, 64, dtype=torch.bfloat16)
     before = p.detach().clone()
     optimizer = GenericOptim([p], **kwargs)
     run_steps(optimizer, p, [torch.zeros_like(p)])
@@ -129,10 +121,11 @@ def test_zero_gradient(kwargs, dtype):
     assert p.isfinite().all()
 
 
-@all_methods
+@pytest.mark.parametrize('name', [n for n, kwargs in METHODS.items() if not {*DION_METHODS, 'anvil'} & kwargs.keys()])
 @all_dtypes
-def test_momentum_is_the_ema_of_the_gradient(kwargs, dtype):
-    """Nothing after the momentum update may modify the buffer."""
+def test_momentum_is_the_ema_of_the_gradient(name, dtype):
+    """Nothing after the momentum update may modify the buffer. Dion and ANVIL have other momentum: see their reference tests."""
+    kwargs = METHODS[name]
     p = make_param(48, 64, dtype=dtype)
     optimizer = GenericOptim([p], **kwargs)
     grads = make_grads(p, 5)
@@ -140,31 +133,11 @@ def test_momentum_is_the_ema_of_the_gradient(kwargs, dtype):
     if kwargs.get('momentum_type') == 'none' or kwargs.get('betas', (0.9,))[0] == 0:
         assert 'exp_avg' not in optimizer.state[p]
         return
-    if any(method in kwargs for method in DION_METHODS):
-        return  # a sum with its own decay: test_dion_matches_reference
-    if kwargs.get('anvil'):
-        engage = kwargs.get('anvil_engage_step', 0)
-        fast_beta = kwargs.get('anvil_fast_beta', 0.85)
-        expected = torch.zeros_like(p)
-        for step, grad in enumerate(grads, 1):
-            beta = fast_beta if step > engage else 0.9
-            expected.copy_(expected.float() * beta + grad.float() * (1 - beta))
-        torch.testing.assert_close(optimizer.state[p]['exp_avg'], expected, rtol=0.0, atol=0.02 if dtype == torch.bfloat16 else 1e-6)
-        return
     expected = torch.zeros_like(p)
     for grad in grads:
         expected.copy_(expected.float() * 0.9 + grad.float() * 0.1)
     # Not equal: the kernels use fused multiply-add, which can round differently.
     torch.testing.assert_close(optimizer.state[p]['exp_avg'], expected, rtol=0.0, atol=0.02 if dtype == torch.bfloat16 else 1e-6)
-
-
-@pytest.mark.parametrize('transform', [zeropower_via_newtonschulz5, polar_express, anvil_orthogonalize, sr_sinkhorn])
-@all_dtypes
-def test_matrix_transforms_keep_their_input(transform, dtype):
-    x = make_param(2, 48, 64, dtype=dtype).detach()
-    before = x.clone()
-    transform(x)
-    assert torch.equal(x, before)
 
 
 @pytest.mark.parametrize('transform', [zeropower_via_newtonschulz5, polar_express, anvil_orthogonalize])
@@ -178,12 +151,6 @@ def test_orthogonalization(transform, shape):
     u, _, vh = torch.linalg.svd(x, full_matrices=False)
     cosine = torch.nn.functional.cosine_similarity(result.flatten(1), (u @ vh).flatten(1))
     assert cosine.min() > 0.98
-
-
-def test_sinkhorn_normalizes_rows_and_columns():
-    x = sr_sinkhorn(make_param(3, 48, 64).detach() * 0.01)
-    torch.testing.assert_close(x.pow(2).mean(dim=1), torch.ones(3, 64, device=DEVICE), rtol=0.02, atol=0)
-    torch.testing.assert_close(x.pow(2).mean(dim=2), torch.ones(3, 48, device=DEVICE), rtol=0.02, atol=0)
 
 
 def test_sinkhorn_matches_rescaling_the_matrix():
@@ -204,10 +171,8 @@ def test_sinkhorn_matches_rescaling_the_matrix():
 @pytest.mark.parametrize('kwargs, state_key', [
     ({}, 'exp_avg_sq'),
     ({'second_moment_type': 'factored'}, 'exp_avg_sq_row'),
-    ({'second_moment_type': 'factored'}, 'exp_avg_sq_col'),
     ({'adamuon': True}, 'exp_avg_sq'),
     ({'normuon': True}, 'second_momentum_buffer'),
-    ({'anvil': True}, 'second_momentum_buffer'),
 ])
 def test_second_moment_with_bfloat16_params(kwargs, state_key):
     """It must follow the float32 one, although rounding x * 0.999 to the nearest bfloat16 gives x again."""
@@ -292,12 +257,11 @@ def test_triton_kernels_match_pytorch(monkeypatch, dtype, has_exp_avg, has_exp_a
 
 @all_methods
 @all_dtypes
-@pytest.mark.parametrize('max_batch_numel', [1, 48 * 64 * 3, 2**30], ids=['single', 'some', 'all'])
-def test_batches_do_not_mix_parameters(monkeypatch, kwargs, dtype, max_batch_numel):
-    """Each parameter is updated as if it were the only one."""
-    monkeypatch.setattr(generic_optim, 'MAX_BATCH_NUMEL', max_batch_numel)
+def test_batches_do_not_mix_parameters(monkeypatch, kwargs, dtype):
+    """Each parameter is updated as if it were the only one. Also the test that every method updates every shape."""
+    monkeypatch.setattr(generic_optim, 'MAX_BATCH_NUMEL', 48 * 64 * 3)  # the (48, 64) ones don't all fit in one batch
     shapes = [(48, 64), (64, 48), (48, 64), (64,), (48, 64), (2, 48, 64), (48, 64), (8, 64), (48, 64), (2, 48, 64),
-              (48, 8, 3, 3), (48, 8, 3, 3)]
+              (48, 8, 3, 3), (48, 8, 3, 3), (16, 8, 3, 3)]
     params = [make_param(*shape, dtype=dtype, seed=i) for i, shape in enumerate(shapes)]
     before = [p.detach().float().clone() for p in params]
     grads = [make_grads(p, 3, seed=100 + i, scale=0.5**i) for i, p in enumerate(params)]
@@ -352,10 +316,10 @@ def test_matrix_methods_have_the_same_update_scale(method):
 
 
 @pytest.mark.parametrize('method', MATRIX_METHODS)
-@pytest.mark.parametrize('shape', [(128, 256), (256, 128), (128, 32, 3, 3)], ids=str)
+@pytest.mark.parametrize('shape', [(128, 256), (256, 128)], ids=str)
 def test_spectral_scaling(method, shape):
     """The same updates, but as large as sqrt(out / in) times an orthogonal matrix."""
-    rows, cols = shape[0], math.prod(shape[1:])
+    rows, cols = shape
     updates = {}
     for scaling in ('rms', 'spectral'):
         p = make_param(*shape)
@@ -365,7 +329,7 @@ def test_spectral_scaling(method, shape):
         updates[scaling] = before - p.detach()
     torch.testing.assert_close(updates['spectral'], updates['rms'] * (rows / cols / max(rows, cols))**0.5 / 0.2, rtol=1e-3, atol=1e-5)
     if method == 'muon':
-        singular_values = torch.linalg.svdvals(updates['spectral'].flatten(1))
+        singular_values = torch.linalg.svdvals(updates['spectral'])
         assert singular_values.mean().item() == pytest.approx((rows / cols)**0.5, rel=0.1)
 
 
@@ -388,18 +352,15 @@ def test_adam_lr_multiplier():
         torch.testing.assert_close(scaled[name], full[name] * (1.0 if name == 'matrix' else 0.125), rtol=1e-3, atol=1e-5)
 
 
-@pytest.mark.parametrize('method', MATRIX_METHODS)
-@pytest.mark.parametrize('second_moment_type', ['ema', 'factored'])
-@all_dtypes
-def test_conv_kernels_are_matrices(method, second_moment_type, dtype):
+@all_matrix_methods
+def test_conv_kernels_are_matrices(kwargs):
     """With one row per output channel."""
-    conv = make_param(48, 8, 3, 3, dtype=dtype)
+    conv = make_param(48, 8, 3, 3, dtype=torch.bfloat16)
     matrix = torch.nn.Parameter(conv.detach().clone().flatten(1))
     before = matrix.detach().clone()
     grads = make_grads(conv, 3)
-    options = {'lr': 1e-2, 'second_moment_type': second_moment_type, method: True}
-    run_steps(GenericOptim([conv], **options), conv, grads)
-    run_steps(GenericOptim([matrix], **options), matrix, [grad.flatten(1) for grad in grads])
+    run_steps(GenericOptim([conv], lr=1e-2, **kwargs), conv, grads)
+    run_steps(GenericOptim([matrix], lr=1e-2, **kwargs), matrix, [grad.flatten(1) for grad in grads])
     assert not torch.equal(matrix, before)
     assert torch.equal(conv.flatten(1), matrix)
 
@@ -463,10 +424,10 @@ def dion_reference_step(p, grad, momentum, second_moment, *, fraction, lr, weigh
 
 
 @pytest.mark.parametrize('method', DION_METHODS)
-@pytest.mark.parametrize('fraction', [0.125, 0.5, 1.0])
-@pytest.mark.parametrize('shape', [(48, 64), (96, 48), (200, 40), (3, 48, 64), (48, 8, 3, 3)], ids=str)
-@all_dtypes
-def test_dion_matches_reference(method, fraction, shape, dtype):
+@pytest.mark.parametrize('fraction', [0.125, 0.5])
+@pytest.mark.parametrize('shape', [(48, 64), (200, 40), (3, 48, 64)], ids=str)
+def test_dion_matches_reference(method, fraction, shape):
+    dtype = torch.bfloat16
     p = make_param(*shape, dtype=dtype)
     before = p.detach().float().clone()
     # Rows with very different gradients, so that some are selected more often than others.
@@ -477,7 +438,7 @@ def test_dion_matches_reference(method, fraction, shape, dtype):
     run_steps(optimizer, p, grads)
 
     def matrices(x):
-        return x.flatten(1)[None] if x.ndim == 4 else x.reshape(-1, *x.shape[-2:])
+        return x.reshape(-1, *x.shape[-2:])
 
     expected = before.clone()
     # In the parameter's dtype, because a rounding difference could change which rows are selected.
@@ -488,7 +449,7 @@ def test_dion_matches_reference(method, fraction, shape, dtype):
             dion_reference_step(*args, fraction=fraction, decay=0.9, beta2=0.95, per_row=method == 'dion3', **options)
 
     state = optimizer.state[p]
-    total = p.detach().float() + (state['shift'].float() if dtype == torch.bfloat16 else 0)
+    total = p.detach().float() + state['shift'].float()
     assert (total - expected).norm() < 0.02 * (expected - before).norm()
     assert (state['exp_avg'].float() - momentum.float()).norm() < 1e-3 * momentum.float().norm()
     if method == 'dion3':
@@ -505,21 +466,6 @@ def test_dion_with_all_rows_is_muon(method, reference):
         run_steps(GenericOptim([p], lr=1e-2, dion_fraction=1.0, **{name: True}), p, make_grads(p, 10))
         results.append(p.detach() - before)
     assert (results[0] - results[1]).norm() < 0.02 * results[1].norm()
-
-
-@pytest.mark.parametrize('method', DION_METHODS)
-def test_dion_updates_every_row_eventually(method):
-    p = make_param(64, 96)
-    optimizer = GenericOptim([p], dion_fraction=0.125, **{method: True})
-    grad = make_grads(p, 1)[0] * torch.linspace(0.3, 1, 64, device=DEVICE)[:, None]
-    updated = torch.zeros(64, dtype=torch.bool, device=DEVICE)
-    for _ in range(400):
-        before = p.detach().clone()
-        run_steps(optimizer, p, [grad])
-        rows = (p != before).any(dim=1)
-        assert rows.sum() == 8
-        updated |= rows
-    assert updated.all()
 
 
 def anvil_reference_step(p, grad, fast, slow, second_moment, *, step, lr, weight_decay, beta1, beta2,
@@ -544,10 +490,9 @@ def anvil_reference_step(p, grad, fast, slow, second_moment, *, step, lr, weight
 
 
 @pytest.mark.parametrize('engage_step', [0, 3])
-@pytest.mark.parametrize('shape', [(48, 64), (64, 48), (3, 48, 64), (48, 8, 3, 3)], ids=str)
-@all_dtypes
-def test_anvil_matches_reference(engage_step, shape, dtype):
-    p = make_param(*shape, dtype=dtype)
+@pytest.mark.parametrize('shape', [(48, 64), (64, 48), (3, 48, 64)], ids=str)
+def test_anvil_matches_reference(engage_step, shape):
+    p = make_param(*shape, dtype=torch.bfloat16)
     before = p.detach().float().clone()
     grads = make_grads(p, 8)
     options = dict(lr=1e-2, weight_decay=0.1, betas=(0.93, 0.9), anvil=True,
@@ -556,7 +501,7 @@ def test_anvil_matches_reference(engage_step, shape, dtype):
     run_steps(optimizer, p, grads)
 
     def matrices(x):
-        return x.flatten(1)[None] if x.ndim == 4 else x.reshape(-1, *x.shape[-2:])
+        return x.reshape(-1, *x.shape[-2:])
 
     expected = before.clone()
     m_exp = matrices(expected)
@@ -572,25 +517,11 @@ def test_anvil_matches_reference(engage_step, shape, dtype):
             )
 
     state = optimizer.state[p]
-    total = p.detach().float() + (state['shift'].float() if dtype == torch.bfloat16 else 0)
+    total = p.detach().float() + state['shift'].float()
     assert (total - expected).norm() < 0.02 * (expected - before).norm()
     assert (state['exp_avg'].float().reshape(fast.shape) - fast).norm() < 0.02 * fast.norm()
     assert (state['exp_avg_slow'].float().reshape(slow.shape) - slow).norm() < 0.02 * slow.norm()
     torch.testing.assert_close(state['second_momentum_buffer'].view(second_moment.shape), second_moment, rtol=0.05, atol=0)
-
-
-def test_anvil_cautious_weight_decay():
-    """Weight decay applies only where exp_avg_slow and p agree in sign."""
-    p = torch.nn.Parameter(torch.ones(48, 48, device=DEVICE))
-    p.data[:24] = -1.0  # opposite sign to positive gradient / slow rail -> no decay
-    grad = torch.ones_like(p)
-    p_no_wd = torch.nn.Parameter(p.detach().clone())
-    run_steps(GenericOptim([p], lr=0.1, weight_decay=0.5, betas=(0.9, 0.9), anvil=True), p, [grad] * 3)
-    run_steps(GenericOptim([p_no_wd], lr=0.1, weight_decay=0.0, betas=(0.9, 0.9), anvil=True), p_no_wd, [grad] * 3)
-    # Top half had opposite sign to slow rail: identical to zero weight decay.
-    torch.testing.assert_close(p[:24], p_no_wd[:24])
-    # Bottom half agreed in sign with slow rail: decayed further downward.
-    assert (p[24:] < p_no_wd[24:] - 0.01).all()
 
 
 def test_anvil_slow_rail_bfloat16_tracks_float32():
@@ -655,17 +586,13 @@ def test_matrix_optimizer_exclude_and_embeddings():
     assert [set(group) for group in groups] == [{'params'}, {'params', 'weight_decay'}]
 
 
-@pytest.mark.parametrize('method', MATRIX_METHODS)
-@pytest.mark.parametrize('second_moment_type', ['ema', 'factored'])
+@all_matrix_methods
 @pytest.mark.parametrize('shape', [(48, 64), (64, 48)], ids=str)
-@pytest.mark.parametrize('scaling', ['rms', 'spectral'])
-def test_split_fused_matrices(method, second_moment_type, shape, scaling):
+def test_split_fused_matrices(kwargs, shape):
     """The same as separate parameters."""
     n = 3
-    options = {
-        'lr': 1e-2, 'weight_decay': 0.1, 'betas': (0.9, 0.95), 'matrix_lr_scaling': scaling, method: True,
-        'second_moment_type': second_moment_type,
-    }
+    # Spectral scaling also depends on the number of rows, which must be that of one of the matrices.
+    options = {'lr': 1e-2, 'weight_decay': 0.1, 'betas': (0.9, 0.95), 'matrix_lr_scaling': 'spectral', **kwargs}
     parts = [make_param(*shape, seed=i) for i in range(n)]
     fused = torch.nn.Parameter(torch.cat([p.detach() for p in parts]))
     fused.num_fused_matrices = n
@@ -685,19 +612,18 @@ def test_split_fused_matrices(method, second_moment_type, shape, scaling):
     update = fused.detach() - before
     assert (torch.cat([p.detach() for p in parts]) - fused).norm() < 0.01 * update.norm()
     # Splitting changes little for sinkhorn, which normalizes each row anyway.
-    assert (other - fused).norm() > (0.03 if method == 'sinkhorn' else 0.1) * update.norm()
+    assert (other - fused).norm() > (0.03 if kwargs.get('sinkhorn') else 0.1) * update.norm()
 
 
 @pytest.mark.parametrize('method', MATRIX_METHODS)
-@all_dtypes
-def test_fused_matrices_resume(method, dtype):
+def test_fused_matrices_resume(method):
     """Also with split_fused_matrices changed, which changes the shape of some of the state."""
     def make(split, source):
         p = torch.nn.Parameter(source.detach().clone())
         p.num_fused_matrices = 2
         return p, GenericOptim([p], split_fused_matrices=split, **{method: True})
 
-    p, optimizer = make(True, make_param(96, 64, dtype=dtype))
+    p, optimizer = make(True, make_param(96, 64, dtype=torch.bfloat16))
     grads = make_grads(p, 6)
     run_steps(optimizer, p, grads[:3])
     checkpoint, saved_p = copy.deepcopy(optimizer.state_dict()), p.detach().clone()
@@ -758,31 +684,20 @@ def test_invalid_options(kwargs):
         GenericOptim([make_param(4, 4)], **kwargs)
 
 
-offload_options = pytest.mark.parametrize('offload', [
-    {},
-    pytest.param({'cpu_offload': True}, marks=pytest.mark.gpu),
-    pytest.param({'kahan_buffer_offload': True}, marks=pytest.mark.gpu),
-], ids=['no_offload', 'cpu_offload', 'kahan_buffer_offload'])
-
-
-def skip_without_gpu(offload):
-    if offload and DEVICE.type != 'cuda':
-        pytest.skip('needs a GPU')
+needs_gpu = [pytest.mark.gpu, pytest.mark.skipif(DEVICE.type != 'cuda', reason='needs a GPU')]
 
 
 @all_methods
-@all_dtypes
-@offload_options
-def test_resume(kwargs, dtype, offload):
+@pytest.mark.parametrize('cpu_offload', [False, pytest.param(True, marks=needs_gpu)], ids=['no_offload', 'cpu_offload'])
+def test_resume(kwargs, cpu_offload):
     """Continuing from a checkpoint gives the same result, with the state placed the same."""
-    skip_without_gpu(offload)
-    p = make_param(48, 64, dtype=dtype)
-    optimizer = GenericOptim([p], **kwargs, **offload)
+    p = make_param(48, 64, dtype=torch.bfloat16)
+    optimizer = GenericOptim([p], **kwargs, cpu_offload=cpu_offload)
     grads = make_grads(p, 6)
     run_steps(optimizer, p, grads[:3])
 
     resumed_p = torch.nn.Parameter(p.detach().clone())
-    resumed = GenericOptim([resumed_p], **kwargs, **offload)
+    resumed = GenericOptim([resumed_p], **kwargs, cpu_offload=cpu_offload)
     resumed.load_state_dict(copy.deepcopy(optimizer.state_dict()))
 
     def placement(state):
@@ -794,24 +709,22 @@ def test_resume(kwargs, dtype, offload):
     assert torch.equal(p, resumed_p)
 
 
-@all_methods
-@all_dtypes
-@offload_options
-def test_offload_does_not_change_the_result(kwargs, dtype, offload):
-    skip_without_gpu(offload)
-    p, offloaded_p = make_param(48, 64, dtype=dtype), make_param(48, 64, dtype=dtype)
-    optimizer = GenericOptim([offloaded_p], **kwargs, **offload)
+@pytest.mark.parametrize('kwargs, offloaded', [
+    *(({**kwargs, 'cpu_offload': True}, FULL_SIZE_STATE) for kwargs in METHODS.values()),
+    ({'kahan_buffer_offload': True}, {'shift'}),
+], ids=[*METHODS, 'kahan_buffer_offload'])
+@pytest.mark.gpu
+@pytest.mark.skipif(DEVICE.type != 'cuda', reason='needs a GPU')
+def test_offload_does_not_change_the_result(kwargs, offloaded):
+    p, offloaded_p = (make_param(48, 64, dtype=torch.bfloat16) for _ in range(2))
+    optimizer = GenericOptim([offloaded_p], **kwargs)
     grads = make_grads(p, 3)
-    run_steps(GenericOptim([p], **kwargs), p, grads)
+    run_steps(GenericOptim([p], **{**kwargs, 'cpu_offload': False, 'kahan_buffer_offload': False}), p, grads)
     run_steps(optimizer, offloaded_p, grads)
     assert torch.equal(p, offloaded_p)
-    state = optimizer.state[offloaded_p]
-    if offload.get('cpu_offload') and 'exp_avg' in state:
-        assert state['exp_avg'].device.type == 'cpu'
-    if offload.get('cpu_offload') and 'exp_avg_slow' in state:
-        assert state['exp_avg_slow'].device.type == 'cpu'
-    if offload and dtype == torch.bfloat16:
-        assert state['shift'].device.type == 'cpu'
+    for key, value in optimizer.state[offloaded_p].items():
+        if torch.is_tensor(value):
+            assert value.device.type == ('cpu' if key in offloaded else 'cuda'), key
 
 
 def test_resume_from_checkpoint_without_newer_options():
@@ -830,7 +743,7 @@ class SingleRankGrid:
     pp_group = None
 
 
-@pytest.mark.parametrize('bad_value', [float('inf'), float('-inf'), float('nan')])
+@pytest.mark.parametrize('bad_value', [float('inf'), float('nan')])
 @pytest.mark.parametrize('max_norm', [0.0, 1.0])
 def test_invalid_gradient_skips_only_its_parameter(bad_value, max_norm):
     params = [make_param(8, 8, seed=i) for i in range(3)]

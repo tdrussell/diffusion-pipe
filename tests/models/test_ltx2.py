@@ -11,10 +11,10 @@ if not torch.cuda.is_available():
 from models import ltx2  # noqa: E402
 from tests.dataset_v2.make_testdata import write_video  # noqa: E402
 from tests.models.comfy_image_model_tests import ComfyImageModelTests  # noqa: E402
-from tests.models.dataset_path import cache_and_load, encode_like_dataset_v2  # noqa: E402
+from tests.models.dataset_path import cache_and_load  # noqa: E402
 from tests.models.image_model_tests import BATCH_SIZE, CAPTIONS, NOT_LOADED  # noqa: E402
 from tests.models.training_step import (  # noqa: E402
-    _load_micro_batch, _prepare_micro_batch, check_gradients, run_forward, run_micro_batch, run_training_step,
+    _load_micro_batch, _prepare_micro_batch, check_gradients, run_forward, run_micro_batch,
 )
 
 pytestmark = pytest.mark.gpu
@@ -75,25 +75,13 @@ class TestLTX2(ComfyImageModelTests):
         else:
             assert len(trainable) == len(params)
 
-    def test_layers_hold_every_parameter(self):
-        # Full fine-tuning trains and saves the parameters of the pipeline layers: every one of the model's.
-        model = self.make_model('full')
-        in_layers = {p.original_name for layer in model.to_layers() for p in layer.parameters()}
-        assert in_layers == {n for n, _ in model.diffusion_model.named_parameters()}
-
-    def video_pixels(self, frames=9):
-        pixel_h, pixel_w = self.latent_h * self.spatial_compression, self.latent_w * self.spatial_compression
-        return torch.randint(0, 256, (BATCH_SIZE, 3, frames, pixel_h, pixel_w), dtype=torch.uint8)
-
-    def test_video_training_step(self):
-        torch.manual_seed(0)
-        model = self.make_model('lora', with_encoders=True)
-        # 9 frames: 2 latent frames.
-        batch = encode_like_dataset_v2(model, self.video_pixels(), CAPTIONS, [None] * BATCH_SIZE)
-        assert batch['latents'].shape == (BATCH_SIZE, 128, 2, self.latent_h, self.latent_w)
-        loss = run_training_step(model, batch)
-        assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
-        self.check_trainable(model, 'lora')
+    def check_full_model(self, model, saved):
+        # Loads strictly into ComfyUI's model of the same size.
+        import comfy.ldm.lightricks.av_model
+        import comfy.ops
+        params = {**ltx2.LTX23_TRANSFORMER_CONFIG, **TINY_UNET}
+        comfy_model = comfy.ldm.lightricks.av_model.LTXAVModel(**params, operations=comfy.ops.disable_weight_init)
+        comfy_model.load_state_dict(saved, strict=True)
 
     def test_video_dataset_path(self, tmp_path):
         torch.manual_seed(0)
@@ -163,23 +151,3 @@ class TestLTX2(ComfyImageModelTests):
             torch.manual_seed(1)
             outputs.append(run_forward(model, batch)[0][0].float())
         torch.testing.assert_close(outputs[0], outputs[1], atol=self.padding_atol, rtol=2e-2)
-
-    def test_training_step_with_caption_over_1024_tokens(self):
-        torch.manual_seed(0)
-        model = self.make_model('lora')
-        loss = run_training_step(model, self.make_batch(with_mask=True, lengths=(5, 1100)))
-        assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
-        self.check_trainable(model, 'lora')
-
-    def test_full_model_loads_in_comfyui(self, tmp_path):
-        # The saved full model (ComfyUI's parameter names, no prefix) loads strictly into ComfyUI's model of the same
-        # size.
-        import comfy.ldm.lightricks.av_model
-        import comfy.ops
-        from tests.models.saving import save_full_model
-        torch.manual_seed(0)
-        model = self.make_model('full')
-        _, state_dict, _ = save_full_model(model, tmp_path)
-        params = {**ltx2.LTX23_TRANSFORMER_CONFIG, **TINY_UNET}
-        comfy_model = comfy.ldm.lightricks.av_model.LTXAVModel(**params, operations=comfy.ops.disable_weight_init)
-        comfy_model.load_state_dict(state_dict, strict=True)

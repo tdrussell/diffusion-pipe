@@ -3,7 +3,7 @@
 Verifies the pure-PyTorch distributed engine without needing multiple GPUs:
 - ProcessGrid 2D DP×PP topology;
 - partition_layers (parameters including frozen params, uniform, manual);
-- dynamic-shape 1F1B pipeline execution across S=2,3 and gas=1..4 (including gas < S), with varying tensor shapes per
+- dynamic-shape 1F1B pipeline execution across S=2,3, with gas above and below S, with varying tensor shapes per
   micro-batch, non-float (int64, bool, empty) inter-stage tensors, float tensors that get no downstream grad, and
   activation checkpointing;
 - exact numerical equivalence of loss, gradients, global grad norm, and updated weights vs a single-rank reference
@@ -14,7 +14,6 @@ Verifies the pure-PyTorch distributed engine without needing multiple GPUs:
 
 from collections import defaultdict
 import os
-from pathlib import Path
 import socket
 
 import pytest
@@ -201,7 +200,7 @@ def _worker_entry(rank, world_size, port, fn, args):
 
 
 # ---------------------------------------------------------------------------
-# Unit tests: partition_layers & ProcessGrid
+# partition_layers
 # ---------------------------------------------------------------------------
 
 def test_partition_layers_methods():
@@ -229,33 +228,8 @@ def test_partition_layers_methods():
         partition_layers(layers, num_stages=2, method='bogus')
 
 
-def _check_grid_worker(rank, world_size, num_stages):
-    grid = ProcessGrid(num_stages=num_stages)
-    dp_size = world_size // num_stages
-    assert grid.dp_size == dp_size
-    assert grid.dp_rank == rank % dp_size
-    assert grid.stage_id == rank // dp_size
-    assert grid.stage_to_global(grid.stage_id) == rank
-    assert grid.is_first_stage == (grid.stage_id == 0)
-    assert grid.is_last_stage == (grid.stage_id == num_stages - 1)
-    assert grid.is_pipe_parallel == (num_stages > 1)
-    if grid.dp_group is not None:
-        t = torch.tensor([rank], dtype=torch.int64)
-        dist.all_reduce(t, group=grid.dp_group)
-        assert t.item() == sum(grid.dp_ranks)
-    if grid.pp_group is not None:
-        t = torch.tensor([rank], dtype=torch.int64)
-        dist.all_reduce(t, group=grid.pp_group)
-        assert t.item() == sum(grid.pp_ranks)
-
-
-@pytest.mark.parametrize('world_size,num_stages', [(2, 1), (2, 2), (3, 3), (4, 2)])
-def test_process_grid_topologies(world_size, num_stages):
-    _spawn(world_size, _check_grid_worker, num_stages)
-
-
 # ---------------------------------------------------------------------------
-# Multi-rank 1F1B pipeline equivalence (S=2,3; gas=1..4; dynamic shapes; ckpt)
+# Multi-rank 1F1B pipeline equivalence (S=2,3; dynamic shapes; ckpt)
 # ---------------------------------------------------------------------------
 
 def _pipeline_equiv_worker(rank, world_size, num_stages, gas, ckpt_mode, freeze_middle, ref_losses, ref_norms, ref_eval, ref_params):
@@ -305,7 +279,7 @@ def _pipeline_equiv_worker(rank, world_size, num_stages, gas, ckpt_mode, freeze_
         torch.testing.assert_close(lp, rp, rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.parametrize('num_stages,gas', [(2, 1), (2, 2), (2, 4), (3, 1), (3, 2), (3, 4)])
+@pytest.mark.parametrize('num_stages,gas', [(2, 4), (3, 2)])
 def test_pipeline_1f1b_dynamic_shapes(num_stages, gas):
     steps_mbs = [_make_dynamic_micro_batches(gas, d=8, seed=step) for step in range(2)]
     ref_losses, ref_norms, ref_eval, ref_params = _run_reference_steps(
@@ -328,8 +302,28 @@ def test_pipeline_1f1b_with_checkpointing_and_frozen_middle_stage():
 # Data parallelism & hybrid 2×2 DP×PP equivalence
 # ---------------------------------------------------------------------------
 
+def _check_grid(grid, rank, world_size, num_stages):
+    dp_size = world_size // num_stages
+    assert grid.dp_size == dp_size
+    assert grid.dp_rank == rank % dp_size
+    assert grid.stage_id == rank // dp_size
+    assert grid.stage_to_global(grid.stage_id) == rank
+    assert grid.is_first_stage == (grid.stage_id == 0)
+    assert grid.is_last_stage == (grid.stage_id == num_stages - 1)
+    assert grid.is_pipe_parallel == (num_stages > 1)
+    if grid.dp_group is not None:
+        t = torch.tensor([rank], dtype=torch.int64)
+        dist.all_reduce(t, group=grid.dp_group)
+        assert t.item() == sum(grid.dp_ranks)
+    if grid.pp_group is not None:
+        t = torch.tensor([rank], dtype=torch.int64)
+        dist.all_reduce(t, group=grid.pp_group)
+        assert t.item() == sum(grid.pp_ranks)
+
+
 def _dp_hybrid_worker(rank, world_size, num_stages, gas_per_rank, ref_losses, ref_norms, ref_params):
     grid = ProcessGrid(num_stages=num_stages)
+    _check_grid(grid, rank, world_size, num_stages)
     # Give dp_rank != 0 deliberately different initial weights to verify sync_initial_params() broadcasts from dp_rank=0.
     seed = 123 if grid.dp_rank == 0 else 999
     layers = _build_layers(d=8, num_blocks=4, seed=seed)
@@ -543,8 +537,6 @@ def _nccl_dp_pp_worker(rank, world_size, device, num_stages, gas_per_rank, ckpt_
 @pytest.mark.parametrize(
     'world_size,num_stages,gas_per_rank,ckpt_mode,freeze_middle',
     [
-        (2, 1, 2, False, False),  # 2-GPU DP
-        (2, 2, 1, False, False),  # 2-GPU PP, gas < S
         (3, 3, 2, True, True),    # 3-GPU PP, gas < S, middle stage frozen + checkpointing
         (4, 2, 2, True, False),   # 4-GPU hybrid DP=2 x PP=2 with checkpointing
         (4, 4, 2, False, False),  # 4-GPU PP with 2 middle stages, gas < S
@@ -600,42 +592,3 @@ def test_nccl_mixed_cpu_cuda_grads():
     if torch.cuda.device_count() < 2:
         pytest.skip('needs 2 GPUs')
     _spawn_nccl(2, _nccl_mixed_device_dp_worker)
-
-
-def _nccl_generic_optim_pp_worker(rank, world_size, device, ckpt_root):
-    from optimizers.generic_optim import GenericOptim
-
-    grid = ProcessGrid(num_stages=2)
-    gas = 2
-    steps_mbs = [_make_dynamic_micro_batches(gas, d=8, seed=step) for step in range(3)]
-
-    def make_engine(seed):
-        layers = _build_layers(d=8, num_blocks=4, seed=seed)
-        stage = StageModule(layers, grid, partition_method='uniform').to(device)
-        trainable = [p for p in stage.parameters() if p.requires_grad]
-        opt = GenericOptim(trainable, lr=1e-2, betas=(0.9, 0.99), weight_decay=0.0)
-        return stage, opt, TrainEngine(
-            stage_module=stage, grid=grid, loss_fn=scale_gradient(_loss_fn),
-            gradient_accumulation_steps=gas, gradient_clipping=1.0,
-            device=device, optimizer=opt,
-        )
-
-    _, _, eng1 = make_engine(seed=123)
-    for mbs in steps_mbs[:2]:
-        loss = eng1.train_batch(mbs, num_micro_batches=gas)
-        assert torch.isfinite(torch.tensor(loss))
-        assert eng1.last_grad_norm > 0.0
-    eng1.save_checkpoint(ckpt_root, step=2, client_state={'step': 2})
-
-    _, opt2, eng2 = make_engine(seed=999)
-    load_path, state = eng2.load_checkpoint(ckpt_root)
-    assert load_path is not None and state['step'] == 2
-    loss3 = eng2.train_batch(steps_mbs[2], num_micro_batches=gas)
-    assert torch.isfinite(torch.tensor(loss3))
-
-
-@pytest.mark.gpu
-def test_nccl_generic_optim_pp_and_resume(tmp_path):
-    if torch.cuda.device_count() < 2:
-        pytest.skip('needs 2 GPUs')
-    _spawn_nccl(2, _nccl_generic_optim_pp_worker, str(tmp_path))

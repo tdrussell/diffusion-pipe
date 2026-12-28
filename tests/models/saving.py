@@ -98,20 +98,20 @@ def save_full_model(model, tmp_path, save_dtype=torch.bfloat16):
     return path, saved, pipeline_model
 
 
-def check_full_model_saving(model, tmp_path, key_prefix, save_dtype=torch.bfloat16):
+def check_full_model_saving(model, tmp_path, key_prefix, save_dtype=torch.bfloat16, extra_keys=()):
     """Save the full diffusion model, as a full fine-tune does.
 
     Checks: one .safetensors file; one key per diffusion model parameter in the pipeline layers, named key_prefix +
-    its name in the diffusion model; values in save_dtype. Returns the saved file's path and state dict, to load it back the
-    model's own way.
+    its name in the diffusion model (and extra_keys, which aren't checked further); values in save_dtype. Returns the
+    saved file's path and state dict, to load it back the model's own way.
     """
     path, saved, pipeline_model = save_full_model(model, tmp_path, save_dtype)
 
     # Parameters without original_name are not the diffusion model's (e.g. a text encoder run inside a layer).
     params = {p.original_name: p for p in pipeline_model.parameters() if hasattr(p, 'original_name')}
     expected = {key_prefix + name: name for name in params}
-    assert set(saved) == set(expected), (
-        f'unexpected keys {sorted(set(saved) - set(expected))[:5]}, missing keys {sorted(set(expected) - set(saved))[:5]}')
+    keys = {*expected, *extra_keys}
+    assert set(saved) == keys, f'unexpected keys {sorted(set(saved) - keys)[:5]}, missing keys {sorted(keys - set(saved))[:5]}'
     for key, name in expected.items():
         assert saved[key].dtype == save_dtype, f'{key}: {saved[key].dtype}, expected {save_dtype}'
         assert torch.equal(saved[key], params[name].detach().cpu().to(save_dtype)), key

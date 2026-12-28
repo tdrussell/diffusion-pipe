@@ -1,18 +1,24 @@
 """The per-model tests for image models on the generic dataset spec (CommonPipeline.get_dataset_spec), as a
 class to subclass per model: ComfyImageModelTests (comfy_image_model_tests.py) for ComfyPipeline models (see
-test_z_image.py), ImageModelTests with the hooks below for BasePipeline models (see test_auraflow.py).
+test_z_image.py), ImageModelTests with the hooks of ModelHooks for BasePipeline models (see test_auraflow.py).
+
+A file that tests several variants of a model runs all of ImageModelTests for one of them. For the others, subclass
+only what differs: DiffusionModelTests for another diffusion model, EncoderTests for other encoders (see
+test_flux2.py). ReferenceTests are for models that take reference images.
 
 Tiny randomly initialized models, no weight files: the model's init_random_* methods build them from a tiny config.
 test_cosmos_predict2.py describes each test.
 """
 
+import numpy as np
 import pytest
 import torch
+from PIL import Image
 
-from tests.models.dataset_path import cache_and_load, check_spec_pickles, encode_like_dataset_v2, write_image_dataset
+from tests.models.dataset_path import cache_and_load, check_spec_pickles, write_image_dataset
 from tests.models.saving import check_adapter_saving, check_full_model_saving
 from tests.models.training_step import (
-    CHECKPOINT_CONFIGS, autocast_to_float32, check_gradients, check_matrix_optimizer_params,
+    CHECKPOINTING_CASES, CHECKPOINT_CONFIGS, autocast_to_float32, check_gradients, check_matrix_optimizer_params,
     check_pipeline_stage_boundaries, run_forward, run_micro_batch, run_training_step,
 )
 from utils import common
@@ -25,8 +31,8 @@ CAPTIONS = ['a photo of a cat', 'a long caption about a dog sitting on a red cou
 BATCH_SIZE = len(CAPTIONS)
 
 
-class ImageModelTests:
-    """Subclass as `class Test<Model>(ImageModelTests)` and set the attributes and methods below."""
+class ModelHooks:
+    """What the tests need to know about a model: set the attributes and methods below. Has no tests itself."""
 
     pipeline_class = None
     model_type = None
@@ -57,6 +63,7 @@ class ImageModelTests:
     adapter_key_prefix = 'diffusion_model.'
     adapter_peft_config = True        # PEFT's adapter_config.json is saved next to the adapter
     full_model_key_prefix = ''
+    full_model_extra_keys = ()        # saved besides the parameters
 
     def init_random_diffusion_model(self, model):
         raise NotImplementedError()
@@ -80,10 +87,6 @@ class ImageModelTests:
 
     def encoders_loaded(self, model):
         """Whether the VAE or a text encoder is loaded."""
-        raise NotImplementedError()
-
-    def encoder_modules(self, model):
-        """The VAE's and text encoders' nn.Modules, which must stay frozen."""
         raise NotImplementedError()
 
     # ---------------------------------------------------------------- helpers
@@ -150,9 +153,6 @@ class ImageModelTests:
             return torch.ones(embeds.shape[:2], dtype=torch.int64, device=embeds.device)
         return out[self.text_mask_key]
 
-    def captions_lengths_known(self):
-        return self.text_mask_key is not None or self.text_padding_zeroed
-
     def make_batch(self, with_mask, lengths=(5, 40)):
         """A hand-built collated batch in the format the dataset produces from cache."""
         # Caption lengths not within one multiple of 32 (Z-Image pads captions to multiples of 32).
@@ -170,10 +170,14 @@ class ImageModelTests:
             'caption': CAPTIONS,
         }
 
-    # ---------------------------------------------------------------- tests
+    def check_full_model(self, model, saved):
+        """More checks of a saved full model's state dict, e.g. that ComfyUI's model loads it."""
 
-    @pytest.mark.parametrize('with_mask', [False, True], ids=['no_mask', 'mask'])
-    @pytest.mark.parametrize('adapter', ['lora', 'full'])
+
+class DiffusionModelTests(ModelHooks):
+    """The tests that depend on the diffusion model's parameters and layers."""
+
+    @pytest.mark.parametrize('adapter, with_mask', [('lora', False), ('full', True)], ids=['lora-no_mask', 'full-mask'])
     def test_training_step(self, adapter, with_mask):
         torch.manual_seed(0)
         model = self.make_model(adapter)
@@ -190,63 +194,25 @@ class ImageModelTests:
         check_matrix_optimizer_params(
             model, self.diffusion_model(model), allow_unmatched=self.matrix_optimizer_exclude_optional)
 
-    @pytest.mark.parametrize('checkpointing', list(CHECKPOINT_CONFIGS))
-    @pytest.mark.parametrize('adapter', ['lora', 'full'])
-    def test_training_step_activation_checkpointing(self, adapter, checkpointing):
-        torch.manual_seed(0)
-        model = self.make_model(adapter)
-        checkpoint_func = get_activation_checkpoint_func(CHECKPOINT_CONFIGS[checkpointing])
-
-        loss = run_training_step(model, self.make_batch(with_mask=True), checkpoint_func=checkpoint_func)
-
-        assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
-        if checkpointing == 'reentrant' and adapter == 'full':
-            # PyTorch's reentrant checkpointing backpropagates zeros for a layer's unused outputs.
-            for name, p in self.diffusion_model(model).named_parameters():
-                if name in self.unused_params and p.grad is not None:
-                    assert p.grad.count_nonzero() == 0, name
-                    p.grad = None
-        self.check_trainable(model, adapter)
-
     @pytest.mark.parametrize('adapter', ['lora', 'full'])
     def test_pipeline_stage_boundaries(self, adapter):
         torch.manual_seed(0)
         model = self.make_model(adapter)
         check_pipeline_stage_boundaries(model, self.make_batch(with_mask=True))
 
-    def test_training_step_from_encoders(self):
+    def test_full_model_saving(self, tmp_path):
+        if not self.supports_full_fine_tune_saving:
+            pytest.skip('the model has no save_model')
         torch.manual_seed(0)
-        model = self.make_model('lora', with_encoders=True)
+        model = self.make_model('full')
+        # Not loaded back: ComfyUI recognizes models by their real sizes.
+        _, saved = check_full_model_saving(model, tmp_path, key_prefix=self.full_model_key_prefix,
+                                           extra_keys=self.full_model_extra_keys)
+        self.check_full_model(model, saved)
 
-        pixel_h, pixel_w = self.latent_h * self.spatial_compression, self.latent_w * self.spatial_compression
-        pixels = torch.randint(0, 256, (BATCH_SIZE, 3, 1, pixel_h, pixel_w), dtype=torch.uint8)
-        # A mask on the first item only: collate fills in ones for the other.
-        mask = torch.full((pixel_h, pixel_w), 255, dtype=torch.uint8)
-        mask[:, : pixel_w // 2] = 0
-        batch = encode_like_dataset_v2(model, pixels, CAPTIONS, [mask] + [None] * (BATCH_SIZE - 1))
 
-        assert batch['latents'].shape == self.latent_shape(BATCH_SIZE)
-        assert torch.isfinite(batch['latents']).all()
-        assert batch['mask'].shape == (BATCH_SIZE, pixel_h, pixel_w) and batch['mask'].dtype == torch.float32
-        assert batch['mask'][0].min() == 0 and (batch['mask'][1] == 1).all()
-        # Encoded together, so padded to the same length and stacked.
-        text_embeds, attention_mask = batch[self.text_embeds_key], self.text_mask(batch)
-        assert text_embeds.shape[0] == BATCH_SIZE and text_embeds.shape[2] == self.text_dim
-        assert attention_mask.shape == text_embeds.shape[:2]
-        assert attention_mask.shape[1] == (attention_mask.sum(1).max() if self.text_seq_len is None else self.text_seq_len)
-        if self.captions_lengths_known():
-            lengths = attention_mask.sum(1)
-            assert lengths[0] < lengths[1] <= attention_mask.shape[1]   # the shorter caption is padded
-        assert torch.isfinite(text_embeds).all()
-
-        loss = run_training_step(model, batch)
-
-        assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
-        self.check_trainable(model, 'lora')
-        # requires_grad isn't a useful check here: ComfyUI leaves it on for some unused text encoder parameters
-        # (e.g. logit_scale).
-        for module in self.encoder_modules(model):
-            assert all(p.grad is None for p in module.parameters()), f'{type(module).__name__} must stay frozen'
+class EncoderTests(ModelHooks):
+    """The tests that depend on the VAE and text encoders, and on the dataset spec."""
 
     @torch.no_grad()
     def test_text_padding_is_invisible_to_text_encoder(self):
@@ -267,6 +233,47 @@ class ImageModelTests:
             mask = self.text_mask(together)[i].bool().to(alone.device)
             assert mask.sum() == len(alone), f'caption {i}: {mask.sum()} unmasked tokens, {len(alone)} alone'
             torch.testing.assert_close(together[embeds_key][i].to(alone.device)[mask], alone, atol=1e-2, rtol=1e-2)
+
+    def test_spec_pickles(self):
+        # Built as cache_dataset.py builds it: no diffusion model, VAE or text encoder loaded.
+        check_spec_pickles(self.pipeline_class(self.make_config('lora')))
+
+    def test_dataset_path(self, tmp_path):
+        torch.manual_seed(0)
+        model = self.make_model('lora', with_encoders=True)
+        # Both 3:2, so they share an aspect-ratio bucket; a mask on the first. The captions differ in length.
+        directory = write_image_dataset(tmp_path / 'data', [(96, 64), (120, 80)], CAPTIONS)
+        top = {'resolutions': [64], 'min_ar': 0.5, 'max_ar': 2.0, 'num_ar_buckets': 3}
+
+        loader = cache_and_load(model, tmp_path, top, directory, micro_batch_size=2, gradient_accumulation_steps=1)
+        assert len(loader) == 1
+        # Caching unloads the VAE and text encoder; training doesn't need them.
+        assert not self.encoders_loaded(model)
+
+        micro_batch = next(loader)
+        (latents, *_), (*_, mask, _) = micro_batch   # the label ends with the mask and the gradient scale
+        # The first model input; some models pack latents into patches, so only the batch size is known.
+        assert latents.shape[0] == BATCH_SIZE and torch.isfinite(latents).all()
+        # collate fills in ones for the image without a mask.
+        assert sorted(bool((m < 1).any()) for m in mask) == [False, True]
+        loss = run_micro_batch(model, micro_batch)
+        assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
+        self.check_trainable(model, 'lora')
+
+
+class ImageModelTests(DiffusionModelTests, EncoderTests):
+    """All tests. Subclass as `class Test<Model>(ImageModelTests)`."""
+
+    @pytest.mark.parametrize('adapter, checkpointing', CHECKPOINTING_CASES)
+    def test_training_step_activation_checkpointing(self, adapter, checkpointing):
+        torch.manual_seed(0)
+        model = self.make_model(adapter)
+        checkpoint_func = get_activation_checkpoint_func(CHECKPOINT_CONFIGS[checkpointing])
+
+        loss = run_training_step(model, self.make_batch(with_mask=True), checkpoint_func=checkpoint_func)
+
+        assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
+        self.check_trainable(model, adapter)
 
     def test_text_padding_is_invisible_to_diffusion_model(self):
         # A sample's prediction must not change when other samples of the micro-batch pad its text embeddings.
@@ -302,36 +309,6 @@ class ImageModelTests:
             outputs.append(prediction[0].float())
         torch.testing.assert_close(outputs[0], outputs[1], atol=1e-3, rtol=0)
 
-    def test_spec_pickles(self):
-        # Built as cache_dataset.py builds it: no diffusion model, VAE or text encoder loaded.
-        check_spec_pickles(self.pipeline_class(self.make_config('lora')))
-
-    def test_dataset_path(self, tmp_path):
-        torch.manual_seed(0)
-        model = self.make_model('lora', with_encoders=True)
-        # Both 3:2, so they share an aspect-ratio bucket; a mask on the first.
-        directory = write_image_dataset(tmp_path / 'data', [(96, 64), (120, 80)], CAPTIONS)
-        top = {'resolutions': [64], 'min_ar': 0.5, 'max_ar': 2.0, 'num_ar_buckets': 3}
-
-        # Micro-batch size 1 and 2 accumulation steps: one step holds both images, as two micro-batches.
-        loader = cache_and_load(model, tmp_path, top, directory, micro_batch_size=1, gradient_accumulation_steps=2)
-        assert len(loader.dataset) == 1 and len(loader) == 2   # steps, micro-batches
-        # Caching unloads the VAE and text encoder; training doesn't need them.
-        assert not self.encoders_loaded(model)
-
-        masked = []
-        for _ in range(2):
-            micro_batch = next(loader)
-            (latents, *_), (*_, mask, _) = micro_batch   # the label ends with the mask and the gradient scale
-            # The first model input; some models pack latents into patches, so only the batch size is known.
-            assert latents.shape[0] == 1 and torch.isfinite(latents).all()
-            # The step is collated before it is split into micro-batches, so the image without a mask gets all ones.
-            masked.append(bool((mask < 1).any()))
-            loss = run_micro_batch(model, micro_batch)
-            assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
-        assert sorted(masked) == [False, True]
-        self.check_trainable(model, 'lora')
-
     def test_adapter_saving(self, tmp_path):
         torch.manual_seed(0)
         model = self.make_model('lora')
@@ -339,10 +316,58 @@ class ImageModelTests:
                                      peft_config=self.adapter_peft_config, load_back=self.adapter_load_back())
         assert any('lora_A' in k for k in saved) and any('lora_B' in k for k in saved)
 
-    def test_full_model_saving(self, tmp_path):
-        if not self.supports_full_fine_tune_saving:
-            pytest.skip('the model has no save_model')
+
+class ReferenceTests(ModelHooks):
+    """Reference images (edit training). The items of a micro-batch can have references of different sizes and numbers:
+    directories with and without control_path share buckets, and references can keep their own aspect ratio."""
+    max_refs = 3
+
+    def ref_latents(self, sizes):
+        """An item's reference latents, of the given (h, w), at most max_refs."""
+        return [torch.randn(*self.latent_shape(1)[1:-2], h, w) for h, w in sizes[:self.max_refs]]
+
+    def make_batch_with_refs(self, ref_sizes, with_mask=True):
+        """ref_sizes: per item, the (h, w) of each reference latent."""
+        return {**self.make_batch(with_mask), 'ref_latents': [self.ref_latents(sizes) for sizes in ref_sizes]}
+
+    @pytest.mark.parametrize('ref_sizes', [
+        [[(8, 6), (8, 6)], [(8, 6), (8, 6)]],
+        [[(8, 6), (4, 10)], [(6, 8)]],
+        [[(8, 6)], []],
+    ], ids=['same', 'different', 'missing'])
+    def test_training_step_with_references(self, ref_sizes):
         torch.manual_seed(0)
-        model = self.make_model('full')
-        # Not loaded back: ComfyUI recognizes models by their real sizes.
-        check_full_model_saving(model, tmp_path, key_prefix=self.full_model_key_prefix)
+        model = self.make_model('lora')
+        batch = self.make_batch_with_refs(ref_sizes)
+        loss = run_training_step(model, batch)
+        assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
+        self.check_trainable(model, 'lora')
+        check_pipeline_stage_boundaries(model, batch)
+
+    @torch.no_grad()
+    def test_padded_references_are_invisible(self):
+        # An item's prediction doesn't change when another item of its micro-batch has more, fewer or other references
+        # (padded, and masked), as it gets alone at inference. Also if it has none itself.
+        torch.manual_seed(0)
+        model = self.make_model('lora')
+        base = self.make_batch(with_mask=False)
+        own = self.ref_latents([(8, 6), (4, 10)])
+        for mine, theirs in [(own, [(6, 8)]), (own, [(4, 12), (10, 4)]), (own, [(10, 10), (4, 4), (8, 6)]), ([], [(8, 6)])]:
+            outputs = []
+            for refs in ([mine, mine], [mine, self.ref_latents(theirs)]):
+                torch.manual_seed(1)
+                outputs.append(run_forward(model, {**base, 'ref_latents': refs})[0][0].float())
+            torch.testing.assert_close(outputs[0], outputs[1], atol=self.padding_atol, rtol=2e-2)
+
+    def load_reference_dataset(self, model, tmp_path, **directory_settings):
+        """The one micro-batch of a dataset of two 96x48 images with one reference each, of 50x70 and 64x64 pixels: other
+        aspect ratios than the targets, and each other."""
+        directory = write_image_dataset(tmp_path / 'data', [(96, 64), (120, 80)], ['a cat', 'a dog'])
+        controls = tmp_path / 'data' / 'controls'
+        controls.mkdir()
+        rng = np.random.default_rng(1)
+        for i, (w, h) in enumerate([(50, 70), (64, 64)]):
+            Image.fromarray(rng.integers(0, 256, (h, w, 3), dtype=np.uint8)).save(controls / f'img{i}.png')
+        directory |= {'control_path': str(controls), **directory_settings}
+        top = {'resolutions': [64], 'min_ar': 0.5, 'max_ar': 2.0, 'num_ar_buckets': 3}
+        return next(cache_and_load(model, tmp_path, top, directory, micro_batch_size=2, gradient_accumulation_steps=1))

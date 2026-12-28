@@ -69,6 +69,3 @@ class TestSD3(ImageModelTests):
     def encoders_loaded(self, model):
         p = model.diffusers_pipeline
         return any(m is not None for m in (p.vae, p.text_encoder, p.text_encoder_2, p.text_encoder_3))
-
-    def encoder_modules(self, model):
-        return [model.vae, model.text_encoder, model.text_encoder_2, model.text_encoder_3]

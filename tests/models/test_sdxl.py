@@ -13,12 +13,12 @@ if not torch.cuda.is_available():
 import safetensors.torch  # noqa: E402
 
 from models import sdxl  # noqa: E402
-from tests.models.dataset_path import cache_and_load, check_spec_pickles, encode_like_dataset_v2, write_image_dataset  # noqa: E402
-from tests.models.image_model_tests import BATCH_SIZE, CAPTIONS, NOT_LOADED  # noqa: E402
+from tests.models.dataset_path import cache_and_load, check_spec_pickles, write_image_dataset  # noqa: E402
+from tests.models.image_model_tests import CAPTIONS, NOT_LOADED  # noqa: E402
 from tests.models.saving import _save, save_full_model  # noqa: E402
 from tests.models.training_step import (  # noqa: E402
-    CHECKPOINT_CONFIGS, check_gradients, check_matrix_optimizer_params, check_pipeline_stage_boundaries,
-    run_forward, run_micro_batch, run_training_step,
+    CHECKPOINTING_CASES, CHECKPOINT_CONFIGS, check_gradients, check_matrix_optimizer_params,
+    check_pipeline_stage_boundaries, run_forward, run_micro_batch, run_training_step,
 )
 from utils.pipeline import get_activation_checkpoint_func  # noqa: E402
 
@@ -103,8 +103,7 @@ def check_trainable(model, adapter):
         assert len(trainable) == len(params)
 
 
-@pytest.mark.parametrize('with_mask', [False, True], ids=['no_mask', 'mask'])
-@pytest.mark.parametrize('adapter', ['lora', 'full'])
+@pytest.mark.parametrize('adapter, with_mask', [('lora', False), ('full', True)], ids=['lora-no_mask', 'full-mask'])
 def test_training_step(adapter, with_mask):
     torch.manual_seed(0)
     model = make_model(adapter)
@@ -128,14 +127,14 @@ def test_matrix_optimizer_exclude():
     assert sorted(excluded) == sorted(expected)
 
 
-@pytest.mark.parametrize('checkpointing', list(CHECKPOINT_CONFIGS))
-def test_training_step_activation_checkpointing(checkpointing):
+@pytest.mark.parametrize('adapter, checkpointing', CHECKPOINTING_CASES)
+def test_training_step_activation_checkpointing(adapter, checkpointing):
     torch.manual_seed(0)
-    model = make_model('lora')
+    model = make_model(adapter)
     checkpoint_func = get_activation_checkpoint_func(CHECKPOINT_CONFIGS[checkpointing])
     loss = run_training_step(model, make_batch(True), checkpoint_func=checkpoint_func)
     assert torch.isfinite(loss)
-    check_trainable(model, 'lora')
+    check_trainable(model, adapter)
 
 
 @pytest.mark.parametrize('adapter', ['lora', 'full'])
@@ -221,17 +220,6 @@ def test_spec():
     spec = model.get_dataset_spec()
     assert spec.text_encoders == [] and not spec.supports_video
     check_spec_pickles(model)
-
-
-def test_training_step_from_encoders():
-    torch.manual_seed(0)
-    model = make_model('lora')
-    pixels = torch.randint(0, 256, (BATCH_SIZE, 3, 1, LATENT_H * 8, LATENT_W * 8), dtype=torch.uint8)
-    batch = encode_like_dataset_v2(model, pixels, CAPTIONS, [None] * BATCH_SIZE)
-    assert batch['latents'].shape == (BATCH_SIZE, 4, LATENT_H, LATENT_W) and batch['caption'] == CAPTIONS
-    loss = run_training_step(model, batch)
-    assert torch.isfinite(loss)
-    check_trainable(model, 'lora')
 
 
 def test_dataset_path(tmp_path):

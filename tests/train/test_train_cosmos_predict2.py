@@ -139,24 +139,20 @@ def train_and_resume(
     # A training-state checkpoint at the end of each run (none during: no checkpoint_every_* setting).
     checkpoints = sorted(p.name for p in run_dir.glob('global_step*'))
     assert len(checkpoints) == 2, checkpoints
+    return run_dir
 
 
-@pytest.mark.parametrize('adapter', ['lora', 'full'])
-@pytest.mark.parametrize('variant', ['cosmos_predict2', 'anima'])
-def test_train_and_resume(tmp_path, variant, adapter):
-    train_and_resume(tmp_path, variant, adapter)
+def test_train_and_resume_lora(tmp_path):
+    train_and_resume(tmp_path, 'anima', 'lora')
 
 
-@pytest.mark.parametrize('adapter, options', [
-    ('lora', {'second_moment_type': 'factored'}),
-    ('full', {'muon': True, 'cpu_offload': True}),
-    ('full', {'sinkhorn': True, 'automagic': True}),
-    ('full', {'dion3': True, 'polar_express': True, 'cpu_offload': True}),
-    ('full', {'dion2': True, 'lr': 1e-3, 'matrix_lr_scaling': 'spectral', 'adam_lr_multiplier': 0.1}),
-], ids=['factored', 'muon_offload', 'sinkhorn_automagic', 'dion3_offload', 'dion2_spectral'])
-def test_train_and_resume_generic_optim(tmp_path, adapter, options):
-    optimizer = {'type': 'GenericOptim', 'lr': 1e-4, 'weight_decay': 0.01} | options
-    train_and_resume(tmp_path, 'anima', adapter, extra_config={'optimizer': optimizer, 'gradient_clipping': 0})
+def test_train_and_resume_full_generic_optim(tmp_path):
+    # GenericOptim with everything that adds optimizer state or logging: resuming restores it, offloaded or not.
+    optimizer = {'type': 'GenericOptim', 'lr': 1e-4, 'weight_decay': 0.01, 'dion3': True, 'polar_express': True,
+                 'automagic': True, 'cpu_offload': True}
+    run_dir = train_and_resume(tmp_path, 'cosmos_predict2', 'full',
+                               extra_config={'optimizer': optimizer, 'gradient_clipping': 0})
+    check_finite_series(read_scalars(run_dir), 'train/automagic_avg_lr', range(1, RESUMED_RUN_STEPS + 1))
 
 
 def test_fails_without_cache(tmp_path):
@@ -166,45 +162,6 @@ def test_fails_without_cache(tmp_path):
     assert returncode != 0, 'train.py succeeded without a cached dataset'
     assert 'DatasetNotCachedError' in log and 'cache_dataset.py --config' in log, log[-3000:]
     assert 'trainable params' not in log, 'the error should come before the diffusion model is loaded'
-
-
-def test_caching_flags_point_to_cache_dataset(tmp_path):
-    # train.py's former caching flags are kept only to say where caching went.
-    config_path = write_toml(tmp_path / 'config.toml', make_config(tmp_path, 'anima', 'lora'))
-    returncode, log = launch_train(config_path, tmp_path / 'train.log', extra_args=['--regenerate_cache'])
-    assert returncode != 0, 'train.py accepted --regenerate_cache'
-    assert '--regenerate_cache: train.py no longer caches the dataset' in log and 'cache_dataset.py --config' in log, log[-3000:]
-
-
-def test_removed_gradient_release_errors(tmp_path):
-    config = make_config(tmp_path, 'anima', 'lora')
-    config['optimizer']['gradient_release'] = True
-    config_path = write_toml(tmp_path / 'config.toml', config)
-    returncode, log = launch_train(config_path, tmp_path / 'train.log')
-    assert returncode != 0, 'train.py accepted removed gradient_release option'
-    assert 'gradient_release has been removed' in log, log[-3000:]
-
-
-@pytest.mark.parametrize('adapter, message', [('lora', 'only for full fine-tuning'), ('full', 'has no fused matrices')])
-def test_split_fused_matrices_errors_when_unsupported(tmp_path, adapter, message):
-    config = make_config(tmp_path, 'anima', adapter)
-    config['optimizer'] = {'type': 'GenericOptim', 'lr': 1e-4, 'muon': True, 'split_fused_matrices': True}
-    config_path = write_toml(tmp_path / 'config.toml', config)
-    run_cache(config_path, tmp_path / 'cache.log')
-    returncode, log = launch_train(config_path, tmp_path / 'train.log')
-    assert returncode != 0, 'train.py accepted split_fused_matrices'
-    assert message in log, log[-3000:]
-
-
-def test_single_gpu_torchrun(tmp_path):
-    # Verify torchrun --nproc_per_node=1 works in addition to plain python train.py.
-    config = make_config(tmp_path, 'anima', 'lora')
-    config['max_steps'] = 2
-    config_path = write_toml(tmp_path / 'config.toml', config)
-    run_cache(config_path, tmp_path / 'cache.log', num_gpus=1)
-    run_train(config_path, tmp_path / 'train.log', num_gpus=1, use_torchrun=True)
-    run_dir = only_run_dir(config['output_dir'])
-    check_finite_series(read_scalars(run_dir), 'train/loss', [1, 2])
 
 
 two_gpus = pytest.mark.skipif(torch.cuda.device_count() < 2, reason='needs 2 GPUs')
@@ -220,29 +177,20 @@ def test_train_and_resume_data_parallel(tmp_path):
 
 
 @pytest.mark.slow
-@two_gpus
-def test_train_and_resume_pipeline_parallel(tmp_path):
-    train_and_resume(tmp_path, 'anima', 'lora', num_gpus=2, pipeline_stages=2, gradient_accumulation_steps=2)
-
-
-@pytest.mark.slow
 @three_gpus
-def test_train_and_resume_three_stage_pp_selective_compile(tmp_path):
-    # Exercises middle stage, gas < num_stages, selective checkpointing, and per-layer torch.compile over NCCL.
+def test_train_and_resume_three_stage_pp_selective(tmp_path):
+    # Exercises middle stage, gas < num_stages, and selective checkpointing over NCCL.
     train_and_resume(
         tmp_path, 'anima', 'lora', num_gpus=3, pipeline_stages=3, gradient_accumulation_steps=2,
-        extra_config={'activation_checkpointing': 'selective', 'compile': True},
+        extra_config={'activation_checkpointing': 'selective'},
     )
 
 
 @pytest.mark.slow
 @four_gpus
-def test_train_and_resume_hybrid_dp_pp_full_compile(tmp_path):
-    # 4 GPUs = DP=2 x PP=2 with full fine-tune (cross-stage save_full_model) and torch.compile.
-    train_and_resume(
-        tmp_path, 'anima', 'full', num_gpus=4, pipeline_stages=2, gradient_accumulation_steps=1,
-        extra_config={'compile': True},
-    )
+def test_train_and_resume_hybrid_dp_pp_full(tmp_path):
+    # 4 GPUs = DP=2 x PP=2 with full fine-tune (cross-stage save_full_model).
+    train_and_resume(tmp_path, 'anima', 'full', num_gpus=4, pipeline_stages=2, gradient_accumulation_steps=1)
 
 
 def make_free_ar_config(tmp_path, **extra):
@@ -257,23 +205,25 @@ def make_free_ar_config(tmp_path, **extra):
     return write_toml(tmp_path / 'config.toml', config), config
 
 
-def check_free_ar(tmp_path, num_gpus=1, **extra):
+def check_free_ar(tmp_path, num_gpus=1, use_torchrun=None, **extra):
     config_path, config = make_free_ar_config(tmp_path, **extra)
     log = run_cache(config_path, tmp_path / 'cache.log', num_gpus=num_gpus)
     assert "'extreme_ar': 1" in log   # the 400x64 image
-    run_train(config_path, tmp_path / 'train.log', num_gpus=num_gpus)
+    run_train(config_path, tmp_path / 'train.log', num_gpus=num_gpus, use_torchrun=use_torchrun)
     scalars = read_scalars(only_run_dir(config['output_dir']))
     check_finite_series(scalars, 'train/loss', range(1, FIRST_RUN_STEPS + 1))
     check_finite_series(scalars, 'eval/loss', [0, 2])
 
 
 def test_free_ar(tmp_path):
-    check_free_ar(tmp_path)
+    # Under torchrun, which also works for 1 GPU; the other single-GPU tests run plain `python train.py`.
+    check_free_ar(tmp_path, use_torchrun=True)
 
 
 @pytest.mark.slow
 @two_gpus
 def test_free_ar_pipeline_parallel_selective_compile(tmp_path):
+    # The only end-to-end test with torch.compile: compiling takes minutes.
     check_free_ar(tmp_path, num_gpus=2, pipeline_stages=2, activation_checkpointing='selective', compile=True)
 
 

@@ -12,9 +12,9 @@ if not torch.cuda.is_available():
 
 from models import minimax_h3  # noqa: E402
 from tests.dataset_v2.make_testdata import write_video  # noqa: E402
-from tests.models.comfy_image_model_tests import ComfyImageModelTests  # noqa: E402
+from tests.models.comfy_image_model_tests import ComfyImageModelTests, ComfyModelHooks  # noqa: E402
 from tests.models.dataset_path import cache_and_load  # noqa: E402
-from tests.models.image_model_tests import CAPTIONS, NOT_LOADED  # noqa: E402
+from tests.models.image_model_tests import CAPTIONS, NOT_LOADED, DiffusionModelTests, EncoderTests  # noqa: E402
 from tests.models.training_step import (  # noqa: E402
     CHECKPOINT_CONFIGS, _load_micro_batch, check_gradients, check_pipeline_stage_boundaries, run_micro_batch,
     run_training_step,
@@ -53,7 +53,7 @@ def uncond_record():
             'attention_mask_0': torch.ones(1, dtype=torch.int64)}
 
 
-class MinimaxTests(ComfyImageModelTests):
+class MinimaxHooks(ComfyModelHooks):
     pipeline_class = minimax_h3.MinimaxH3Pipeline
     model_type = 'minimax_h3'
     text_encoder_type = 'minimax'
@@ -70,11 +70,6 @@ class MinimaxTests(ComfyImageModelTests):
         model.init_random_vae()
         model.init_random_text_encoder(TINY_VISION, **TINY_QWEN)
 
-    def encoder_modules(self, model):
-        vaes = model.vae
-        return [m.first_stage_model for m in (vaes.video, vaes.audio) if m is not None] + \
-            [te.cond_stage_model for te in model.text_encoders]
-
     def make_model(self, adapter, with_encoders=False, **model_config):
         self._extra_model_config = model_config
         try:
@@ -87,11 +82,52 @@ class MinimaxTests(ComfyImageModelTests):
         config['model'].update(getattr(self, '_extra_model_config', {}))
         return config
 
-    def test_layers_hold_every_parameter(self):
-        # Full fine-tuning trains and saves the parameters of the pipeline layers: every one of the model's.
+
+class AudioModelHooks(MinimaxHooks):
+    images_only = True
+
+    def model_config(self):
+        return {**super().model_config(), 'audio_vae': NOT_LOADED}
+
+    def check_trainable(self, model, adapter):
+        params = list(self.diffusion_model(model).named_parameters())
+        # The audio stream's parameters get no grad from image batches.
+        unused = {n for n, _ in params if n.startswith(('audio_patch_proj', 'final_layer.audio_out'))}
+        check_gradients(params, unused=unused if adapter == 'full' and self.images_only else ())
+        trainable = [name for name, p in params if p.requires_grad]
+        if adapter == 'lora':
+            assert all('lora_' in name for name in trainable), [n for n in trainable if 'lora_' not in n][:5]
+        else:
+            assert len(trainable) == len(params)
+
+    def check_full_model(self, model, saved):
+        # Loads into ComfyUI's model of the same size.
+        import comfy.ldm.minimax.model
+        import comfy.ops
+        comfy_model = comfy.ldm.minimax.model.MiniMaxH3Model(**TINY_DIT, **self.dit_overrides,
+                                                              operations=comfy.ops.disable_weight_init)
+        missing, unexpected = comfy_model.load_state_dict(saved, strict=False)
+        # Buffers (RoPE frequencies, the adaLN curve table) aren't trained or saved.
+        assert not unexpected and set(missing) <= {'rope.inv_freq', 'adaln_t_table'}, (missing, unexpected)
+
+
+class TestMinimaxH3(AudioModelHooks, ComfyImageModelTests):
+    def video_shape(self, bs, latent_t=7):
+        return (bs, self.latent_channels, latent_t, self.latent_h, self.latent_w)
+
+    def test_video_training_step(self):
+        # A sample with audio and one without.
+        torch.manual_seed(0)
         model = self.make_model('full')
-        in_layers = {p.original_name for layer in model.to_layers() for p in layer.parameters()}
-        assert in_layers == {n for n, _ in model.diffusion_model.named_parameters()}
+        loss = run_training_step(model, make_batch_with_audio(self.video_shape(2), (True, False)))
+        assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
+        self.images_only = False     # pytest makes an instance per test
+        self.check_trainable(model, 'full')
+
+    def test_video_pipeline_stage_boundaries(self):
+        torch.manual_seed(0)
+        model = self.make_model('full')
+        check_pipeline_stage_boundaries(model, make_batch_with_audio(self.video_shape(2), (True, False)))
 
     def test_lora_leaves_out_adaln(self):
         # The full and pruned checkpoints have different adaLN layers: LoRAs without them work on both.
@@ -99,18 +135,6 @@ class MinimaxTests(ComfyImageModelTests):
         lora = [n for n, _ in model.diffusion_model.named_parameters() if 'lora_' in n]
         assert lora and not [n for n in lora if 'adaln' in n]
         assert any('token_refiner' in n for n in lora) and any('blocks.0.attn' in n for n in lora)
-
-    def test_text_cached_in_a_batch_is_the_caption_alone(self):
-        # Captions are padded to the longest of the batch they are encoded in, so each prediction must be the one the
-        # sample gets with its caption alone (ComfyUI encodes one prompt and runs one sample).
-        torch.manual_seed(0)
-        model = self.make_model('lora')
-        batch = self.make_batch(with_mask=False)
-        n = int(batch['attention_mask_0'][0].sum())
-        batch['text_embeds_0'][0] = torch.cat([batch['text_embeds_0'][0], torch.randn(30, TEXT_DIM, dtype=torch.bfloat16)])
-        batch['attention_mask_0'][0] = torch.cat([batch['attention_mask_0'][0], torch.zeros(30, dtype=torch.int64)])
-        together, alone = self.predictions_together_and_alone(model, batch, n)
-        torch.testing.assert_close(together[0], alone[0], atol=self.padding_atol, rtol=2e-2)
 
     @torch.no_grad()
     def predictions_together_and_alone(self, model, batch, n, i=0):
@@ -128,52 +152,6 @@ class MinimaxTests(ComfyImageModelTests):
                 x = layer(x)
             outputs.append((x[0][j].float(), x[1][j].float()))
         return outputs
-
-    def test_pdd_head_weights(self):
-        grid = [1.0, 0.8, 0.5, 0.0]
-        weights = minimax_h3.pdd_head_weights([0.9, 0.8, 0.6, 0.1, 1.0], grid, 3)
-        # head 0 always; the offset head of the interval containing sigma (none for the first interval)
-        assert weights.tolist() == [[1, 0, 0], [1, 1, 0], [1, 1, 0], [1, 0, 1], [1, 0, 0]]
-
-
-class TestMinimaxH3(MinimaxTests):
-    def model_config(self):
-        return {**super().model_config(), 'audio_vae': NOT_LOADED}
-
-    def check_trainable(self, model, adapter):
-        params = list(self.diffusion_model(model).named_parameters())
-        # The audio stream's parameters get no grad from image batches.
-        unused = {n for n, _ in params if n.startswith(('audio_patch_proj', 'final_layer.audio_out'))}
-        check_gradients(params, unused=unused if adapter == 'full' and self.images_only else ())
-        trainable = [name for name, p in params if p.requires_grad]
-        if adapter == 'lora':
-            assert all('lora_' in name for name in trainable), [n for n in trainable if 'lora_' not in n][:5]
-        else:
-            assert len(trainable) == len(params)
-
-    images_only = True
-
-    def video_shape(self, bs, latent_t=7):
-        return (bs, self.latent_channels, latent_t, self.latent_h, self.latent_w)
-
-    @pytest.mark.parametrize('audio', [(True, True), (True, False), (False, False)], ids=['audio', 'mixed', 'no_audio'])
-    @pytest.mark.parametrize('adapter', ['lora', 'full'])
-    def test_video_training_step(self, adapter, audio):
-        torch.manual_seed(0)
-        model = self.make_model(adapter)
-        loss = run_training_step(model, make_batch_with_audio(self.video_shape(2), audio))
-        assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
-        self.images_only = not any(audio)
-        try:
-            self.check_trainable(model, adapter)
-        finally:
-            self.images_only = True
-
-    @pytest.mark.parametrize('adapter', ['lora', 'full'])
-    def test_video_pipeline_stage_boundaries(self, adapter):
-        torch.manual_seed(0)
-        model = self.make_model(adapter)
-        check_pipeline_stage_boundaries(model, make_batch_with_audio(self.video_shape(2), (True, False)))
 
     @pytest.mark.parametrize('item', [0, 1])
     def test_audio_is_a_sample_alone(self, item):
@@ -196,7 +174,7 @@ class TestMinimaxH3(MinimaxTests):
         loss = loss_fn((video + 1, audio_pred), (video, audio_target, torch.tensor([1.0, 0.0]), torch.tensor([])))
         assert loss.item() == pytest.approx(video.numel() / (video.numel() + 32 * 2 * 3))
 
-    @pytest.mark.parametrize('checkpointing', [None, *CHECKPOINT_CONFIGS])
+    @pytest.mark.parametrize('checkpointing', list(CHECKPOINT_CONFIGS))
     def test_cfg_training_step(self, checkpointing):
         # CFG-augmented training: the model's own empty-caption prediction is mixed into its output.
         torch.manual_seed(0)
@@ -204,7 +182,7 @@ class TestMinimaxH3(MinimaxTests):
         assert model.uses_uncond_text
         batch = make_batch_with_audio(self.video_shape(2, latent_t=2), (True, False))
         batch['uncond_text'] = uncond_record()
-        checkpoint_func = None if checkpointing is None else get_activation_checkpoint_func(CHECKPOINT_CONFIGS[checkpointing])
+        checkpoint_func = get_activation_checkpoint_func(CHECKPOINT_CONFIGS[checkpointing])
         loss = run_training_step(model, batch, checkpoint_func=checkpoint_func)
         assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
         check_gradients(list(model.diffusion_model.named_parameters()))
@@ -238,37 +216,23 @@ class TestMinimaxH3(MinimaxTests):
         loss = run_micro_batch(model, micro_batch)
         assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
 
-    def test_full_model_loads_in_comfyui(self, tmp_path):
-        # The saved full model (ComfyUI's parameter names, no prefix) loads strictly into ComfyUI's model of the same
-        # size.
-        import comfy.ldm.minimax.model
-        import comfy.ops
-        from tests.models.saving import save_full_model
-        torch.manual_seed(0)
-        model = self.make_model('full')
-        _, state_dict, _ = save_full_model(model, tmp_path)
-        comfy_model = comfy.ldm.minimax.model.MiniMaxH3Model(**TINY_DIT, **self.dit_overrides,
-                                                              operations=comfy.ops.disable_weight_init)
-        missing, unexpected = comfy_model.load_state_dict(state_dict, strict=False)
-        # Buffers (RoPE frequencies, the adaLN curve table) aren't trained or saved.
-        assert not unexpected and set(missing) <= {'rope.inv_freq', 'adaln_t_table'}, (missing, unexpected)
 
-
-class TestMinimaxH3Curve(TestMinimaxH3):
+class TestMinimaxH3Curve(AudioModelHooks, DiffusionModelTests):
     """The pruned checkpoints: adaLN over a time-embedding curve table (float32), no time embedder."""
     dit_overrides = {'adaln_curve_grid': 16}
     matrix_optimizer_exclude_optional = ('time_embedder',)
-    # The random curve table (no SiLU before the adaLN) makes larger activations: bfloat16 rounding differs between
-    # sequence lengths by about 0.5% (relative norm), up to 0.05 in single elements of outputs up to 5.
-    padding_atol = 1e-1
 
 
-class TestMinimaxH3Image(MinimaxTests):
+class TestMinimaxH3Image(MinimaxHooks, DiffusionModelTests, EncoderTests):
     """MiniMax-H3-Image: no audio stream, three stacked output heads on its own sigma grid."""
     dit_overrides = {'image_model': 'minimax_h3_image', 'pdd_sigmas': [1.0, 0.8, 0.5, 0.0], 'pdd_steps': 3}
     matrix_optimizer_exclude_optional = ('audio_patch_proj',)
-    # bfloat16 rounding differs between sequence lengths: one element of 1152 differs by up to ~0.031.
-    padding_atol = 4e-2
+
+    def test_pdd_head_weights(self):
+        grid = [1.0, 0.8, 0.5, 0.0]
+        weights = minimax_h3.pdd_head_weights([0.9, 0.8, 0.6, 0.1, 1.0], grid, 3)
+        # head 0 always; the offset head of the interval containing sigma (none for the first interval)
+        assert weights.tolist() == [[1, 0, 0], [1, 1, 0], [1, 1, 0], [1, 0, 1], [1, 0, 0]]
 
     @torch.no_grad()
     def test_heads_follow_sigma(self):

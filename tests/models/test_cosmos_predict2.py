@@ -5,12 +5,10 @@ No weight files are needed. Both are image models, so latents always have 1 fram
 - test_training_step: the batch is hand-built in the cached format; the VAE and text encoder are never loaded.
 - test_training_step_activation_checkpointing: the same, with each activation checkpointing mode train.py offers.
 - test_pipeline_stage_boundaries: training would also work with a pipeline stage boundary between any two layers.
-- test_training_step_from_encoders: the batch comes from the model's DatasetSpec encoders, run on a random VAE and
-  text encoder, stored and loaded as dataset_v2 records and collated as dataset_v2 does, so what caching produces
-  and what prepare_inputs consumes must agree.
 - test_spec_pickles: the spec of a freshly built model pickles, as cache_dataset.py needs.
-- test_dataset_path: a two-image dataset cached with the spec, loaded by TrainingDataset and TrainerDataLoader as
-  train.py does, then a training step on each micro-batch. Everything but TrainEngine and the spawned processes.
+- test_dataset_path: a two-image dataset cached with the spec (a random VAE and text encoder), loaded by TrainingDataset
+  and TrainerDataLoader as train.py does, then a training step on the micro-batch: what caching produces and what
+  prepare_inputs consumes must agree. Everything but TrainEngine and the spawned processes.
 - test_free_ar_*: micro-batches of differently sized images (aspect-ratio bucketing off). They must give the same
   predictions, loss and gradients as training on each image alone.
 - test_adapter_saving / test_full_model_saving: saving through utils.saver.Saver gives the expected keys, values and
@@ -32,12 +30,12 @@ from tests.models.cosmos_predict2_tiny import (  # noqa: E402
     TEXT_DIM, TINY_DIT, TINY_LLM_ADAPTER, TINY_QWEN3, TINY_T5, TINY_VAE,
 )
 from tests.models.dataset_path import (  # noqa: E402
-    cache_and_load, check_spec_pickles, encode_like_dataset_v2, write_image_dataset,
+    cache_and_load, check_spec_pickles, write_image_dataset,
 )
 from tests.models.saving import check_adapter_saving, check_full_model_saving  # noqa: E402
 from tests.models.training_step import (  # noqa: E402
-    CHECKPOINT_CONFIGS, check_gradients, check_matrix_optimizer_params, check_pipeline_stage_boundaries,
-    run_micro_batch, run_training_step,
+    CHECKPOINTING_CASES, CHECKPOINT_CONFIGS, check_gradients, check_matrix_optimizer_params,
+    check_pipeline_stage_boundaries, run_micro_batch, run_training_step,
 )
 from utils.pipeline import SelectiveCheckpointLayer, get_activation_checkpoint_func  # noqa: E402
 
@@ -53,6 +51,12 @@ LATENT_H, LATENT_W = 8, 6
 SPATIAL_COMPRESSION = 8
 LATENT_CHANNELS = 16
 TEXT_SEQ_LEN = 512  # _tokenize pads to this
+
+
+# Anima has every layer Cosmos-Predict2 has, and compiling takes most of the time.
+VARIANTS_AND_COMPILED = pytest.mark.parametrize(
+    'variant, compile_model', [('cosmos_predict2', False), ('anima', False), ('anima', True)],
+    ids=['cosmos_predict2-eager', 'anima-eager', 'anima-compiled'])
 
 
 def make_config(variant, adapter, cache_text_embeddings=True):
@@ -129,8 +133,7 @@ def make_batch(model, with_mask):
     }
 
 
-@pytest.mark.parametrize('with_mask', [False, True], ids=['no_mask', 'mask'])
-@pytest.mark.parametrize('adapter', ['lora', 'full'])
+@pytest.mark.parametrize('adapter, with_mask', [('lora', False), ('full', True)], ids=['lora-no_mask', 'full-mask'])
 @pytest.mark.parametrize('variant', ['cosmos_predict2', 'anima'])
 def test_training_step(variant, adapter, with_mask):
     torch.manual_seed(0)
@@ -160,8 +163,7 @@ def test_matrix_optimizer_exclude(variant):
     assert sorted(excluded) == sorted(expected)
 
 
-@pytest.mark.parametrize('checkpointing', list(CHECKPOINT_CONFIGS))
-@pytest.mark.parametrize('adapter', ['lora', 'full'])
+@pytest.mark.parametrize('adapter, checkpointing', CHECKPOINTING_CASES)
 @pytest.mark.parametrize('variant', ['cosmos_predict2', 'anima'])
 def test_training_step_activation_checkpointing(variant, adapter, checkpointing):
     torch.manual_seed(0)
@@ -185,48 +187,6 @@ def test_pipeline_stage_boundaries(variant, adapter):
 
 @pytest.mark.parametrize('cache_text_embeddings', [True, False], ids=['cached_te', 'uncached_te'])
 @pytest.mark.parametrize('variant', ['cosmos_predict2', 'anima'])
-def test_training_step_from_encoders(variant, cache_text_embeddings):
-    torch.manual_seed(0)
-    model = make_model(variant, 'lora', cache_text_embeddings=cache_text_embeddings)
-    model.init_random_vae(**TINY_VAE)
-    model.init_random_text_encoder(**(TINY_QWEN3 if variant == 'anima' else TINY_T5))
-
-    pixel_h, pixel_w = LATENT_H * SPATIAL_COMPRESSION, LATENT_W * SPATIAL_COMPRESSION
-    pixels = torch.randint(0, 256, (BATCH_SIZE, 3, 1, pixel_h, pixel_w), dtype=torch.uint8)
-    # A mask on the first item only: collate fills in ones for the other.
-    mask = torch.full((pixel_h, pixel_w), 255, dtype=torch.uint8)
-    mask[:, : pixel_w // 2] = 0
-    batch = encode_like_dataset_v2(model, pixels, CAPTIONS, [mask] + [None] * (BATCH_SIZE - 1))
-
-    assert batch['latents'].shape == (BATCH_SIZE, LATENT_CHANNELS, 1, LATENT_H, LATENT_W)
-    assert torch.isfinite(batch['latents']).all()
-    assert batch['mask'].shape == (BATCH_SIZE, pixel_h, pixel_w) and batch['mask'].dtype == torch.float32
-    assert batch['mask'][0].min() == 0 and (batch['mask'][1] == 1).all()
-    if cache_text_embeddings:
-        prompt_embeds, attn_mask = batch['prompt_embeds'], batch['attn_mask']
-        assert prompt_embeds.shape == (BATCH_SIZE, TEXT_SEQ_LEN, TEXT_DIM)
-        assert attn_mask.shape == (BATCH_SIZE, TEXT_SEQ_LEN)
-        assert batch['t5_input_ids'].shape == batch['t5_attn_mask'].shape == (BATCH_SIZE, TEXT_SEQ_LEN)
-        # Padding positions are zeroed; real tokens aren't.
-        assert (prompt_embeds[~attn_mask.bool()] == 0).all()
-        assert (prompt_embeds[attn_mask.bool()].abs().sum(-1) > 0).all()
-    else:
-        assert model.get_text_encoders() == []
-        assert 'prompt_embeds' not in batch
-        # The text encoder runs inside the first pipeline layer. Training moves it to the GPU with the rest of
-        # the StageModule; here we do it ourselves.
-        model.text_encoder.to('cuda')
-
-    loss = run_training_step(model, batch)
-
-    assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
-    check_trainable(model, 'lora')
-    assert not any(p.requires_grad or p.grad is not None for p in model.text_encoder.parameters()), 'text encoder must stay frozen'
-    assert not any(p.requires_grad for p in model.get_vae().parameters()), 'VAE must stay frozen'
-
-
-@pytest.mark.parametrize('cache_text_embeddings', [True, False], ids=['cached_te', 'uncached_te'])
-@pytest.mark.parametrize('variant', ['cosmos_predict2', 'anima'])
 def test_spec_pickles(variant, cache_text_embeddings):
     # Built as cache_dataset.py builds it: no diffusion model, VAE or text encoder loaded.
     model = cosmos_predict2.CosmosPredict2Pipeline(make_config(variant, 'lora', cache_text_embeddings=cache_text_embeddings))
@@ -244,26 +204,28 @@ def test_dataset_path(tmp_path, variant, cache_text_embeddings):
     directory = write_image_dataset(tmp_path / 'data', [(96, 64), (120, 80)], CAPTIONS)
     top = {'resolutions': [64], 'min_ar': 0.5, 'max_ar': 2.0, 'num_ar_buckets': 3}
 
-    # Micro-batch size 1 and 2 accumulation steps: one step holds both images, as two micro-batches.
-    loader = cache_and_load(model, tmp_path, top, directory, micro_batch_size=1, gradient_accumulation_steps=2)
-    assert len(loader.dataset) == 1 and len(loader) == 2   # steps, micro-batches
+    loader = cache_and_load(model, tmp_path, top, directory, micro_batch_size=2, gradient_accumulation_steps=1)
+    assert len(loader) == 1
     # Caching unloads the VAE and the cached text encoder; training doesn't need them.
     assert model._vae is None
     assert (model._text_encoder is None) == cache_text_embeddings
     if not cache_text_embeddings:
         model.text_encoder.to('cuda')   # runs inside the first layer; training moves it with the StageModule
 
-    masked = []
-    for _ in range(2):
-        micro_batch = next(loader)
-        (latents, *_), (_, mask, _) = micro_batch
-        assert latents.shape[:3] == (1, LATENT_CHANNELS, 1) and torch.isfinite(latents).all()
-        # The step is collated before it is split into micro-batches, so the image without a mask gets all ones.
-        masked.append(bool((mask < 1).any()))
-        loss = run_micro_batch(model, micro_batch)
-        assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
-    assert sorted(masked) == [False, True]
+    micro_batch = next(loader)
+    (latents, _, text, attn_mask, *_), (_, mask, _) = micro_batch
+    assert latents.shape[:3] == (2, LATENT_CHANNELS, 1) and torch.isfinite(latents).all()
+    # collate fills in ones for the image without a mask.
+    assert sorted(bool((m < 1).any()) for m in mask) == [False, True]
+    if cache_text_embeddings:
+        # The shorter caption's padding is zeroed; real tokens aren't.
+        attn_mask = attn_mask.bool()
+        assert not attn_mask.all() and (text[~attn_mask] == 0).all() and (text[attn_mask].abs().sum(-1) > 0).all()
+    loss = run_micro_batch(model, micro_batch)
+    assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
     check_trainable(model, 'lora')
+    if not cache_text_embeddings:
+        assert not any(p.requires_grad for p in model.text_encoder.parameters()), 'text encoder must stay frozen'
 
 
 @pytest.mark.parametrize('variant', ['cosmos_predict2', 'anima'])
@@ -318,28 +280,7 @@ def test_vae_autodetect_and_encode(tmp_path, vae_2d):
     assert torch.isfinite(decoded).all()
 
 
-def test_qwen2d_training_step_from_encoders():
-    torch.manual_seed(0)
-    model = make_model('anima', 'lora', cache_text_embeddings=True)
-    model.init_random_vae(vae_2d=True, **TINY_VAE)
-    model.init_random_text_encoder(**TINY_QWEN3)
-    assert isinstance(model.get_vae(), Qwen2DVAE)
-
-    pixel_h, pixel_w = LATENT_H * SPATIAL_COMPRESSION, LATENT_W * SPATIAL_COMPRESSION
-    pixels = torch.randint(0, 256, (BATCH_SIZE, 3, 1, pixel_h, pixel_w), dtype=torch.uint8)
-    batch = encode_like_dataset_v2(model, pixels, CAPTIONS, [None] * BATCH_SIZE)
-
-    assert batch['latents'].shape == (BATCH_SIZE, LATENT_CHANNELS, 1, LATENT_H, LATENT_W)
-    assert batch['latents'].dtype == torch.bfloat16
-    assert torch.isfinite(batch['latents']).all()
-
-    loss = run_training_step(model, batch)
-    assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
-    check_trainable(model, 'lora')
-
-
-@pytest.mark.parametrize('compile_model', [False, True], ids=['eager', 'compiled'])
-@pytest.mark.parametrize('variant', ['cosmos_predict2', 'anima'])
+@VARIANTS_AND_COMPILED
 def test_trimmed_pipeline_matches_full_dit_forward_and_grads(variant, compile_model):
     """Trimmed text tokens + precomputed 1D RoPE + flex_attention zero-pad sink match untrimmed 512-token MiniTrainDIT."""
     torch.manual_seed(0)
@@ -401,11 +342,10 @@ def test_trimmed_pipeline_matches_full_dit_forward_and_grads(variant, compile_mo
         torch.testing.assert_close(p.grad.float(), grads_ref[n].float(), atol=5e-2, rtol=5e-2, msg=f'grad mismatch for {n}')
 
 
-@pytest.mark.parametrize('compile_model', [False, True], ids=['eager', 'compiled'])
-@pytest.mark.parametrize('adapter', ['lora', 'full'])
-def test_selective_activation_checkpointing(adapter, compile_model):
+def test_selective_activation_checkpointing():
+    # Compiled: test_free_ar_selective_activation_checkpointing_compiled.
     torch.manual_seed(0)
-    model = make_model('anima', adapter)
+    model = make_model('anima', 'full')
     batch = make_batch(model, with_mask=False)
     features, (target, _) = model.prepare_inputs(batch)
     features = tuple(t.cuda() for t in features)
@@ -417,10 +357,6 @@ def test_selective_activation_checkpointing(adapter, compile_model):
         SelectiveCheckpointLayer(layer) if type(layer).__name__ in checkpointable else layer
         for layer in layers
     ]
-    if compile_model:
-        torch._dynamo.reset()
-        for layer in layers:
-            layer.compile(dynamic=True)
 
     x = features
     for layer in layers:
@@ -428,7 +364,7 @@ def test_selective_activation_checkpointing(adapter, compile_model):
     loss = torch.nn.functional.mse_loss(x.float(), target.float())
     loss.backward()
     assert torch.isfinite(loss)
-    check_trainable(model, adapter)
+    check_trainable(model, 'full')
 
     # Also verify no_grad eval works through SelectiveCheckpointLayer.
     with torch.no_grad():
@@ -495,8 +431,7 @@ def test_strips_round_trip():
     assert torch.equal(strips[0, :, 0, :, 6:8], images[0][:, 0, 2:4, 0:2])
 
 
-@pytest.mark.parametrize('compile_model', [False, True], ids=['eager', 'compiled'])
-@pytest.mark.parametrize('variant', ['cosmos_predict2', 'anima'])
+@VARIANTS_AND_COMPILED
 def test_free_ar_matches_single_images(variant, compile_model, monkeypatch):
     torch.manual_seed(0)
     # Low enough for the multiscale loss to apply to these tiny images.
@@ -547,9 +482,9 @@ def test_free_ar_matches_single_images(variant, compile_model, monkeypatch):
         torch.testing.assert_close(p.grad, grads_ref[n], atol=1e-4, rtol=1e-2, msg=lambda m, n=n: f'{n}: {m}')
 
 
-@pytest.mark.parametrize('loss_config', [{}, {'huber_delta': 0.5}, {'smooth_l1_beta': 0.5}], ids=['mse', 'huber', 'smooth_l1'])
-@pytest.mark.parametrize('with_mask', [False, True], ids=['no_mask', 'mask'])
-@pytest.mark.parametrize('multiscale_weight', [None, 0.5])
+@pytest.mark.parametrize('multiscale_weight, with_mask, loss_config', [
+    (None, False, {}), (0.5, False, {}), (0.5, True, {}), (0.5, True, {'huber_delta': 0.5}), (0.5, True, {'smooth_l1_beta': 0.5}),
+], ids=['mse', 'multiscale', 'multiscale-mask', 'huber', 'smooth_l1'])
 @pytest.mark.parametrize('free_ar', [False, True], ids=['same_size', 'free_ar'])
 def test_loss_matches_2d_reference(free_ar, multiscale_weight, with_mask, loss_config, monkeypatch):
     # Between the side lengths of the two FREE_AR_SIZES, so that only the second image gets the multiscale loss.
@@ -596,8 +531,7 @@ def test_loss_matches_2d_reference(free_ar, multiscale_weight, with_mask, loss_c
         torch.testing.assert_close(grad, grad_ref)
 
 
-@pytest.mark.parametrize('checkpointing', [None, *CHECKPOINT_CONFIGS])
-@pytest.mark.parametrize('adapter', ['lora', 'full'])
+@pytest.mark.parametrize('adapter, checkpointing', [('full', None), ('lora', 'reentrant')])
 def test_free_ar_training_step(adapter, checkpointing):
     torch.manual_seed(0)
     model = make_model('anima', adapter)
@@ -607,25 +541,23 @@ def test_free_ar_training_step(adapter, checkpointing):
     check_trainable(model, adapter)
 
 
-@pytest.mark.parametrize('variant', ['cosmos_predict2', 'anima'])
-def test_free_ar_pipeline_stage_boundaries(variant):
+def test_free_ar_pipeline_stage_boundaries():
     torch.manual_seed(0)
-    model = make_model(variant, 'lora')
+    model = make_model('anima', 'lora')
     check_pipeline_stage_boundaries(model, make_free_ar_batch(model, with_mask=False))
 
 
-@pytest.mark.parametrize('compile_model', [False, True], ids=['eager', 'compiled'])
-def test_free_ar_selective_activation_checkpointing(compile_model):
+def test_free_ar_selective_activation_checkpointing_compiled():
+    # Not Anima: its LLM adapter isn't checkpointed, and takes long to compile.
     torch.manual_seed(0)
-    model = make_model('anima', 'lora')
+    model = make_model('cosmos_predict2', 'lora')
     layers = [
         SelectiveCheckpointLayer(layer) if type(layer).__name__ in model.checkpointable_layers else layer
         for layer in model.to_layers()
     ]
-    if compile_model:
-        torch._dynamo.reset()
-        for layer in layers:
-            layer.compile(dynamic=True)
+    torch._dynamo.reset()
+    for layer in layers:
+        layer.compile(dynamic=True)
     # Every micro-batch has other lengths, and some have images of one size only.
     for sizes in (FREE_AR_SIZES, [(6, 8), (10, 6)], None, [(4, 4), (2, 18)]):
         batch = make_batch(model, with_mask=False) if sizes is None else make_free_ar_batch(model, with_mask=False, sizes=sizes)

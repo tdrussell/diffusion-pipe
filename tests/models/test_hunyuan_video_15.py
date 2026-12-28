@@ -11,9 +11,8 @@ if not torch.cuda.is_available():
 from models import hunyuan_video_15  # noqa: E402
 from tests.dataset_v2.make_testdata import write_video  # noqa: E402
 from tests.models.comfy_image_model_tests import ComfyImageModelTests  # noqa: E402
-from tests.models.dataset_path import cache_and_load, encode_like_dataset_v2  # noqa: E402
-from tests.models.image_model_tests import BATCH_SIZE, CAPTIONS  # noqa: E402
-from tests.models.training_step import run_forward, run_micro_batch, run_training_step  # noqa: E402
+from tests.models.dataset_path import cache_and_load  # noqa: E402
+from tests.models.training_step import run_forward, run_micro_batch  # noqa: E402
 
 pytestmark = pytest.mark.gpu
 
@@ -42,6 +41,7 @@ class TestHunyuanVideo15(ComfyImageModelTests):
     spatial_compression = 16
     latent_frames = 1
     text_dim = TEXT_DIM
+
     @property
     def unused_params(self):
         # vision_in: only for image-to-video, which isn't supported. The last block's text output: no block after it.
@@ -67,24 +67,24 @@ class TestHunyuanVideo15(ComfyImageModelTests):
                 'byt5_attention_mask_0': [torch.ones(n, dtype=torch.int64) for n in byt5_lengths]}
         return {**super().make_batch(with_mask, lengths), **byt5}
 
-    def video_pixels(self, frames=9):
-        pixel_h, pixel_w = self.latent_h * self.spatial_compression, self.latent_w * self.spatial_compression
-        return torch.randint(0, 256, (BATCH_SIZE, 3, frames, pixel_h, pixel_w), dtype=torch.uint8)
-
-    def test_video_training_step(self):
-        torch.manual_seed(0)
-        model = self.make_model('lora', with_encoders=True)
-        # 9 frames: 3 latent frames.
-        batch = encode_like_dataset_v2(model, self.video_pixels(), CAPTIONS, [None] * BATCH_SIZE)
-        assert batch['latents'].shape == (BATCH_SIZE, 32, 3, self.latent_h, self.latent_w)
-        loss = run_training_step(model, batch)
-        assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
+    def check_full_model(self, model, saved):
+        # Loads strictly into ComfyUI's model of the same size, after ComfyUI's key processing for HunyuanVideo files.
+        import comfy.ldm.hunyuan_video.model
+        import comfy.ops
+        import comfy.supported_models
+        state_dict = comfy.supported_models.HunyuanVideo15.process_unet_state_dict(None, saved)
+        params = {'image_model': 'hunyuan_video', 'in_channels': 65, 'out_channels': 32, 'vec_in_dim': None,
+                  'mlp_ratio': 4.0, 'depth_single_blocks': 0, 'theta': 256, 'patch_size': [1, 1, 1], 'qkv_bias': True,
+                  'guidance_embed': False, 'byt5': True, 'meanflow': False, 'use_cond_type_embedding': True,
+                  'vision_in_dim': 1152, 'meanflow_sum': True, **TINY_UNET}
+        comfy_model = comfy.ldm.hunyuan_video.model.HunyuanVideo(**params, operations=comfy.ops.disable_weight_init)
+        comfy_model.load_state_dict(state_dict, strict=True)
 
     def test_video_dataset_path(self, tmp_path):
         torch.manual_seed(0)
         model = self.make_model('lora', with_encoders=True)
         videos = tmp_path / 'data' / 'videos'
-        for i, caption in enumerate(QUOTED_CAPTIONS[:2]):
+        for i, caption in enumerate(QUOTED_CAPTIONS[1:]):
             write_video(str(videos / f'v{i}.mp4'), 96, 64, 24, 12)   # 12 frames at 24 fps: 9 frames
             (videos / f'v{i}.txt').write_text(caption)
         top = {'resolutions': [64], 'min_ar': 0.5, 'max_ar': 2.0, 'num_ar_buckets': 3, 'frame_buckets': [1, 9]}
@@ -93,7 +93,8 @@ class TestHunyuanVideo15(ComfyImageModelTests):
         micro_batch = next(loader)
         (x, _, _, _, byt5, byt5_mask), _ = micro_batch
         assert x.shape[:3] == (2, 65, 3), x.shape   # noisy latents, image conditioning (zeros), mask
-        assert byt5.shape[0] == 2 and byt5_mask.sum(1).min() > 0, byt5_mask
+        # One caption with quoted text and one without.
+        assert byt5.shape[0] == 2 and sorted((byt5_mask.sum(1) > 0).tolist()) == [False, True], byt5_mask
         loss = run_micro_batch(model, micro_batch)
         assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
 
@@ -131,30 +132,3 @@ class TestHunyuanVideo15(ComfyImageModelTests):
             torch.manual_seed(1)
             outputs.append(run_forward(model, batch)[0][0].float())
         torch.testing.assert_close(outputs[0], outputs[1], atol=self.padding_atol, rtol=2e-2)
-
-    def test_training_step_with_quoted_captions(self):
-        torch.manual_seed(0)
-        model = self.make_model('full', with_encoders=True)
-        pixels = torch.randint(0, 256, (3, 3, 1, self.latent_h * 16, self.latent_w * 16), dtype=torch.uint8)
-        batch = encode_like_dataset_v2(model, pixels, QUOTED_CAPTIONS, [None] * 3)
-        loss = run_training_step(model, batch)
-        assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
-        self.check_trainable(model, 'full')   # byt5_in gets gradients
-
-    def test_full_model_loads_in_comfyui(self, tmp_path):
-        # The saved full model (ComfyUI's parameter names, no prefix) loads strictly into ComfyUI's model of the same
-        # size, after ComfyUI's key processing for HunyuanVideo files.
-        import comfy.ldm.hunyuan_video.model
-        import comfy.ops
-        import comfy.supported_models
-        from tests.models.saving import save_full_model
-        torch.manual_seed(0)
-        model = self.make_model('full')
-        _, state_dict, _ = save_full_model(model, tmp_path)
-        state_dict = comfy.supported_models.HunyuanVideo15.process_unet_state_dict(None, state_dict)
-        params = {'image_model': 'hunyuan_video', 'in_channels': 65, 'out_channels': 32, 'vec_in_dim': None,
-                  'mlp_ratio': 4.0, 'depth_single_blocks': 0, 'theta': 256, 'patch_size': [1, 1, 1], 'qkv_bias': True,
-                  'guidance_embed': False, 'byt5': True, 'meanflow': False, 'use_cond_type_embedding': True,
-                  'vision_in_dim': 1152, 'meanflow_sum': True, **TINY_UNET}
-        comfy_model = comfy.ldm.hunyuan_video.model.HunyuanVideo(**params, operations=comfy.ops.disable_weight_init)
-        comfy_model.load_state_dict(state_dict, strict=True)

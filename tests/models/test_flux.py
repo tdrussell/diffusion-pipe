@@ -1,22 +1,16 @@
 """Flux (and Flux Kontext): the shared image model tests (image_model_tests.py), with tiny random models, plus
 reference images (control_path). Two text encoders: CLIP-L (pooled only) and T5; the shared text tests look at T5."""
 
-
-import numpy as np
 import pytest
 import torch
-from PIL import Image
 
 if not torch.cuda.is_available():
     pytest.skip('needs an NVIDIA GPU', allow_module_level=True)
 
 from models import flux  # noqa: E402
-from tests.models.image_model_tests import NOT_LOADED, ImageModelTests  # noqa: E402
-from tests.models.dataset_path import cache_and_load, write_image_dataset  # noqa: E402
+from tests.models.image_model_tests import NOT_LOADED, ImageModelTests, ReferenceTests  # noqa: E402
 from tests.models.saving import save_full_model  # noqa: E402
-from tests.models.training_step import (  # noqa: E402
-    check_pipeline_stage_boundaries, run_forward, run_micro_batch, run_training_step,
-)
+from tests.models.training_step import run_micro_batch  # noqa: E402
 
 pytestmark = pytest.mark.gpu
 
@@ -24,7 +18,7 @@ CLIP_DIM, T5_DIM = 32, 64
 T5_SEQ_LEN = 512    # the Diffusers pipeline pads T5 to this
 
 
-class TestFlux(ImageModelTests):
+class TestFlux(ImageModelTests, ReferenceTests):
     pipeline_class = flux.FluxPipeline
     model_type = 'flux'
     latent_channels = 16
@@ -34,7 +28,7 @@ class TestFlux(ImageModelTests):
     text_embeds_key, text_mask_key = 't5_embed', None
     text_seq_len = T5_SEQ_LEN
     text_encoder_index = 1
-    # test_missing_references_are_invisible: the tiny random model's outputs are ~5; bfloat16 rounding with another
+    # test_padded_references_are_invisible: the tiny random model's outputs are ~5; bfloat16 rounding with another
     # sequence length gives differences up to ~0.06, attending to the padded reference ~0.6-1.
     padding_atol = 0.15
     adapter_key_prefix = 'transformer.'   # Diffusers format (save_lora_weights), without PEFT's adapter_config.json
@@ -62,9 +56,6 @@ class TestFlux(ImageModelTests):
     def encoders_loaded(self, model):
         p = model.diffusers_pipeline
         return any(m is not None for m in (p.vae, p.text_encoder, p.text_encoder_2))
-
-    def encoder_modules(self, model):
-        return [model.vae, model.text_encoder, model.text_encoder_2]
 
     def adapter_load_back(self):
         # As train.py loads adapter.init_from_existing: configure_adapter skips it, and load_adapter_weights creates
@@ -113,32 +104,12 @@ class TestFlux(ImageModelTests):
 
     # ---------------------------------------------------------------- reference images (Flux Kontext)
 
-    def make_batch_with_refs(self, num_refs, with_mask=True):
-        """A cached batch whose items have num_refs reference latents each (control_path; resized to the target)."""
-        batch = self.make_batch(with_mask)
-        shape = (self.latent_channels, self.latent_h, self.latent_w)
-        batch['ref_latents'] = [[torch.randn(shape) for _ in range(num_refs)] for _ in batch['caption']]
-        return batch
-
-    @pytest.mark.parametrize('num_refs', [1, 2])
-    @pytest.mark.parametrize('adapter', ['lora', 'full'])
-    def test_training_step_with_references(self, adapter, num_refs):
-        torch.manual_seed(0)
-        model = self.make_model(adapter)
-        loss = run_training_step(model, self.make_batch_with_refs(num_refs))
-        assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
-        self.check_trainable(model, adapter)
-
-    def test_pipeline_stage_boundaries_with_references(self):
-        torch.manual_seed(0)
-        check_pipeline_stage_boundaries(self.make_model('lora'), self.make_batch_with_refs(2))
-
     def test_reference_positions(self):
         # References follow the target's tokens, at position index 1, side by side as ComfyUI's default ("offset")
         # method places them: the target (8x6 latent pixels, 4x3 patches) is taller than wide, so the second reference
         # goes to its right, 3 patches over.
         model = self.make_model('lora')
-        (x, *_, img_ids, _, _, img_seq_len, _), (target, _) = model.prepare_inputs(self.make_batch_with_refs(2))
+        (x, *_, img_ids, _, _, img_seq_len, _), (target, _) = model.prepare_inputs(self.make_batch_with_refs([[(8, 6)] * 2] * 2))
         n = (self.latent_h // 2) * (self.latent_w // 2)
         assert img_seq_len.tolist() == [n] * 2 and x.shape[1] == 3 * n and target.shape[1] == n
         rows, cols = torch.meshgrid(torch.arange(self.latent_h // 2), torch.arange(self.latent_w // 2), indexing='ij')
@@ -169,81 +140,11 @@ class TestFlux(ImageModelTests):
             assert alone.keys() == mixed.keys()
             assert all(torch.equal(alone[p], mixed[p]) for p in alone)
 
-    def test_training_step_with_different_reference_sizes(self):
-        torch.manual_seed(0)
-        model = self.make_model('lora')
-        batch = self.make_batch(with_mask=True)
-        batch['ref_latents'] = [[torch.randn(self.latent_channels, h, w) for h, w in sizes]
-                                for sizes in ([(8, 6), (4, 10)], [(6, 8)])]
-        loss = run_training_step(model, batch)
-        assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
-        self.check_trainable(model, 'lora')
-        check_pipeline_stage_boundaries(model, batch)
-
-    @pytest.mark.parametrize('adapter', ['lora', 'full'])
-    def test_training_step_with_different_reference_counts(self, adapter):
-        # Directories with and without control_path share buckets, so a micro-batch can mix them.
-        torch.manual_seed(0)
-        model = self.make_model(adapter)
-        batch = self.make_batch_with_refs(2)
-        batch['ref_latents'][1] = batch['ref_latents'][1][:1]
-        loss = run_training_step(model, batch)
-        assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
-        self.check_trainable(model, adapter)
-        check_pipeline_stage_boundaries(model, batch)
-
-    @torch.no_grad()
-    @pytest.mark.parametrize('other_refs', [1, 2])
-    def test_missing_references_are_invisible(self, other_refs):
-        # An item without references gives the same prediction whether or not another item of its micro-batch has
-        # references (padded for it, and masked), as it does alone at inference.
-        torch.manual_seed(0)
-        model = self.make_model('lora')
-        without = self.make_batch_with_refs(0)
-        mixed = self.make_batch_with_refs(other_refs)
-        mixed = {**without, 'ref_latents': [[], mixed['ref_latents'][1]]}
-        outputs = []
-        for batch in (without, mixed):
-            torch.manual_seed(1)
-            outputs.append(run_forward(model, batch)[0][0].float())
-        torch.testing.assert_close(outputs[0], outputs[1], atol=self.padding_atol, rtol=2e-2)
-
-    @torch.no_grad()
-    def test_padded_references_are_invisible(self):
-        # An item's prediction doesn't change when another item of its micro-batch has more references, or references
-        # of other sizes (ref_sizing = 'own_ar').
-        torch.manual_seed(0)
-        model = self.make_model('lora')
-        base = self.make_batch(with_mask=True)
-
-        def ref(h, w):
-            return torch.randn(self.latent_channels, h, w)
-
-        own = [ref(8, 6), ref(4, 10)]
-        for theirs in ([ref(6, 8)], [ref(4, 12), ref(10, 4)], [ref(10, 10), ref(4, 4), ref(8, 6)]):
-            outputs = []
-            for refs in ([own, own], [own, theirs]):
-                torch.manual_seed(1)
-                outputs.append(run_forward(model, {**base, 'ref_latents': refs})[0][0].float())
-            torch.testing.assert_close(outputs[0], outputs[1], atol=self.padding_atol, rtol=2e-2)
-
     @pytest.mark.parametrize('ref_sizing', [None, 'own_ar'])
     def test_dataset_path_with_references(self, tmp_path, ref_sizing):
         torch.manual_seed(0)
         model = self.make_model('lora', with_encoders=True)
-        directory = write_image_dataset(tmp_path / 'data', [(96, 64), (120, 80)], ['a cat', 'a dog'])
-        controls = tmp_path / 'data' / 'controls'
-        controls.mkdir()
-        rng = np.random.default_rng(1)
-        for i, (w, h) in enumerate([(50, 70), (64, 64)]):   # other sizes and aspect ratios than the targets
-            Image.fromarray(rng.integers(0, 256, (h, w, 3), dtype=np.uint8)).save(controls / f'img{i}.png')
-        directory['control_path'] = str(controls)
-        if ref_sizing is not None:
-            directory['ref_sizing'] = ref_sizing
-        top = {'resolutions': [64], 'min_ar': 0.5, 'max_ar': 2.0, 'num_ar_buckets': 3}
-
-        loader = cache_and_load(model, tmp_path, top, directory, micro_batch_size=2, gradient_accumulation_steps=1)
-        micro_batch = next(loader)
+        micro_batch = self.load_reference_dataset(model, tmp_path, **({'ref_sizing': ref_sizing} if ref_sizing else {}))
         (x, *_, img_seq_len, key_mask), (target, *_) = micro_batch
         assert img_seq_len[0] == target.shape[1]     # the target's tokens, then the reference's
         ref_mask = key_mask[:, -(x.shape[1] - target.shape[1]):]

@@ -72,7 +72,7 @@ def _fail(what, returncode, log, log_path):
     raise AssertionError(f'{what} failed (exit {returncode}). Full log: {log_path}\n...\n{tail}')
 
 
-def launch_train(config_path, log_path, num_gpus=1, resume=False, timeout=900, extra_args=(), use_torchrun=None):
+def launch_train(config_path, log_path, num_gpus=1, resume=False, timeout=900, use_torchrun=None):
     """Launch `train.py` from the repo root and wait. Uses plain `python` for 1 GPU (unless use_torchrun=True) and
     `torchrun` for multi-GPU. Returns (exit code or 'timeout', log text)."""
     if use_torchrun is None:
@@ -88,7 +88,6 @@ def launch_train(config_path, log_path, num_gpus=1, resume=False, timeout=900, e
         cmd = [sys.executable, 'train.py', '--config', str(config_path)]
     if resume:
         cmd.append('--resume_from_checkpoint')
-    cmd.extend(extra_args)
     return _run_logged(cmd, log_path, timeout)
 
 

@@ -15,12 +15,10 @@ if not torch.cuda.is_available():
 from dataset_v2.media import SourceMedia  # noqa: E402
 from dataset_v2.spec import TextEncodeBatch  # noqa: E402
 from models import qwen_image  # noqa: E402
-from tests.models.comfy_image_model_tests import ComfyImageModelTests  # noqa: E402
-from tests.models.dataset_path import FileReader, cache_and_load, write_image_dataset  # noqa: E402
-from tests.models.saving import save_full_model  # noqa: E402
-from tests.models.training_step import (  # noqa: E402
-    check_pipeline_stage_boundaries, run_forward, run_micro_batch, run_training_step,
-)
+from tests.models.comfy_image_model_tests import ComfyImageModelTests, ComfyModelHooks  # noqa: E402
+from tests.models.dataset_path import FileReader  # noqa: E402
+from tests.models.image_model_tests import DiffusionModelTests, ReferenceTests  # noqa: E402
+from tests.models.training_step import run_micro_batch  # noqa: E402
 
 pytestmark = pytest.mark.gpu
 
@@ -30,7 +28,7 @@ TINY_UNET = dict(num_layers=2, num_attention_heads=2, attention_head_dim=64, axe
                  joint_attention_dim=TEXT_DIM)
 
 
-class QwenImageTests(ComfyImageModelTests):
+class QwenImageHooks(ComfyModelHooks):
     pipeline_class = qwen_image.QwenImagePipeline
     model_type = 'qwen_image'
     text_encoder_type = 'qwen_image'
@@ -65,6 +63,15 @@ class QwenImageTests(ComfyImageModelTests):
         model.init_random_text_encoder(hidden_size=TEXT_DIM, intermediate_size=128, num_hidden_layers=2,
                                        num_attention_heads=2, num_key_value_heads=1)
 
+    def check_full_model(self, model, saved):
+        # Loads strictly into ComfyUI's model of the same size; for 2511 with the buffer ComfyUI detects it by.
+        import comfy.ops
+        comfy_model = comfy.ldm.qwen_image.model.QwenImageTransformer2DModel(
+            in_channels=64, out_channels=16, **TINY_UNET, **self.unet_overrides, operations=comfy.ops.disable_weight_init)
+        comfy_model.load_state_dict(saved, strict=True)
+
+
+class TestQwenImage(QwenImageHooks, ComfyImageModelTests):
     def test_lora_leaves_out_last_text_output(self):
         model = self.make_model('lora')
         last = f'transformer_blocks.{TINY_UNET["num_layers"] - 1}.'
@@ -78,19 +85,6 @@ class QwenImageTests(ComfyImageModelTests):
         with pytest.raises(ValueError, match='diffusers_path'):
             self.pipeline_class(config)
 
-    def test_full_model_loads_in_comfyui(self, tmp_path):
-        # The saved full model (ComfyUI's parameter names, no prefix) loads strictly into ComfyUI's model of the same
-        # size; for 2511 with the buffer ComfyUI detects it by.
-        import comfy.ops
-        torch.manual_seed(0)
-        model = self.make_model('full')
-        _, state_dict, _ = save_full_model(model, tmp_path)
-        comfy_model = comfy.ldm.qwen_image.model.QwenImageTransformer2DModel(
-            in_channels=64, out_channels=16, **TINY_UNET, **self.unet_overrides, operations=comfy.ops.disable_weight_init)
-        comfy_model.load_state_dict(state_dict, strict=True)
-
-
-class TestQwenImage(QwenImageTests):
     def test_references_need_edit_mode(self):
         model = self.make_model('lora')
         with pytest.raises(ValueError, match='edit_mode'):
@@ -100,77 +94,8 @@ class TestQwenImage(QwenImageTests):
         assert not spec.ref_sizing_configurable     # sized as ComfyUI's edit nodes size them, so not a dataset setting
 
 
-class EditTests(QwenImageTests):
-    """Reference images. Reference latents keep their own aspect ratio (as ComfyUI sizes them), so items of a
-    micro-batch can have references of different sizes, and numbers."""
-    max_refs = 1
-
-    def ref_latent(self, h, w):
-        return torch.randn(self.latent_channels, 1, h, w)
-
-    def make_batch_with_refs(self, ref_shapes, with_mask=True):
-        """ref_shapes: per item, the (h, w) of each reference latent."""
-        batch = self.make_batch(with_mask)
-        batch['ref_latents'] = [[self.ref_latent(h, w) for h, w in shapes] for shapes in ref_shapes]
-        return batch
-
-    def ref_shapes(self, n):
-        return [[(6, 10), (4, 4)][:n], [(9, 7), (6, 10)][:n]]   # odd sizes: padded to the patch size
-
-    @pytest.mark.parametrize('adapter', ['lora', 'full'])
-    def test_training_step_with_references(self, adapter):
-        torch.manual_seed(0)
-        model = self.make_model(adapter)
-        loss = run_training_step(model, self.make_batch_with_refs(self.ref_shapes(self.max_refs)))
-        assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
-        self.check_trainable(model, adapter)
-
-    def test_pipeline_stage_boundaries_with_references(self):
-        torch.manual_seed(0)
-        batch = self.make_batch_with_refs([[(6, 10)] * self.max_refs, []])
-        check_pipeline_stage_boundaries(self.make_model('lora'), batch)
-
-    def test_reference_positions(self):
-        # As ComfyUI's "index" methods: reference j at position index j + 1, on its own grid centered at 0, after the
-        # image's tokens.
-        model = self.make_model('lora')
-        (_, _, _, ref_tokens, ref_ids, key_mask), _ = model.prepare_inputs(self.make_batch_with_refs([[(6, 10)], [(9, 7)]]))
-        assert ref_tokens.shape == (2, 5 * 4, 64)    # the larger: 9x7 padded to 10x8, 2x2 patches
-        ids = ref_ids[0, :15]
-        assert (ids[:, 0] == 1).all()
-        assert ids[:, 1].unique().tolist() == [-1, 0, 1] and ids[:, 2].unique().tolist() == [-2, -1, 0, 1, 2]
-        n_img = (self.latent_h // 2) * (self.latent_w // 2)
-        assert key_mask.shape[1] == 40 + n_img + 20 and key_mask[0, -5:].sum() == 0 and key_mask[1, -20:].all()
-
-    @torch.no_grad()
-    def test_padded_references_are_invisible(self):
-        # An item's prediction doesn't change when another item of its micro-batch has more or larger references
-        # (padded for it, and masked), or when it has none and the other has some: as alone at inference.
-        torch.manual_seed(0)
-        model = self.make_model('lora')
-        base = self.make_batch(with_mask=False)
-        own = [self.ref_latent(6, 10)]
-        other = [self.ref_latent(9, 7), self.ref_latent(6, 10)][:self.max_refs]
-        for mine, theirs in [(own, own), (own, other + [self.ref_latent(8, 12)][:1]), ([], other)]:
-            outputs = []
-            for refs in ([mine, mine], [mine, theirs]):
-                torch.manual_seed(1)
-                outputs.append(run_forward(model, {**base, 'ref_latents': refs})[0][0].float())
-            torch.testing.assert_close(outputs[0], outputs[1], atol=self.padding_atol, rtol=2e-2)
-
-    def test_dataset_spec(self):
-        model = self.pipeline_class(self.make_config('lora'))
-        spec = model.get_dataset_spec()
-        sizing = qwen_image.EDIT_MODES[self.edit_mode]
-        assert spec.ref_sizing == sizing['latent']
-        assert spec.text_encoders[0].uses_refs and spec.text_encoders[0].ref_sizing == sizing['vlm']
-        # The mode is part of the cache fingerprints.
-        other = 'edit' if self.edit_mode == 'edit_plus' else 'edit_plus'
-        config = self.make_config('lora')
-        config['model']['edit_mode'] = other
-        other_spec = self.pipeline_class(config).get_dataset_spec()
-        assert other_spec.latent_fingerprint != spec.latent_fingerprint
-        assert other_spec.text_encoders[0].fingerprint != spec.text_encoders[0].fingerprint
+class EditTests(QwenImageHooks, ReferenceTests):
+    """Reference images, which keep their own aspect ratio (as ComfyUI sizes them)."""
 
     @torch.no_grad()
     def test_text_encoding_with_references(self):
@@ -197,17 +122,7 @@ class EditTests(QwenImageTests):
     def test_dataset_path_with_references(self, tmp_path):
         torch.manual_seed(0)
         model = self.make_model('lora', with_encoders=True)
-        directory = write_image_dataset(tmp_path / 'data', [(96, 64), (120, 80)], ['a cat', 'a dog'])
-        controls = tmp_path / 'data' / 'controls'
-        controls.mkdir()
-        rng = np.random.default_rng(1)
-        for i, (w, h) in enumerate([(50, 70), (64, 64)]):   # other aspect ratios than the targets, and each other
-            Image.fromarray(rng.integers(0, 256, (h, w, 3), dtype=np.uint8)).save(controls / f'img{i}.png')
-        directory['control_path'] = str(controls)
-        top = {'resolutions': [64], 'min_ar': 0.5, 'max_ar': 2.0, 'num_ar_buckets': 3}
-
-        loader = cache_and_load(model, tmp_path, top, directory, micro_batch_size=2, gradient_accumulation_steps=1)
-        micro_batch = next(loader)
+        micro_batch = self.load_reference_dataset(model, tmp_path)
         (x, _, _, ref_tokens, _, key_mask), _ = micro_batch
         # The references at about 1024x1024 pixels, their own aspect ratios (as ComfyUI): different token counts,
         # the shorter padded and masked.
@@ -249,6 +164,19 @@ class EditTests(QwenImageTests):
 
 class TestQwenImageEdit(EditTests):
     edit_mode = 'edit'
+    max_refs = 1
+
+    def test_reference_positions(self):
+        # As ComfyUI's "index" methods: reference j at position index j + 1, on its own grid centered at 0, after the
+        # image's tokens.
+        model = self.make_model('lora')
+        (_, _, _, ref_tokens, ref_ids, key_mask), _ = model.prepare_inputs(self.make_batch_with_refs([[(6, 10)], [(9, 7)]]))
+        assert ref_tokens.shape == (2, 5 * 4, 64)    # the larger: 9x7 padded to 10x8, 2x2 patches
+        ids = ref_ids[0, :15]
+        assert (ids[:, 0] == 1).all()
+        assert ids[:, 1].unique().tolist() == [-1, 0, 1] and ids[:, 2].unique().tolist() == [-2, -1, 0, 1, 2]
+        n_img = (self.latent_h // 2) * (self.latent_w // 2)
+        assert key_mask.shape[1] == 40 + n_img + 20 and key_mask[0, -5:].sum() == 0 and key_mask[1, -20:].all()
 
     def test_one_reference_only(self):
         model = self.make_model('lora')
@@ -256,20 +184,20 @@ class TestQwenImageEdit(EditTests):
         with pytest.raises(ValueError, match='one reference'):
             model._check_refs([[ref, ref]])
 
+    def test_edit_mode_is_in_the_cache_fingerprints(self):
+        config = self.make_config('lora')
+        spec = self.pipeline_class(config).get_dataset_spec()
+        config['model']['edit_mode'] = 'edit_plus'
+        other_spec = self.pipeline_class(config).get_dataset_spec()
+        assert other_spec.latent_fingerprint != spec.latent_fingerprint
+        assert other_spec.text_encoders[0].fingerprint != spec.text_encoders[0].fingerprint
 
-class TestQwenImageEdit2511(EditTests):
+
+class TestQwenImageEdit2511(EditTests, DiffusionModelTests):
     # edit_plus, with 2511's reference method: reference tokens modulated as at timestep 0.
     edit_mode = 'edit_plus'
     unet_overrides = {'default_ref_method': 'index_timestep_zero'}
-    max_refs = 2
-
-    def test_full_model_saving(self, tmp_path):
-        # The parameters, plus the empty buffer by which ComfyUI detects 2511 (see test_full_model_loads_in_comfyui).
-        torch.manual_seed(0)
-        model = self.make_model('full')
-        _, saved, pipeline_model = save_full_model(model, tmp_path)
-        params = {p.original_name for p in pipeline_model.parameters() if hasattr(p, 'original_name')}
-        assert set(saved) == params | {'__index_timestep_zero__'}
+    full_model_extra_keys = ('__index_timestep_zero__',)     # the empty buffer by which ComfyUI detects 2511
 
     @torch.no_grad()
     def test_references_modulated_at_timestep_zero(self):

@@ -54,9 +54,6 @@ class TestChroma(ImageModelTests):
     def encoders_loaded(self, model):
         return model.diffusers_pipeline.vae is not None or model.diffusers_pipeline.text_encoder_2 is not None
 
-    def encoder_modules(self, model):
-        return [model.vae, model.text_encoder_2]
-
     # Chroma attends to one padding token after the caption, as its training code and Diffusers do (kept on purpose,
     # decided 2026-12-12, docs/working_docs/DATASET_V2_MIGRATION.md). So padding is invisible down to caption + one
     # padding token, not down to the caption alone (where ComfyUI inference without padding differs).

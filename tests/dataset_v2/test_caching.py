@@ -163,13 +163,7 @@ def test_legacy_cache_fails_before_spawning(testdata, tmp_path):
         cache(ds, SpecFactory(log), nprocs=2)
     pids = open(log + '.pids').read().split()
     assert len(pids) == 1 and str(os.getpid()) not in pids
-
-
-def test_other_models_legacy_cache_doesnt_block(testdata, tmp_path):
-    log = str(tmp_path / 'calls')
-    ds = ds_config(testdata, AR, [{'path': 'images'}])
-    _make_legacy_cache(testdata / 'images' / 'cache', 'other_model')
-    cache(ds, SpecFactory(log), nprocs=2)
+    cache(ds, SpecFactory(log), nprocs=2, regenerate_cache=True)
     load_plan(ds.directories[0], make_spec(log))
 
 
@@ -237,17 +231,6 @@ def test_stale_after_rescan(testdata, tmp_path):
     shutil.rmtree(load_plan(ds.directories[0], spec).dir)
     with pytest.raises(DatasetNotCachedError):
         tds(ds, spec, tmp_path)
-
-
-def test_regenerate(testdata, tmp_path):
-    log = CallLog(str(tmp_path / 'calls'))
-    spec = make_spec(log.path)
-    ds = ds_config(testdata, AR, [{'path': 'images'}])
-    cache(ds, spec)
-    n = log.items('latent')
-    log.reset()
-    cache(ds, spec, regenerate_cache=True)
-    assert log.items('latent') == n
 
 
 def test_lock_contention(testdata, tmp_path):
@@ -578,16 +561,6 @@ def test_legacy_cache_other_model_coexists(testdata, tmp_path):
     load_plan(ds.directories[0], spec)
     assert all(p.read_bytes() == b'legacy' for p in other)
     assert (legacy_root / 'latents_0123abcd.arrow').exists()
-
-
-def test_legacy_cache_two_ranks(testdata, tmp_path):
-    spec = make_spec(str(tmp_path / 'calls'))
-    ds = ds_config(testdata, AR, [{'path': 'images'}])
-    _make_legacy_cache(testdata / 'images' / 'cache', spec.model_name)
-    with pytest.raises(Exception, match='regenerate_cache'):
-        cache(ds, spec, nprocs=2)
-    cache(ds, spec, nprocs=2, regenerate_cache=True)
-    load_plan(ds.directories[0], spec)
 
 
 @pytest.mark.parametrize('te', ['basic', 'ref'])

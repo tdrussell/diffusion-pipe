@@ -21,10 +21,12 @@ import safetensors.torch  # noqa: E402
 
 from models import wan  # noqa: E402
 from tests.dataset_v2.make_testdata import write_video  # noqa: E402
-from tests.models.comfy_image_model_tests import ComfyImageModelTests  # noqa: E402
-from tests.models.dataset_path import cache_and_load, encode_like_dataset_v2  # noqa: E402
-from tests.models.image_model_tests import BATCH_SIZE, CAPTIONS, NOT_LOADED  # noqa: E402
-from tests.models.training_step import check_pipeline_stage_boundaries, run_micro_batch, run_training_step  # noqa: E402
+from tests.models.comfy_image_model_tests import ComfyImageModelTests, ComfyModelHooks  # noqa: E402
+from tests.models.dataset_path import cache_and_load  # noqa: E402
+from tests.models.image_model_tests import (  # noqa: E402
+    BATCH_SIZE, CAPTIONS, NOT_LOADED, DiffusionModelTests, EncoderTests,
+)
+from tests.models.training_step import run_micro_batch, run_training_step  # noqa: E402
 
 pytestmark = pytest.mark.gpu
 
@@ -63,7 +65,7 @@ def weights_stub(variant):
     return str(path)
 
 
-class WanTests(ComfyImageModelTests):
+class WanHooks(ComfyModelHooks):
     pipeline_class = wan.WanPipeline
     model_type = 'wan'
     text_encoder_type = 'wan'
@@ -96,12 +98,6 @@ class WanTests(ComfyImageModelTests):
     def encoders_loaded(self, model):
         return super().encoders_loaded(model) or (model.clip_vision is not None and model.clip_vision._model is not None)
 
-    def encoder_modules(self, model):
-        modules = super().encoder_modules(model)
-        if model.clip_vision is not None:
-            modules.append(model.clip_vision.model)
-        return modules
-
     def make_batch(self, with_mask, lengths=(5, 40)):
         batch = super().make_batch(with_mask, lengths)
         config = STUB_CONFIGS[self.variant]
@@ -112,12 +108,18 @@ class WanTests(ComfyImageModelTests):
             batch['clip_fea'] = torch.randn(BATCH_SIZE, images * CLIP_TOKENS, 1280, dtype=torch.bfloat16)
         return batch
 
-    def video_pixels(self, frames=9):
-        pixel_h, pixel_w = self.latent_h * self.spatial_compression, self.latent_w * self.spatial_compression
-        return torch.randint(0, 256, (BATCH_SIZE, 3, frames, pixel_h, pixel_w), dtype=torch.uint8)
+    def cache_and_load_videos(self, model, tmp_path, frame_buckets):
+        """The one micro-batch of a dataset of two videos of 9 frames (3 latent frames)."""
+        videos = tmp_path / 'data' / 'videos'
+        for i, caption in enumerate(CAPTIONS):
+            write_video(str(videos / f'v{i}.mp4'), 96, 64, 16, 12)   # 12 frames at 16 fps
+            (videos / f'v{i}.txt').write_text(caption)
+        top = {'resolutions': [64], 'min_ar': 0.5, 'max_ar': 2.0, 'num_ar_buckets': 3, 'frame_buckets': frame_buckets}
+        return next(cache_and_load(model, tmp_path, top, {'path': str(videos)}, micro_batch_size=2,
+                                   gradient_accumulation_steps=1))
 
 
-class TestWanT2V(WanTests):
+class TestWanT2V(WanHooks, ComfyImageModelTests):
     """Text-to-video (Wan 2.1 1.3B / 14B, Wan 2.2 A14B T2V), on images: the shared tests."""
     matrix_optimizer_exclude_optional = ('img_emb',)
 
@@ -130,15 +132,6 @@ class TestWanT2V(WanTests):
     def test_unsupported_variant_rejected(self):
         with pytest.raises(ValueError, match='not supported'):
             wan.detect_variant({'head.modulation': (1, 2, 128), 'vace_patch_embedding.weight': (128, 96, 1, 2, 2)})
-
-    def test_video_training_step(self):
-        torch.manual_seed(0)
-        model = self.make_model('lora', with_encoders=True)
-        # 9 frames: 3 latent frames.
-        batch = encode_like_dataset_v2(model, self.video_pixels(), CAPTIONS, [None] * BATCH_SIZE)
-        assert batch['latents'].shape == (BATCH_SIZE, 16, 3, self.latent_h, self.latent_w)
-        loss = run_training_step(model, batch)
-        assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
 
     def test_text_padded_to_512(self):
         model = self.make_model('lora')
@@ -154,48 +147,24 @@ class TestWanT2V(WanTests):
     def test_video_dataset_path(self, tmp_path):
         torch.manual_seed(0)
         model = self.make_model('lora', with_encoders=True)
-        videos = tmp_path / 'data' / 'videos'
-        for i, caption in enumerate(CAPTIONS):
-            write_video(str(videos / f'v{i}.mp4'), 96, 64, 16, 12)   # 12 frames at 16 fps: 9 frames, 3 latent frames
-            (videos / f'v{i}.txt').write_text(caption)
-        top = {'resolutions': [64], 'min_ar': 0.5, 'max_ar': 2.0, 'num_ar_buckets': 3, 'frame_buckets': [1, 9]}
-        loader = cache_and_load(model, tmp_path, top, {'path': str(videos)}, micro_batch_size=2,
-                                gradient_accumulation_steps=1)
-        micro_batch = next(loader)
+        micro_batch = self.cache_and_load_videos(model, tmp_path, frame_buckets=[1, 9])
         (x, *_), _ = micro_batch
         assert x.shape[:3] == (2, 16, 3), x.shape
         loss = run_micro_batch(model, micro_batch)
         assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
 
 
-class I2VTests(WanTests):
-    """Image-to-video variants: videos only. The shared tests on hand-built batches, the encoder tests on videos."""
+class I2VTests(WanHooks):
+    """What differs between the image-to-video variants, which train on videos only: the conditioning."""
     latent_frames = 3
-
-    def test_training_step_from_encoders(self):
-        torch.manual_seed(0)
-        model = self.make_model('lora', with_encoders=True)
-        batch = encode_like_dataset_v2(model, self.video_pixels(), CAPTIONS, [None] * BATCH_SIZE)
-        assert batch['latents'].shape == self.latent_shape(BATCH_SIZE)
-        assert batch['y'].shape == batch['latents'].shape
-        config = STUB_CONFIGS[self.variant]
-        if config['model_type'] == 'i2v':
-            images = 2 if 'flf_pos_embed_token_number' in config else 1
-            assert batch['clip_fea'].shape == (BATCH_SIZE, images * CLIP_TOKENS, 1280)
-        else:
-            assert 'clip_fea' not in batch
-        loss = run_training_step(model, batch)
-        assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
-        self.check_trainable(model, 'lora')
-        for module in self.encoder_modules(model):
-            assert all(p.grad is None for p in module.parameters()), f'{type(module).__name__} must stay frozen'
 
     @torch.no_grad()
     def test_conditioning_frames(self):
         # y encodes the first frame (and for first-last-frame the last), gray elsewhere, as ComfyUI's nodes.
         torch.manual_seed(0)
         model = self.make_model('lora', with_encoders=True)
-        pixels = self.video_pixels()
+        size = self.latent_h * self.spatial_compression, self.latent_w * self.spatial_compression
+        pixels = torch.randint(0, 256, (BATCH_SIZE, 3, 9, *size), dtype=torch.uint8)
         flf = 'flf_pos_embed_token_number' in STUB_CONFIGS[self.variant]
         expected = torch.full(pixels.shape, 0.5)
         expected[:, :, 0] = pixels[:, :, 0].float() / 255
@@ -214,32 +183,30 @@ class I2VTests(WanTests):
         else:
             assert (cond_mask[:, :, -1] == 0).all()
 
-    def test_images_rejected(self):
-        torch.manual_seed(0)
-        model = self.make_model('lora', with_encoders=True)
-        with pytest.raises(ValueError, match='videos only'):
-            encode_like_dataset_v2(model, self.video_pixels(frames=1), CAPTIONS, [None] * BATCH_SIZE)
-
     def test_dataset_path(self, tmp_path):
         torch.manual_seed(0)
         model = self.make_model('lora', with_encoders=True)
-        videos = tmp_path / 'data' / 'videos'
-        for i, caption in enumerate(CAPTIONS):
-            write_video(str(videos / f'v{i}.mp4'), 96, 64, 16, 12)
-            (videos / f'v{i}.txt').write_text(caption)
-        top = {'resolutions': [64], 'min_ar': 0.5, 'max_ar': 2.0, 'num_ar_buckets': 3, 'frame_buckets': [9]}
-        loader = cache_and_load(model, tmp_path, top, {'path': str(videos)}, micro_batch_size=2,
-                                gradient_accumulation_steps=1)
+        micro_batch = self.cache_and_load_videos(model, tmp_path, frame_buckets=[9])
         assert not self.encoders_loaded(model)
-        micro_batch = next(loader)
-        (x, *_), _ = micro_batch
+        (x, _, _, clip_fea), _ = micro_batch
         assert x.shape[:3] == (2, 36, 3), x.shape
+        config = STUB_CONFIGS[self.variant]
+        images = 0 if config['model_type'] == 't2v' else 2 if 'flf_pos_embed_token_number' in config else 1
+        assert clip_fea.shape == (2, images * CLIP_TOKENS, 1280)
         loss = run_micro_batch(model, micro_batch)
         assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
+        self.check_trainable(model, 'lora')
 
-class TestWanI2V(I2VTests):
+
+class TestWanI2V(I2VTests, DiffusionModelTests, EncoderTests):
     """Wan 2.1 I2V: CLIP vision features of the first frame."""
     variant = 'wan_i2v'
+
+    def test_images_rejected(self):
+        model = self.make_model('lora')
+        model.vae_encode = lambda pixels: pixels
+        with pytest.raises(ValueError, match='videos only'):
+            model.get_call_vae_fn(None)(torch.zeros(1, 3, 1, 64, 48))
 
 
 class TestWanFLF2V(I2VTests):
@@ -250,31 +217,19 @@ class TestWanFLF2V(I2VTests):
 class TestWan22I2V(I2VTests):
     """Wan 2.2 A14B I2V: no CLIP vision."""
     variant = 'wan2.2_i2v'
-    matrix_optimizer_exclude_optional = ('img_emb',)
 
 
-class TestWan22_5B:
+class TestWan22_5B(WanHooks):
     """Wan 2.2 TI2V 5B, text-to-video: the 48-channel latents of the Wan 2.2 VAE (16x). Only the diffusion model's
     training step: ComfyUI builds the Wan 2.2 VAE at its full width."""
+    variant = 'wan2.2_5b'
+    latent_channels = 48
+    spatial_compression = 16
 
-    def make_model(self, adapter):
-        tests = WanTests()
-        tests.variant = 'wan2.2_5b'
-        tests.latent_channels = 48
-        tests.spatial_compression = 16
-        model = tests.make_model(adapter)
-        return tests, model
-
-    @pytest.mark.parametrize('adapter', ['lora', 'full'])
-    def test_training_step(self, adapter):
+    def test_training_step(self):
         torch.manual_seed(0)
-        tests, model = self.make_model(adapter)
+        model = self.make_model('full')
         assert model.name == 'wan2.2_5b' and model.framerate == 24 and model.pixels_round_to_multiple == 32
-        loss = run_training_step(model, tests.make_batch(with_mask=True))
+        loss = run_training_step(model, self.make_batch(with_mask=True))
         assert loss.ndim == 0 and torch.isfinite(loss), f'bad loss: {loss}'
-        tests.check_trainable(model, adapter)
-
-    def test_pipeline_stage_boundaries(self):
-        torch.manual_seed(0)
-        tests, model = self.make_model('lora')
-        check_pipeline_stage_boundaries(model, tests.make_batch(with_mask=True))
+        self.check_trainable(model, 'full')
