@@ -14,6 +14,7 @@ import json
 import math
 import os.path
 import re
+from types import MethodType
 
 import torch
 from torch import nn
@@ -866,13 +867,10 @@ class CosmosPredict2Pipeline(BasePipeline):
 
 
 @torch.compiler.disable
-def _enable_float_grads(tensors):
-    # Setting requires_grad_() on returned tensors inside a compiled frame causes a graph break that skips
+def _enable_grad(tensor):
+    # Setting requires_grad_() on a returned tensor inside a compiled frame causes a graph break that skips
     # compiling the whole InitialLayer (including the text encoder when cache_text_embeddings=false).
-    for tensor in tensors:
-        if torch.is_floating_point(tensor):
-            tensor.requires_grad_(True)
-    return tensors
+    return tensor.requires_grad_(True)
 
 
 class InitialLayer(nn.Module):
@@ -913,14 +911,26 @@ class InitialLayer(nn.Module):
         t_embedding_B_T_D, adaln_lora_B_T_3D = self.t_embedder(timesteps_B_T)
         t_embedding_B_T_D = self.t_embedding_norm(t_embedding_B_T_D)
 
-        outputs = make_contiguous(x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, t5_input_ids, attn_mask, t5_attn_mask, adaln_lora_B_T_3D, *sizes)
-        return _enable_float_grads(outputs)
+        # Nothing before this is trained, but with activation checkpointing the inputs require grad. Without the detach,
+        # every step would backpropagate through the whole LLM adapter, even if it's frozen.
+        crossattn_emb = crossattn_emb.detach()
+
+        x_B_T_H_W_D, *outputs = make_contiguous(x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, t5_input_ids, attn_mask, t5_attn_mask, adaln_lora_B_T_3D, *sizes)
+        # Reentrant activation checkpointing only gives a layer gradients if an input of it requires grad.
+        return (_enable_grad(x_B_T_H_W_D), *outputs)
 
 
 class LLMAdapterLayer(nn.Module):
     def __init__(self, llm_adapter):
         super().__init__()
         self.llm_adapter = llm_adapter
+
+    def compile(self, *args, **kwargs):
+        # The adapter's blocks are identical, so compile one graph for all of them. Compiling the whole layer inlines
+        # them into one large graph, which takes much longer.
+        if self.llm_adapter is not None:
+            for block in self.llm_adapter.blocks:
+                block.compile(*args, **kwargs)
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
@@ -947,22 +957,34 @@ class TransformerLayer(nn.Module):
         # Each block computes the RoPE itself, so it isn't sent between pipeline stages or backpropagated into.
         self.pos_embedder = pos_embedder
 
-    @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
-    def forward(self, inputs):
-        x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, adaln_lora_B_T_3D, *sizes = inputs
+    def compile(self, *args, **kwargs):
+        # Compile only what is the same for every block, so that all blocks share one compiled graph. With block swapping,
+        # compiling this layer's forward() would recompile for every block_idx until the recompile limit, after which the
+        # remaining blocks silently run uncompiled. Compiling below the block's __call__ also leaves out the offloader's
+        # backward hooks, which would break the graph.
+        self.block.forward = torch.compile(MethodType(type(self.block).forward, self.block), *args, **kwargs)
+        self.get_rope = torch.compile(self.get_rope, *args, **kwargs)
 
-        self.offloader.wait_for_block(self.block_idx)
+    def get_rope(self, x_B_T_H_W_D, sizes):
+        """RoPE (cos, sin), and the length of each sequence if sizes isn't None."""
         _, T, H, W, _ = x_B_T_H_W_D.shape
         token_idx = torch.arange(T * H * W, device=x_B_T_H_W_D.device).unsqueeze(0)
-        if sizes:
+        if sizes is not None:
             # Strips (see to_strips). Positions past an image's last patch are padding, and never used.
-            heights, widths = sizes[0].split(1, dim=1)
+            heights, widths = sizes.split(1, dim=1)
             t_idx, h_idx, w_idx = torch.zeros_like(token_idx).expand(len(widths), -1), token_idx // widths, token_idx % widths
             seq_lens = (heights * widths).squeeze(1)
         else:
             t_idx, h_idx, w_idx = token_idx // (H * W), token_idx // W % H, token_idx % W
             seq_lens = None
-        rope_cos_sin = self.pos_embedder.get_cos_sin(t_idx, h_idx, w_idx, x_B_T_H_W_D.dtype)
+        return self.pos_embedder.get_cos_sin(t_idx, h_idx, w_idx, x_B_T_H_W_D.dtype), seq_lens
+
+    @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
+    def forward(self, inputs):
+        x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, adaln_lora_B_T_3D, *sizes = inputs
+
+        self.offloader.wait_for_block(self.block_idx)
+        rope_cos_sin, seq_lens = self.get_rope(x_B_T_H_W_D, sizes[0] if sizes else None)
         x_B_T_H_W_D = self.block(
             x_B_T_H_W_D,
             t_embedding_B_T_D,

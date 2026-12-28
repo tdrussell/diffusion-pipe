@@ -16,7 +16,7 @@ After a pass: update the table, add a section under "Per-model notes", and move 
 | Wan2.1           | `wan.py`             | ❌                |
 | Chroma           | `chroma.py`          | ❌                |
 | SD3              | `sd3.py`             | ❌                |
-| Cosmos-Predict2  | `cosmos_predict2.py` | ❌                |
+| Cosmos-Predict2  | `cosmos_predict2.py` | ✅ 2026-12-28     |
 | Flux Kontext     | `flux.py`            | ❌                |
 | Wan2.2           | `wan.py`             | ❌                |
 | Qwen-Image       | `qwen_image.py`      | ❌                |
@@ -25,7 +25,7 @@ After a pass: update the table, add a section under "Per-model notes", and move 
 | Z-Image          | `z_image.py`         | ❌                |
 | HunyuanVideo-1.5 | `hunyuan_video_15.py`| ❌                |
 | Flux 2           | `flux2.py`           | ❌                |
-| Anima            | `cosmos_predict2.py` | ❌                |
+| Anima            | `cosmos_predict2.py` | ✅ 2026-12-28     |
 | Ernie-Image      | `ernie_image.py`     | ❌                |
 | LTX 2.3          | `ltx2.py`            | ❌                |
 | Ideogram4        | `ideogram4.py`       | ❌                |
@@ -37,7 +37,8 @@ After a pass: update the table, add a section under "Per-model notes", and move 
 
 ## Lessons
 
-Measured on Qwen-Image-2.1 with torch 2.13. No other model has been checked for these problems.
+Measured on Qwen-Image-2.1 and Cosmos-Predict2 / Anima with torch 2.13. No other model has been checked for these
+problems.
 
 ### What to look for
 
@@ -69,12 +70,26 @@ Measured on Qwen-Image-2.1 with torch 2.13. No other model has been checked for 
   Cosmos-Predict2 / Anima hitting the recompile limit (`67533b7`). Only HunyuanVideo's double blocks still have one
   (`is_last`): the last joins text and image into one sequence. A separate layer for that would shift the later layers'
   indices, which are part of the parameter names in training checkpoints, so existing ones couldn't be resumed.
+- **Backpropagating through frozen layers.** If the initial layer calls `requires_grad_()` on everything it returns, frozen
+  layers after it that aren't part of the blocks (Anima's LLM adapter) get a useless backward pass. For reentrant
+  checkpointing it's enough that one input of each block requires grad: the hidden states. With activation checkpointing
+  the first layer's inputs require grad too, so the others also need a `detach()`.
+- **A kernel that takes forever to compile.** At batch size 1, Anima's first step hung for over 10 minutes: Inductor fused
+  the sinusoidal timestep embedding with the RMSNorm after it, and Triton got stuck on that one kernel. Batch size 2 was
+  fine, so benchmark batch size 1 as well. `faulthandler.dump_traceback_later` shows the main thread in
+  `async_compile.wait`, in a generated file under `/tmp/torchinductor_*`, which lists the kernels. Precomputing the
+  frequencies as a buffer avoided it.
 
 ### Structuring a block for torch.compile
 
 - Compile only the computation all blocks share. Qwen-Image-2.1's `TransformerLayer` overrides `compile()` for this, and
   leaves `block_idx` and the offloader calls in the uncompiled `forward()`. Result: 1 graph for 32 blocks.
   This doesn't apply to `activation_checkpointing = 'selective'`: `SelectiveCheckpointLayer` compiles the whole layer.
+  Without block swapping, `block_idx` may be harmless (Anima's early return in the offloader never reads it), so also
+  count graphs with `blocks_to_swap`.
+- Other stacks of identical blocks (text adapters, refiners) should be compiled per block too. Compiling a layer that loops
+  over them inlines them all into one large graph: 74 s for the 6 blocks of Anima's LLM adapter, 20 s with one graph
+  per block.
 - **Call the block through its `__call__`**, not a function that takes the block. Block swapping relies on the block's
   backward hooks, which otherwise never fire. See `_forward` in `qwen_image21.py` and `_dit_block_forward` in
   `minimax_h3.py`.
@@ -124,3 +139,36 @@ Not done:
 - Mixing batch sizes, shapes and eval in one process used all 8 variants, and went over the limit with `'selective'`.
   Raising `recompile_limit` in `train.py` would avoid that for every model, but wasn't tried.
 - Not run on multiple GPUs. The single-GPU stage boundary tests pass.
+
+### Cosmos-Predict2 / Anima (2026-12-28)
+
+An earlier pass (`c2d7d28`, `67533b7`) had already optimized the blocks. This one fixed what it missed, mostly compile time.
+
+RTX 4090, `anima-base-v1.0` (bf16), rank 32 LoRA, frozen LLM adapter, about 1024x1024, `activation_checkpointing = true`.
+Forward + backward only:
+
+| Setup                                       | Before                 | After  |
+|---------------------------------------------|------------------------|--------|
+| Batch 1, compiled: first step, cold cache   | stuck for over 10 min  | 43 s   |
+| Batch 2, compiled: first step, cold cache   | 141 s                  | 53 s   |
+| Batch 1, varying shapes, compiled           | 0.52 s (*)             | 0.52 s |
+| Batch 2, varying shapes, compiled           | 1.07 s                 | 1.07 s |
+| Batch 1, not compiled                       | 0.71 s                 | 0.70 s |
+| `blocks_to_swap = 14`, compiled             | 1.24 s (*)             | 1.12 s |
+| `blocks_to_swap = 14`, not compiled         | not measured           | 1.15 s |
+
+(*) With the stuck kernel worked around. Without that, batch size 1 doesn't get past the first step.
+
+After only: `'unsloth'` 0.58 s, `'selective'` 0.41 s (10.8 GiB peak), full fine-tuning 0.54 s, two images of different sizes
+1.21 s. A real `train.py` run at batch size 1 with `compile = true` takes 0.61 s/step.
+
+Found: a Triton kernel that got stuck compiling at batch size 1; the LLM adapter's blocks compiled as one graph; a backward
+pass through the frozen LLM adapter; with block swapping, a recompile per block up to the limit, and graph breaks from the
+backward hooks. In float32 the output is identical to the old code's and the gradients agree to 2e-6, except that the
+timestep frequencies are now computed on the CPU, which rounds differently (output 8e-7, gradients 6e-4).
+
+Not done:
+- When compiled, 80% of GPU time is matmuls and flash attention, so little is left to gain in the step itself.
+- Block swapping is limited by the transfers in `utils/offloading.py`, which all models share: about 0.6 s/step here.
+- The multi-GPU end-to-end tests pass (tiny models), but speed wasn't measured on multiple GPUs.
+- Token counts below and above 4096 (1024x1024) compile separately: about 14 s, once.

@@ -768,17 +768,17 @@ class Timesteps(nn.Module):
     def __init__(self, num_channels: int):
         super().__init__()
         self.num_channels = num_channels
+        # Precomputed because of torch.compile, not for speed: at batch size 1, Inductor fuses this module with the
+        # RMSNorm after it, and with the exp() inside that kernel, Triton takes more than 10 minutes to compile it.
+        half_dim = num_channels // 2
+        exponent = -math.log(10000) * torch.arange(half_dim, dtype=torch.float32) / half_dim
+        self.register_buffer("freqs", torch.exp(exponent), persistent=False)
 
     def forward(self, timesteps_B_T: torch.Tensor) -> torch.Tensor:
         assert timesteps_B_T.ndim == 2, f"Expected 2D input, got {timesteps_B_T.ndim}"
         in_dype = timesteps_B_T.dtype
         timesteps = timesteps_B_T.flatten().float()
-        half_dim = self.num_channels // 2
-        exponent = -math.log(10000) * torch.arange(half_dim, dtype=torch.float32, device=timesteps.device)
-        exponent = exponent / (half_dim - 0.0)
-
-        emb = torch.exp(exponent)
-        emb = timesteps[:, None].float() * emb[None, :]
+        emb = timesteps[:, None] * self.freqs[None, :].float()
 
         sin_emb = torch.sin(emb)
         cos_emb = torch.cos(emb)

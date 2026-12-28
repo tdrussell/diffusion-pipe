@@ -15,6 +15,8 @@ No weight files are needed. Both are image models, so latents always have 1 fram
   dtype; a saved adapter loads back with load_adapter_weights.
 """
 
+import copy
+
 import pytest
 import safetensors.torch
 import torch
@@ -372,6 +374,67 @@ def test_selective_activation_checkpointing():
         for layer in layers:
             x_eval = layer(x_eval)
     assert torch.isfinite(x_eval).all()
+
+
+def test_compiled_block_swap():
+    """Compiled, with block swapping: all blocks share one graph, without graph breaks, and the gradients are right.
+
+    Compiling anything that depends on the block index recompiles per block, up to the recompile limit, after which the
+    remaining blocks silently run uncompiled. Moving blocks back to the GPU in the backward pass relies on their hooks.
+    Batch size 1, for which Inductor generates other kernels: it once got stuck compiling InitialLayer (see Timesteps).
+    """
+    torch.manual_seed(0)
+    model = make_model('anima', 'lora')
+    blocks = model.transformer.blocks
+    blocks.extend(copy.deepcopy(blocks[i % 2]) for i in range(2))
+    params = [p for p in model.transformer.parameters() if p.requires_grad]
+    batch = make_batch(model, with_mask=False)
+    batch = {k: v[:1] if v is not None else None for k, v in batch.items()}
+    features, (target, _) = model.prepare_inputs(batch)
+
+    def gradients(layers):
+        x = tuple(t.cuda() for t in features)
+        for layer in layers:
+            x = layer(x)
+        torch.nn.functional.mse_loss(x.float(), target.cuda().float()).backward()
+        grads = [p.grad.float().cpu() for p in params]
+        for p in params:
+            p.grad = None
+        return grads
+
+    expected = gradients(model.to_layers())
+    model.config['reentrant_activation_checkpointing'] = False
+    model.enable_block_swap(2)
+    layers = model.to_layers()
+    transformer_layers = [layer for layer in layers if isinstance(layer, cosmos_predict2.TransformerLayer)]
+    assert len(transformer_layers) == 4
+    torch.compiler.reset()
+    for layer in layers:
+        layer.compile(dynamic=True, fullgraph=layer in transformer_layers)
+    # The other layers first, to count the graphs of the blocks alone.
+    x = tuple(t.cuda() for t in features)
+    for layer in layers[:2]:
+        x = layer(x)
+    layers[-1](x)
+    torch._dynamo.utils.counters.clear()
+    for _ in range(2):
+        for grad, grad_ref in zip(gradients(layers), expected, strict=True):
+            assert (grad - grad_ref).norm() <= 0.1 * grad_ref.norm() + 1e-6
+    assert torch._dynamo.utils.counters['stats']['unique_graphs'] == 2  # the block, and its RoPE
+
+
+def test_no_backward_through_frozen_llm_adapter():
+    # llm_adapter_lr = 0. With activation checkpointing, the inputs of the first layer require grad.
+    model = make_model('anima', 'lora')
+    features, _ = model.prepare_inputs(make_batch(model, with_mask=False))
+    initial_layer, adapter_layer = model.to_layers()[:2]
+    for frozen in (False, True):
+        if frozen:
+            model.transformer.llm_adapter.requires_grad_(False)
+        x = tuple(t.cuda().requires_grad_(t.is_floating_point()) for t in features)
+        x_B_T_H_W_D, _, crossattn_emb, _ = adapter_layer(initial_layer(x))
+        assert x_B_T_H_W_D.requires_grad
+        assert crossattn_emb.requires_grad == (not frozen)
 
 
 @pytest.mark.parametrize('cache_text_embeddings', [True, False], ids=['cached_te', 'uncached_te'])
