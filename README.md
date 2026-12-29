@@ -9,7 +9,7 @@ Models supported: SDXL, Flux, HunyuanVideo (t2v), Lumina Image 2.0, Wan2.1 (t2v 
 - Compute metrics on a held-out eval set, for measuring generalization
 - Training state checkpointing and resuming from checkpoint
 - Efficient multi-process, multi-GPU pre-caching of latents and text embeddings
-- Seemlessly supports both image and video models in a unified way
+- Seamlessly supports both image and video models in a unified way
 - Easily add new models by implementing a single subclass
 
 ## Recent changes
@@ -49,7 +49,7 @@ Clone the repository:
 git clone --recurse-submodules https://github.com/tdrussell/diffusion-pipe
 ```
 
-If you alread cloned it and forgot to do --recurse-submodules:
+If you already cloned it and forgot to do --recurse-submodules:
 ```
 git submodule init
 git submodule update
@@ -67,11 +67,11 @@ source .venv/bin/activate
 ```
 You need to activate the environment (`source .venv/bin/activate`) in every new shell before training.
 
-Install PyTorch first. It is not listed in the requirements file, because certain GPUs sometimes need different versions of PyTorch or CUDA, and you might have to find a combination that works for your hardware. As of this writing (October 26, 2025), PyTorch 2.9.0 with CUDA 12.8 works on my 4090:
+Install PyTorch first. It is not listed in the requirements file, because certain GPUs sometimes need different versions of PyTorch or CUDA, and you might have to find a combination that works for your hardware. As of this writing (December 29, 2026), PyTorch 2.13.0 with CUDA 13.2 works on my 4090:
 ```
 uv pip install torch torchvision torchaudio
 ```
-To get a specific CUDA build, use the matching index, e.g. `uv pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128`. See https://pytorch.org/get-started/locally/.
+To get a specific CUDA build, use the matching index, e.g. `uv pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu132`. See https://pytorch.org/get-started/locally/.
 
 Install the rest of the dependencies:
 ```
